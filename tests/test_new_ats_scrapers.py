@@ -414,7 +414,34 @@ def test_smartrecruiters_paging_is_bounded(monkeypatch):
 
     monkeypatch.setattr(a, "_fetch_board_json", fake_json)
     a._scrape_smartrecruiters("endless", "", "", 10 ** 6)
-    assert max(pages) < a._SMARTRECRUITERS_MAX_OFFSET
+    assert len(pages) == a._SMARTRECRUITERS_MAX_PAGES
+    assert max(pages) == (a._SMARTRECRUITERS_MAX_PAGES - 1) * a._SMARTRECRUITERS_PAGE_SIZE
+
+
+def test_smartrecruiters_pages_a_board_past_the_old_offset_ceiling(monkeypatch):
+    """The guard must not cut an honest board short.
+
+    accorhotel advertises 6,317 postings and serves offset=6,100 with a full
+    page; the old ceiling of offset<1000 stopped at 1,000 and nothing
+    downstream could tell that from a company with 1,000 jobs.
+    """
+    total = 6_317
+    pages = []
+
+    def fake_json(platform, slug, url, **kw):
+        offset = int(url.split("offset=")[1])
+        pages.append(offset)
+        remaining = max(0, total - offset)
+        size = min(a._SMARTRECRUITERS_PAGE_SIZE, remaining)
+        return {"totalFound": total, "content": [
+            {"id": str(offset + i), "name": f"Job {offset + i}",
+             "location": {"city": "X"}, "releasedDate": "2026-01-01"}
+            for i in range(size)]}
+
+    monkeypatch.setattr(a, "_fetch_board_json", fake_json)
+    rows = a._scrape_smartrecruiters("accorhotel", "", "", 10 ** 6)
+    assert len(rows) == total, "the whole board must be read, not its first 1,000"
+    assert max(pages) == 6_300
 
 
 @pytest.mark.parametrize("platform", [a.WORKABLE, a.RECRUITEE])
@@ -1207,3 +1234,76 @@ def test_breezy_survives_a_non_dict_type_field(monkeypatch, kind):
     rows = a._scrape_breezy("acme", "", "", 5)
     assert len(rows) == 1
     assert rows[0]["employment_type"] == ("Intern" if kind == "Intern" else "")
+
+
+# --------------------------------------------------------------------------
+# Soft 404s: a 200 that is not this company's board
+# --------------------------------------------------------------------------
+
+class _RedirectedResp:
+    """A response that followed a redirect, as requests reports one."""
+
+    def __init__(self, final_url: str, history=(1,), status_code: int = 200):
+        self.url = final_url
+        self.history = list(history)
+        self.status_code = status_code
+        self.text = "<html>support page</html>"
+        self.headers: dict[str, str] = {}
+
+
+def _html_fetch(monkeypatch, resp):
+    marks: dict[str, list[str]] = {"dead": [], "alive": []}
+    monkeypatch.setattr(a, "_http_get", lambda *args, **kw: resp)
+    monkeypatch.setattr(a, "_mark_dead", lambda p, s, *args, **kw: marks["dead"].append(s))
+    monkeypatch.setattr(a, "_mark_alive", lambda p, s: marks["alive"].append(s))
+    return marks
+
+
+def test_a_board_that_redirects_off_its_own_slug_is_marked_dead(monkeypatch):
+    """Jobvite answers a retired board with a 200 redirect to its support page.
+
+    Measured on a random 120-slug sample of the live Jobvite fleet: 48 of 120
+    answered this way. _mark_alive kept every one of them out of the dead list
+    permanently, so the fleet re-downloaded ~108 MB of support pages per cycle
+    -- budget taken directly from the boards that can still yield a posting.
+    """
+    resp = _RedirectedResp("https://www.jobvite.com/support/no-longer-hiring/")
+    marks = _html_fetch(monkeypatch, resp)
+    assert a._fetch_board_html(a.JOBVITE, "retiredco", "https://jobs.jobvite.com/retiredco") == ""
+    assert marks["dead"] == ["retiredco"]
+    assert marks["alive"] == [], "a soft 404 must not renew the slug's alive record"
+
+
+def test_a_redirect_that_keeps_the_slug_is_still_a_live_board(monkeypatch):
+    """http to https, a trailing slash, and Jobvite's own /<slug> to
+    /careers/<slug> all redirect. Containment is the test, not "did it
+    redirect" -- a rule on redirects alone would kill every one of these."""
+    for final in ("https://jobs.jobvite.com/acme/",
+                  "https://jobs.jobvite.com/careers/acme",
+                  "https://acme.jobvite.com/"):
+        resp = _RedirectedResp(final)
+        marks = _html_fetch(monkeypatch, resp)
+        assert a._fetch_board_html(a.JOBVITE, "acme", "http://jobs.jobvite.com/acme") != ""
+        assert marks["dead"] == [], f"{final} was read as a soft 404"
+        assert marks["alive"] == ["acme"]
+
+
+def test_a_board_served_without_any_redirect_is_never_suspected(monkeypatch):
+    """Empty history is the common case and must cost nothing: the final URL of
+    a direct 200 is whatever the vendor canonicalised to, and plenty of boards
+    do not carry the slug in the address at all."""
+    resp = _RedirectedResp("https://recruiting.paylocity.com/recruiting/jobs/All/", history=())
+    marks = _html_fetch(monkeypatch, resp)
+    assert a._fetch_board_html(a.PAYLOCITY, "some-guid", "https://x/some-guid") != ""
+    assert marks["dead"] == []
+    assert marks["alive"] == ["some-guid"]
+
+
+@pytest.mark.parametrize("resp", [
+    _RedirectedResp("", history=(1,)),          # no final URL reported
+    _RedirectedResp("https://elsewhere.test/"),  # redirected, but no slug to test
+])
+def test_the_check_declines_rather_than_guesses(monkeypatch, resp):
+    """With no slug or no final URL there is no evidence either way, and a
+    wrong dead mark costs a whole recheck window. Both decline."""
+    assert a._redirected_off_board(resp, "") is False

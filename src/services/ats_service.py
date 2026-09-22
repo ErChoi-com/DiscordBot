@@ -114,8 +114,17 @@ PLATFORM_WORKERS: dict[str, int] = {
 }
 
 # Hard stop on SmartRecruiters paging, so a board that keeps answering cannot
-# turn one company into an unbounded crawl.
-_SMARTRECRUITERS_MAX_OFFSET: int = 1000
+# turn one company into an unbounded crawl. This is a runaway guard, NOT a
+# depth budget: the real stop is `offset >= totalFound`, reached on every
+# honest board. It was an offset of 1,000 -- below the size of the boards this
+# very file names as the reason to page at all. Measured against the live API:
+# accorhotel advertises 6,317 postings and serves offset=6,100 with a full
+# page, so the old value silently discarded 84% of that board, and nothing
+# downstream could tell a truncated board from a small one. Counted in pages
+# rather than rows so it scales with the page size, and set high enough that
+# only a board lying about totalFound can reach it.
+_SMARTRECRUITERS_PAGE_SIZE: int = 100
+_SMARTRECRUITERS_MAX_PAGES: int = 200
 
 # Jobvite's real locations are only on the posting pages, so a location search
 # has to consider more candidates than it will keep. Mirrors the iCIMS numbers.
@@ -1529,6 +1538,10 @@ def _scrape_workday(slug: str, keywords: str, location: str, max_jobs: int) -> l
     observed_total = None
 
     while True:
+        # Workday is the platform whose boards page deepest, so it is the one
+        # most likely to still be asking for page nine when the budget is gone.
+        if platform_is_expired(WORKDAY):
+            break
         payload: dict[str, Any] = {
             "appliedFacets": {},
             "limit": limit,
@@ -1624,14 +1637,20 @@ def _scrape_workday(slug: str, keywords: str, location: str, max_jobs: int) -> l
     candidates = _needs_enrichment(candidates)
 
     def _gated_detail(detail_url: str, hdrs: dict[str, str]) -> dict[str, str]:
+        if platform_is_expired(WORKDAY):
+            return {}
         with gate:
+            if platform_is_expired(WORKDAY):
+                return {}
             return _fetch_workday_detail(detail_url, hdrs)
 
+    detail_budget = capacity.timeout(_fanout_budget(len(candidates), detail_workers))
+    remaining = platform_remaining_budget(WORKDAY)
+    if remaining is not None:
+        detail_budget = min(detail_budget, max(0.5, remaining))
     with ThreadPoolExecutor(max_workers=detail_workers) as pool:
         futures = {pool.submit(_gated_detail, row["detail_url"], headers): row["detail_url"] for row in candidates}
-        url_to_detail: dict[str, dict[str, str]] = _collect_results(
-            futures, capacity.timeout(_fanout_budget(len(candidates), detail_workers))
-        )
+        url_to_detail: dict[str, dict[str, str]] = _collect_results(futures, detail_budget)
 
     rows: list[dict[str, Any]] = []
     for row in candidates:
@@ -1874,14 +1893,20 @@ def _scrape_icims(slug: str, keywords: str, location: str, max_jobs: int) -> lis
     candidates = _needs_enrichment(candidates)
 
     def _gated_meta(url: str) -> dict[str, str]:
+        if platform_is_expired(ICIMS):
+            return {}
         with gate:
+            if platform_is_expired(ICIMS):
+                return {}
             return _fetch_icims_metadata(url)
 
+    meta_budget = capacity.timeout(_fanout_budget(len(candidates), meta_workers))
+    remaining = platform_remaining_budget(ICIMS)
+    if remaining is not None:
+        meta_budget = min(meta_budget, max(0.5, remaining))
     with ThreadPoolExecutor(max_workers=meta_workers) as pool:
         futures = {pool.submit(_gated_meta, row["job_url"]): row["job_url"] for row in candidates}
-        url_to_meta: dict[str, dict[str, str]] = _collect_results(
-            futures, capacity.timeout(_fanout_budget(len(candidates), meta_workers))
-        )
+        url_to_meta: dict[str, dict[str, str]] = _collect_results(futures, meta_budget)
 
     rows: list[dict[str, Any]] = []
     unresolved = 0
@@ -1968,7 +1993,10 @@ def _fetch_bamboohr_detail(job_url: str) -> dict[str, str]:
 
 
 def _scrape_bamboohr(slug: str, keywords: str, location: str, max_jobs: int) -> list[dict[str, Any]]:
-    if _is_dead(BAMBOOHR, slug):
+    # The expiry check goes before the pacing sleep, not after: a worker that
+    # starts past the deadline would otherwise sleep up to two seconds and then
+    # fetch a board whose rows are already being discarded.
+    if _is_dead(BAMBOOHR, slug) or platform_is_expired(BAMBOOHR):
         return []
     time.sleep(random.uniform(0.5, 2.0))
     url = f"https://{slug}.bamboohr.com/careers/list"
@@ -1978,7 +2006,7 @@ def _scrape_bamboohr(slug: str, keywords: str, location: str, max_jobs: int) -> 
         try:
             resp = _http_get(url, headers=headers, timeout=REQUEST_TIMEOUT)
         except requests.exceptions.SSLError:
-            if attempt < 2:
+            if attempt < 2 and not platform_is_expired(BAMBOOHR):
                 time.sleep(retry_backoff_delay(attempt))
                 continue
             return []
@@ -1989,7 +2017,8 @@ def _scrape_bamboohr(slug: str, keywords: str, location: str, max_jobs: int) -> 
         if resp.status_code in (404, 410):
             _mark_dead(BAMBOOHR, slug)
             return []
-        if resp.status_code in (429, 503, 502) and attempt < 2:
+        if (resp.status_code in (429, 503, 502) and attempt < 2
+                and not platform_is_expired(BAMBOOHR)):
             backoff = retry_backoff_delay(attempt)
             time.sleep(backoff)
             headers["User-Agent"] = random.choice(USER_AGENTS)
@@ -2236,6 +2265,60 @@ def refusal_report() -> dict[str, int]:
         return {p: _refusal_streak.get(p, 0) for p in _open_breakers}
 
 
+# The fan-out's deadline, published so the workers can see it.
+#
+# _collect_results stops WAITING at the budget and cancels what is still
+# queued, but a ThreadPoolExecutor cannot kill a thread that has already
+# started. Every scraper already running keeps paging, keeps fetching detail
+# pages, and keeps holding a connection -- past the deadline, into the next
+# cycle, against a platform whose results this cycle will now discard. That is
+# how a platform's work arrives on top of the next platform's.
+#
+# So the deadline is cooperative: the budget is recorded here for the platform,
+# and the loops that can take a long time look at it and stop. The checks sit
+# where a compound task is about to buy another unit of work -- the next page,
+# the next detail page, the next retry sleep -- never in the middle of one, so
+# a scraper always returns what it has rather than an exception.
+_platform_deadlines: dict[str, float] = {}
+
+
+def set_platform_deadline(platform: str, deadline: float | None) -> None:
+    """Record, or with None clear, the monotonic deadline for a fan-out."""
+    with _breaker_lock:
+        if deadline is None:
+            _platform_deadlines.pop(platform, None)
+        else:
+            _platform_deadlines[platform] = deadline
+
+
+def platform_remaining_budget(platform: str) -> float | None:
+    """Seconds left of this platform's fan-out budget, or None if uncapped.
+
+    Nested waits take the min of their own budget and this, so a detail fan-out
+    started near the deadline cannot wait past it: its own _fanout_budget knows
+    how many pages it has to fetch, but nothing about how much of the cycle is
+    already spent.
+    """
+    with _breaker_lock:
+        deadline = _platform_deadlines.get(platform)
+    if deadline is None:
+        return None
+    return deadline - time.monotonic()
+
+
+def platform_is_expired(platform: str, threshold: float = 0.0) -> bool:
+    """True once this platform's fan-out is within *threshold* of its deadline.
+
+    False when no deadline is set, so every caller that runs outside a fan-out
+    -- tests, a single-slug probe, the validation harness -- is unaffected.
+    """
+    with _breaker_lock:
+        deadline = _platform_deadlines.get(platform)
+    if deadline is None:
+        return False
+    return (deadline - time.monotonic()) <= threshold
+
+
 def _note_board_answered(platform: str) -> None:
     """A 200. Clears the streak, and permanently arms this platform's cycle.
 
@@ -2271,8 +2354,10 @@ def _fetch_board_json(platform: str, slug: str, url: str, revalidate: bool = Fal
     """
     # Cheapest possible check, before a socket is opened: once a platform has
     # refused this many requests in a row with nothing answering, the next
-    # 9,000 will be refused too.
-    if platform_is_refusing(platform):
+    # 9,000 will be refused too. Same for a fan-out past its deadline -- its
+    # rows are already being discarded, so every further request is spent
+    # against the next platform's budget for nothing.
+    if platform_is_refusing(platform) or platform_is_expired(platform):
         return None
 
     validators = _conditional_headers(platform, url, revalidate)
@@ -2321,8 +2406,11 @@ def _fetch_board_json(platform: str, slug: str, url: str, revalidate: bool = Fal
             return None
         # Retrying a refusal is right for a transient limit and pointless once
         # the breaker is open, so re-check rather than sleeping into a wall.
+        # The deadline is the same argument in time rather than in status: a
+        # backoff sleep started past it cannot produce a row anyone keeps.
         if (resp.status_code in (429, 503, 502) and attempt < 2
-                and not platform_is_refusing(platform)):
+                and not platform_is_refusing(platform)
+                and not platform_is_expired(platform)):
             time.sleep(retry_backoff_delay(attempt))
             headers["User-Agent"] = random.choice(USER_AGENTS)
             continue
@@ -2462,11 +2550,13 @@ def _scrape_smartrecruiters(slug: str, keywords: str, location: str, max_jobs: i
     # loss would never surface. Page until the caller has what it asked for.
     postings: list[Any] = []
     offset = 0
-    while offset < _SMARTRECRUITERS_MAX_OFFSET:
+    for _ in range(_SMARTRECRUITERS_MAX_PAGES):
+        if platform_is_expired(SMARTRECRUITERS):
+            break
         page = _fetch_board_json(
             SMARTRECRUITERS, slug,
             f"https://api.smartrecruiters.com/v1/companies/{slug}/postings"
-            f"?limit=100&offset={offset}")
+            f"?limit={_SMARTRECRUITERS_PAGE_SIZE}&offset={offset}")
         if not isinstance(page, dict):
             break
         content = page.get("content")
@@ -2810,7 +2900,14 @@ def _enrich_rows(rows: list[dict[str, Any]], fetch: Any) -> None:
     """
     if not rows:
         return
-    gate = _enrich_gate(str(rows[0].get("_source_site") or ""))
+    platform = str(rows[0].get("_source_site") or "")
+    # Enrichment is the most expensive thing a scraper does -- one page per row
+    # -- and the least load-bearing: its rows are already complete enough to
+    # log. Starting a fan-out with two seconds left buys nothing and hands the
+    # next platform a pool that is still draining.
+    if platform and platform_is_expired(platform, threshold=2.0):
+        return
+    gate = _enrich_gate(platform)
     # Rows the archive already holds keep their listing values and are
     # dropped later by _drop_already_archived; fetching their pages first
     # bought nothing.
@@ -2819,14 +2916,26 @@ def _enrich_rows(rows: list[dict[str, Any]], fetch: Any) -> None:
         return
 
     def _gated(url: str) -> dict[str, str]:
+        # Twice: once before queueing for the gate, once after. A worker can
+        # sit on the semaphore for most of the budget behind the rows ahead of
+        # it, so the check that mattered when it queued is stale by the time
+        # its turn comes.
+        if platform and platform_is_expired(platform):
+            return {}
         with gate:
+            if platform and platform_is_expired(platform):
+                return {}
             return fetch(url)
 
     meta_workers = capacity.workers(5, minimum=2)
+    budget = capacity.timeout(_fanout_budget(len(rows), meta_workers))
+    if platform:
+        remaining = platform_remaining_budget(platform)
+        if remaining is not None:
+            budget = min(budget, max(0.5, remaining))
     with ThreadPoolExecutor(max_workers=meta_workers) as pool:
         futures = {pool.submit(_gated, row["job_url"]): row["job_url"] for row in rows}
-        by_url: dict[str, dict[str, str]] = _collect_results(
-            futures, capacity.timeout(_fanout_budget(len(rows), meta_workers)))
+        by_url: dict[str, dict[str, str]] = _collect_results(futures, budget)
     for row in rows:
         meta = by_url.get(row["job_url"]) or {}
         if meta.get("date_posted"):
@@ -2870,12 +2979,52 @@ def _enrich_budget(max_jobs: int, location: str) -> int:
     return min(max_jobs * _JOBVITE_LOCATION_OVERFETCH, _JOBVITE_MAX_CANDIDATES)
 
 
+def _redirected_off_board(resp: Any, slug: str) -> bool:
+    """True when a 200 is really a "no such board" wearing a redirect.
+
+    Rendered boards do not all answer a missing company with a 404. Jobvite
+    answers `jobs.jobvite.com/<slug>` for a retired board with an HTTP 200
+    redirect to its own support page -- a 179 KB document with no postings in
+    it. `_fetch_board_html` read that as a live board, so `_mark_alive` kept
+    the slug out of the dead list permanently and the fleet re-downloaded it
+    every cycle, for ever. Measured on a random 120-slug sample of the live
+    Jobvite fleet: 48 of 120 (40%) answered this way, about 108 MB per cycle
+    spent re-fetching boards that cannot ever yield a posting -- budget taken
+    directly from the boards that can.
+
+    The test is deliberately vendor-agnostic rather than a match on Jobvite's
+    support URL, because every rendered platform is free to invent its own
+    landing page and a rule pinned to one host would not survive the next one:
+    a response that followed a redirect and landed somewhere that no longer
+    mentions the slug is not that slug's board, whoever served it. Redirects
+    that keep the slug -- http to https, a trailing slash, Jobvite's own
+    `/<slug>` to `/careers/<slug>` -- are untouched, which is why containment
+    is the test and not merely "did it redirect".
+
+    A false positive is bounded rather than permanent: a slug marked dead is
+    re-probed after DEAD_SLUG_RECHECK_DAYS, so a board that moves to an
+    address genuinely not containing its own slug costs one recheck cycle,
+    not a permanent loss.
+    """
+    if not slug:
+        return False
+    history = getattr(resp, "history", None)
+    if not history:
+        return False
+    final_url = str(getattr(resp, "url", "") or "")
+    if not final_url:
+        return False
+    return slug.lower() not in final_url.lower()
+
+
 def _fetch_board_html(platform: str, slug: str, url: str, revalidate: bool = False) -> str:
     """GET a rendered board page. Empty string on failure.
 
     Same dead-marking rule as the JSON boards: 404/410 marks, everything else
     is a failure to read rather than evidence the company is gone.
     """
+    if platform_is_refusing(platform) or platform_is_expired(platform):
+        return ""
     validators = _conditional_headers(platform, url, revalidate)
     headers = _make_headers({"Accept": "text/html,application/xhtml+xml", **validators})
     for attempt in range(3):
@@ -2884,6 +3033,11 @@ def _fetch_board_html(platform: str, slug: str, url: str, revalidate: bool = Fal
         except Exception:
             return ""
         if resp.status_code == 200:
+            # Checked before _mark_alive, not after: the whole failure was that
+            # a soft 404 kept renewing the slug's "alive" record.
+            if _redirected_off_board(resp, slug):
+                _mark_dead(platform, slug)
+                return ""
             _mark_alive(platform, slug)
             if revalidate:
                 ats_etags.record(platform, slug, url, getattr(resp, "headers", {}))
@@ -2893,7 +3047,8 @@ def _fetch_board_html(platform: str, slug: str, url: str, revalidate: bool = Fal
         if resp.status_code in (404, 410):
             _mark_dead(platform, slug)
             return ""
-        if resp.status_code in (429, 503, 502) and attempt < 2:
+        if (resp.status_code in (429, 503, 502) and attempt < 2
+                and not platform_is_expired(platform)):
             time.sleep(retry_backoff_delay(attempt))
             headers["User-Agent"] = random.choice(USER_AGENTS)
             continue
@@ -3153,6 +3308,8 @@ def _scrape_oracle(slug: str, keywords: str, location: str, max_jobs: int) -> li
     offset = 0
 
     for _ in range(ORACLE_MAX_PAGES):
+        if platform_is_expired(ORACLE):
+            break
         finder = (f"findReqs;siteNumber=CX_1,limit={ORACLE_PAGE_SIZE},"
                   f"offset={offset},sortBy=POSTING_DATES_DESC")
         data = _fetch_board_json(
@@ -3478,29 +3635,38 @@ def scrape_ats_platform(
     workers = fanout_workers(platform, len(company_slugs))
     all_rows: list[dict[str, Any]] = []
 
-    # Nested pool: bounded (accepted exception to scheduler-visible concurrency;
-    # the caller holds one PriorityWorkScheduler slot for this whole fan-out).
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        futures = {
-            pool.submit(scraper, slug, keywords, location, max_per_company): slug
-            for slug in company_slugs
-        }
-        effective_budget = (
-            float(max_seconds)
-            if max_seconds is not None
-            else capacity.timeout(_fanout_budget(len(company_slugs), workers))
-        )
-        per_slug = _collect_results(futures, effective_budget)
-        # Only the boards whose rows survived the deadline may cache a
-        # validator. A fetch abandoned in flight has already been through the
-        # 200 branch and offered one; promoting that would skip a board whose
-        # postings never reached the archive. See ats_etags.promote.
-        ats_etags.promote(platform, per_slug.keys())
-        # How much of the fleet this cycle actually reached. _collect_results
-        # only printed the cancelled count, and reasoning about coverage from
-        # that alone is how "43-100% of companies reached" was once misread as
-        # "2% reached". The complement is the number worth recording.
-        LAST_FANOUT[platform] = {"submitted": len(futures), "completed": len(per_slug)}
+    effective_budget = (
+        float(max_seconds)
+        if max_seconds is not None
+        else capacity.timeout(_fanout_budget(len(company_slugs), workers))
+    )
+    # Published before the first submit and cleared in the finally, so it is
+    # only ever set while this fan-out owns the platform. Every cooperative
+    # check reads it; outside a fan-out there is no deadline and they are all
+    # no-ops. See set_platform_deadline.
+    set_platform_deadline(platform, time.monotonic() + effective_budget)
+    try:
+        # Nested pool: bounded (accepted exception to scheduler-visible
+        # concurrency; the caller holds one PriorityWorkScheduler slot for this
+        # whole fan-out).
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = {
+                pool.submit(scraper, slug, keywords, location, max_per_company): slug
+                for slug in company_slugs
+            }
+            per_slug = _collect_results(futures, effective_budget)
+            # Only the boards whose rows survived the deadline may cache a
+            # validator. A fetch abandoned in flight has already been through the
+            # 200 branch and offered one; promoting that would skip a board whose
+            # postings never reached the archive. See ats_etags.promote.
+            ats_etags.promote(platform, per_slug.keys())
+            # How much of the fleet this cycle actually reached. _collect_results
+            # only printed the cancelled count, and reasoning about coverage from
+            # that alone is how "43-100% of companies reached" was once misread as
+            # "2% reached". The complement is the number worth recording.
+            LAST_FANOUT[platform] = {"submitted": len(futures), "completed": len(per_slug)}
+    finally:
+        set_platform_deadline(platform, None)
     for rows in per_slug.values():
         all_rows.extend(rows)
 
