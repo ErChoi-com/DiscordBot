@@ -70,11 +70,11 @@ def _no_dead_marks(monkeypatch):
 
 
 def _json_board(monkeypatch, payload):
-    monkeypatch.setattr(a, "_fetch_board_json", lambda p, s, u: payload)
+    monkeypatch.setattr(a, "_fetch_board_json", lambda p, s, u, **kw: payload)
 
 
 def _html_board(monkeypatch, html):
-    monkeypatch.setattr(a, "_fetch_board_html", lambda p, s, u: html)
+    monkeypatch.setattr(a, "_fetch_board_html", lambda p, s, u, **kw: html)
 
 
 # --------------------------------------------------------------------------
@@ -304,7 +304,7 @@ def test_applicantpro_uses_the_domain_id_from_the_page(monkeypatch):
     script carries, so the scrape is two requests rather than one."""
     asked: list[str] = []
 
-    def fake_json(platform, slug, url):
+    def fake_json(platform, slug, url, **kw):
         asked.append(url)
         return APPLICANTPRO_JSON
 
@@ -353,9 +353,9 @@ def test_a_dead_slug_is_never_fetched(monkeypatch):
     """The dead check has to come before the request, or a marked slug still
     costs a round trip every cycle."""
     monkeypatch.setattr(a, "_is_dead", lambda p, s: True)
-    monkeypatch.setattr(a, "_fetch_board_json", lambda *args: pytest.fail(
+    monkeypatch.setattr(a, "_fetch_board_json", lambda *args, **kw: pytest.fail(
         "fetched a slug already marked dead"))
-    monkeypatch.setattr(a, "_fetch_board_html", lambda *args: pytest.fail(
+    monkeypatch.setattr(a, "_fetch_board_html", lambda *args, **kw: pytest.fail(
         "fetched a slug already marked dead"))
     for platform in NEW_PLATFORMS:
         assert a._SCRAPERS[platform]("acme", "", "", 5) == []
@@ -371,7 +371,7 @@ def test_smartrecruiters_pages_past_the_first_hundred(monkeypatch):
     because a truncated board and a small one look identical to the caller."""
     pages = []
 
-    def fake_json(platform, slug, url):
+    def fake_json(platform, slug, url, **kw):
         offset = int(url.split("offset=")[1])
         pages.append(offset)
         return {"totalFound": 250, "content": [
@@ -390,7 +390,7 @@ def test_smartrecruiters_stops_once_max_jobs_is_reachable(monkeypatch):
     spends requests that cannot change the answer."""
     pages = []
 
-    def fake_json(platform, slug, url):
+    def fake_json(platform, slug, url, **kw):
         pages.append(int(url.split("offset=")[1]))
         return {"totalFound": 10_000, "content": [
             {"id": str(i), "name": f"Job {i}", "location": {"city": "X"},
@@ -406,7 +406,7 @@ def test_smartrecruiters_paging_is_bounded(monkeypatch):
     unbounded crawl."""
     pages = []
 
-    def fake_json(platform, slug, url):
+    def fake_json(platform, slug, url, **kw):
         pages.append(int(url.split("offset=")[1]))
         return {"totalFound": 10 ** 9, "content": [
             {"id": str(i), "name": f"Job {i}", "location": {"city": "X"},
@@ -716,8 +716,8 @@ def test_breezy_does_not_drop_a_row_whose_listing_had_no_city(monkeypatch):
 
 
 def test_applicantpro_does_not_drop_a_row_whose_listing_had_no_city(monkeypatch):
-    monkeypatch.setattr(a, "_fetch_board_html", lambda p, s, u: APPLICANTPRO_HTML)
-    monkeypatch.setattr(a, "_fetch_board_json", lambda p, s, u: {
+    monkeypatch.setattr(a, "_fetch_board_html", lambda p, s, u, **kw: APPLICANTPRO_HTML)
+    monkeypatch.setattr(a, "_fetch_board_json", lambda p, s, u, **kw: {
         "data": {"jobs": [{"id": 1, "title": "Engineer", "subdomain": "x"}]}})
     monkeypatch.setattr(a, "_enrich_rows", lambda rows, fetch: [
         r.update(location="Austin, TX") for r in rows])

@@ -1752,17 +1752,35 @@ class WatcherManager:
                 # to hours while its caller allowed ten minutes.
                 max_seconds=self._ats_fanout_budget_seconds(),
             )
+            from services import ats_etags
+
             try:
                 new_count = log_jobs(result) if result else 0
             except Exception as log_exc:
                 print(f"[ats-scrape] {platform}: error logging jobs to DB ({log_exc})")
                 new_count = 0
+                # The archive write failed, so nothing this fan-out fetched is
+                # stored. Simply not committing is the discard: the buffer lives
+                # only in memory until ats_etags.reset clears it at the start of
+                # the next fan-out, which then asks for those boards in full --
+                # the only way the rows lost here come back.
+                pass
+            else:
+                # AFTER the write, never before it. A cached validator makes the
+                # next cycle skip that board outright, so caching one for a fetch
+                # whose rows never reached the archive would lose those postings
+                # until the board next changed -- months, on a slow board.
+                # Whatever the fan-out buffered is discarded unless this line is
+                # reached. See services.ats_etags for the full argument.
+                ats_etags.commit(platform)
+            unchanged = ats_etags.unchanged_count(platform)
             fan = self._ats_last_fanout(platform)
             self._remember_fanout(platform, fan)
-            if result:
+            if result or unchanged:
+                skipped = f", {unchanged:,} unchanged (304)" if unchanged else ""
                 print(
                     f"[ats-scrape] {platform}: {len(result):,} scraped, "
-                    f"{new_count:,} new to DB, "
+                    f"{new_count:,} new to DB{skipped}, "
                     f"{fan['completed']:,}/{fan['submitted']:,} companies reached"
                 )
             self.health.record_ats_platform_result(

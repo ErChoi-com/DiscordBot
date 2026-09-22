@@ -168,7 +168,7 @@ def test_ashby_and_paylocity_shapes_defer_the_conversion(monkeypatch, conversion
     """The two shapes that convert HTML hand _board_rows a callable."""
     _archive_holds(monkeypatch, {"https://jobs.ashbyhq.com/acme/1"})
     monkeypatch.setattr(a, "_is_dead", lambda p, s: False)
-    monkeypatch.setattr(a, "_fetch_board_json", lambda p, s, u: {"jobs": [
+    monkeypatch.setattr(a, "_fetch_board_json", lambda p, s, u, **kw: {"jobs": [
         {"title": "Held", "location": "Toronto", "jobUrl": "https://jobs.ashbyhq.com/acme/1",
          "publishedAt": "2026-09-01", "descriptionHtml": "<p>held</p>"},
         {"title": "New", "location": "Toronto", "jobUrl": "https://jobs.ashbyhq.com/acme/2",

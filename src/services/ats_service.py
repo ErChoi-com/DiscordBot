@@ -23,6 +23,7 @@ from urllib.parse import parse_qs, quote, unquote, urlencode, urlparse
 
 import requests
 
+from services import ats_etags
 from services import capacity
 from services import job_level
 from services.net_util import retry_backoff_delay
@@ -144,6 +145,34 @@ DEAD_SLUG_RECHECK_SPREAD_DAYS: int = 7
 # downstream.
 ATS_ARCHIVE_DEDUP_ENABLED: bool = True
 
+# Boards whose whole job list arrives in ONE response, and so may be skipped
+# outright when the server answers a conditional request with 304. See
+# services.ats_etags for what a 304 is taken to mean.
+#
+# Membership is a statement about the REQUEST, not about the platform:
+#
+#   * A paged fetcher is excluded (smartrecruiters, oracle). A validator is per
+#     URL, so revalidating page one says nothing about page two, and "the board
+#     is unchanged" is not a conclusion one page can support.
+#   * A multi-request fetcher is excluded (workday posts a query, icims reads a
+#     sitemap then a page per posting, bamboohr reads a feed then details).
+#   * applicantpro is here for its JSON endpoint only. Its HTML page at /jobs/
+#     carries a board id and no postings, so it would answer 304 indefinitely
+#     while the jobs behind it changed -- the one shape of this optimisation
+#     that loses postings silently. paylocity and jazzhr and jobvite are the
+#     opposite case: their HTML carries the postings themselves, so a 304 on
+#     the page really does mean the board is unchanged.
+#
+# Both this roster AND an explicit revalidate=True at the call site are
+# required before a conditional header is sent. The call site asserts "this one
+# request is the whole board"; the roster is the single switch for turning a
+# platform off without hunting for its call sites.
+ATS_REVALIDATED_PLATFORMS: frozenset[str] = frozenset({
+    GREENHOUSE, LEVER, ASHBY, WORKABLE, BREEZY, RECRUITEE,
+    TEAMTAILOR, RIPPLING, JAZZHR, JOBVITE, PAYLOCITY, APPLICANTPRO,
+    PERSONIO,
+})
+
 REQUEST_TIMEOUT: int = 30
 
 # Lever's US and EU regions are separate deployments and a company exists in
@@ -167,6 +196,41 @@ def _make_headers(extra: dict[str, str] | None = None) -> dict[str, str]:
     if extra:
         h.update(extra)
     return h
+
+
+def _conditional_headers(platform: str, url: str, revalidate: bool) -> dict[str, str]:
+    """Validators to send for this board fetch, or {} to ask unconditionally.
+
+    Two gates, both of which must open. `revalidate` is the CALL SITE saying
+    "this single request is the entire board"; the roster is the platform-level
+    switch. Either one alone would be enough to send the header, which is
+    exactly the mistake worth making impossible: a paged fetcher on a rostered
+    platform would otherwise revalidate page one and conclude the board was
+    unchanged.
+    """
+    if not revalidate or platform not in ATS_REVALIDATED_PLATFORMS:
+        return {}
+    return ats_etags.conditional_headers(platform, url)
+
+
+def _handle_not_modified(platform: str, slug: str, sent_validator: bool) -> bool:
+    """Whether a 304 may be read as "this board is unchanged".
+
+    Only when we actually sent a validator. A 304 to an unconditional request
+    is a server behaving incorrectly, and reading it as "unchanged" would drop
+    a board's postings on the strength of a response we cannot interpret. It is
+    counted and the fetch fails instead, which costs one cycle and no data.
+
+    A genuine 304 is also proof the board is there, so it marks the slug alive
+    and arms the refusal breaker's "answered" flag exactly as a 200 would --
+    without which a fleet whose head was entirely cached could never clear it.
+    """
+    if not sent_validator:
+        return False
+    _note_board_answered(platform)
+    _mark_alive(platform, slug)
+    ats_etags.note_unchanged(platform)
+    return True
 
 
 _HTTP_LOCAL = threading.local()
@@ -657,6 +721,17 @@ _geo_admin1_name: dict = {}
 _iso_country_codes: set[str] = set()
 _ca_us_subdiv_codes: dict[str, str] = {}
 _geo_loaded = False
+# pycountry's tables come from an installed package and cannot fail the way
+# geo.db can, so they are tracked separately -- otherwise a retry of the db
+# load would walk pycountry's ~5k subdivisions again for nothing.
+_countries_loaded = False
+_geo_failures = 0
+_geo_next_retry = 0.0
+# Long enough that a genuinely missing geo.db costs one cheap failed connect
+# every couple of minutes rather than one per lookup, short enough that a
+# process which started during a momentary lock is matching on cities again
+# within a scrape cycle instead of never.
+GEO_RETRY_INTERVAL_S = 120.0
 # _ensure_geo_loaded is first reached from inside the per-slug thread pools, so
 # without this every worker on a cold process starts its own 632k-row load, and
 # because _geo_loaded only flips at the end, threads could read a half-populated
@@ -669,12 +744,17 @@ def _ensure_geo_loaded() -> None:
     with _geo_lock:
         if _geo_loaded:
             return
+        global _geo_next_retry
+        now = time.monotonic()
+        if _geo_failures and now < _geo_next_retry:
+            return
+        _geo_next_retry = now + GEO_RETRY_INTERVAL_S
         _load_geo_into_globals()
 
 
 def _load_geo_into_globals() -> None:
-    global _geo_cities, _geo_admin1_name, _geo_loaded
-    global _iso_country_codes, _ca_us_subdiv_codes
+    global _geo_cities, _geo_admin1_name, _geo_loaded, _countries_loaded
+    global _iso_country_codes, _ca_us_subdiv_codes, _geo_failures
     import pycountry
 
     try:
@@ -685,19 +765,38 @@ def _load_geo_into_globals() -> None:
         # error surfaces as "no such table: geo_cities" on first lookup and
         # would otherwise propagate out of every ATS location filter.
         # Degrade to country-only matching instead of taking the scrape down.
-        print(
-            f"[ats] geo.db unavailable ({exc}). City/region matching disabled; "
-            "run: python scripts/build_geo_db.py"
-        )
+        #
+        # Degrade, but do NOT latch. _geo_loaded used to be set here too, so a
+        # single failure disabled city matching for the life of the process --
+        # and the cheapest way to get one is a momentary lock at startup, which
+        # is transient and was being treated as permanent. Measured: the bot
+        # lost city matching for a whole run to a five-second contention that
+        # had cleared minutes later.
         _geo_cities, _geo_admin1_name = {}, {}
+        if not _geo_failures:
+            print(
+                f"[ats] geo.db unavailable ({exc}). City/region matching off for "
+                f"now; retrying every {int(GEO_RETRY_INTERVAL_S)}s. If this "
+                "persists, run: python scripts/build_geo_db.py"
+            )
+        _geo_failures += 1
+    else:
+        if _geo_failures:
+            print(
+                f"[ats] geo.db recovered after {_geo_failures} failed attempt(s); "
+                f"city/region matching is back on ({len(_geo_cities):,} cities)"
+            )
+        _geo_failures = 0
+        _geo_loaded = True
 
-    _iso_country_codes.update(c.alpha_2 for c in pycountry.countries)
-    for _sub in pycountry.subdivisions:
-        if _sub.country_code in ("CA", "US"):
-            _short = _sub.code.split("-", 1)[1]
-            if _short not in _ca_us_subdiv_codes:
-                _ca_us_subdiv_codes[_short] = _sub.country_code
-    _geo_loaded = True
+    if not _countries_loaded:
+        _iso_country_codes.update(c.alpha_2 for c in pycountry.countries)
+        for _sub in pycountry.subdivisions:
+            if _sub.country_code in ("CA", "US"):
+                _short = _sub.code.split("-", 1)[1]
+                if _short not in _ca_us_subdiv_codes:
+                    _ca_us_subdiv_codes[_short] = _sub.country_code
+        _countries_loaded = True
 
 _country_lookup_cache: dict[str, str | None] = {}
 
@@ -1110,7 +1209,8 @@ def _scrape_greenhouse(slug: str, keywords: str, location: str, max_jobs: int) -
     # "description" -- so every Greenhouse job was being scored on its title
     # alone, invisible to matching rather than merely sparse.
     url = f"https://boards-api.greenhouse.io/v1/boards/{slug}/jobs?content=true"
-    headers = _make_headers()
+    validators = _conditional_headers(GREENHOUSE, url, True)
+    headers = _make_headers(validators)
     resp = None
     for attempt in range(3):
         try:
@@ -1119,7 +1219,10 @@ def _scrape_greenhouse(slug: str, keywords: str, location: str, max_jobs: int) -
             return []
         if resp.status_code == 200:
             _mark_alive(GREENHOUSE, slug)
+            ats_etags.record(GREENHOUSE, slug, url, getattr(resp, "headers", {}))
             break
+        if resp.status_code == 304 and _handle_not_modified(GREENHOUSE, slug, bool(validators)):
+            return []
         if resp.status_code in (404, 410):
             _mark_dead(GREENHOUSE, slug)
             return []
@@ -1133,6 +1236,7 @@ def _scrape_greenhouse(slug: str, keywords: str, location: str, max_jobs: int) -
     try:
         data = resp.json()
     except Exception:
+        ats_etags.forget(GREENHOUSE, url)
         return []
 
     rows: list[dict[str, Any]] = []
@@ -1194,19 +1298,31 @@ def _scrape_lever(slug: str, keywords: str, location: str, max_jobs: int) -> lis
     resp = None
     for host in _LEVER_API_HOSTS:
         url = f"https://{host}/v0/postings/{slug}"
+        # Per host, not per slug: a company lives in exactly one region, and
+        # keying the validator on the URL means the region that 404s can never
+        # replay the validator belonging to the region that answers.
+        validators = _conditional_headers(LEVER, url, True)
+        # A fresh dict per host rather than updating `headers` in place: the US
+        # host is tried first and a company lives in exactly one region, so
+        # carrying the US validator into the EU request would ask about a body
+        # that host never sent.
+        req_headers = {**headers, **validators}
         for attempt in range(3):
             try:
-                resp = _http_get(url, headers=headers, timeout=REQUEST_TIMEOUT)
+                resp = _http_get(url, headers=req_headers, timeout=REQUEST_TIMEOUT)
             except Exception:
                 return []
             if resp.status_code == 200:
                 _mark_alive(LEVER, slug)
+                ats_etags.record(LEVER, slug, url, getattr(resp, "headers", {}))
                 break
+            if resp.status_code == 304 and _handle_not_modified(LEVER, slug, bool(validators)):
+                return []
             if resp.status_code in (404, 410):
                 break            # wrong region; try the next host
             if resp.status_code in (429, 503, 502) and attempt < 2:
                 time.sleep(retry_backoff_delay(attempt))
-                headers["User-Agent"] = random.choice(USER_AGENTS)
+                req_headers["User-Agent"] = random.choice(USER_AGENTS)
                 continue
             return []
         if resp is not None and resp.status_code == 200:
@@ -1221,9 +1337,11 @@ def _scrape_lever(slug: str, keywords: str, location: str, max_jobs: int) -> lis
     try:
         postings = resp.json()
     except Exception:
+        ats_etags.forget(LEVER, url)
         return []
 
     if not isinstance(postings, list):
+        ats_etags.forget(LEVER, url)
         return []
 
     rows: list[dict[str, Any]] = []
@@ -1312,7 +1430,8 @@ def _scrape_ashby(slug: str, keywords: str, location: str, max_jobs: int) -> lis
         return []
     data = _fetch_board_json(
         ASHBY, slug,
-        f"https://api.ashbyhq.com/posting-api/job-board/{slug}?includeCompensation=true")
+        f"https://api.ashbyhq.com/posting-api/job-board/{slug}?includeCompensation=true",
+        revalidate=True, expect=dict)
     if not isinstance(data, dict):
         return []
 
@@ -2141,7 +2260,8 @@ def _note_board_refused(platform: str) -> bool:
         return True
 
 
-def _fetch_board_json(platform: str, slug: str, url: str) -> Any:
+def _fetch_board_json(platform: str, slug: str, url: str, revalidate: bool = False,
+                      expect: type | tuple[type, ...] | None = None) -> Any:
     """GET a board's JSON, handling retries and dead-marking. None on failure.
 
     Marks dead only on 404/410, a definite "no such board". A 403 or 429 is the
@@ -2155,7 +2275,8 @@ def _fetch_board_json(platform: str, slug: str, url: str) -> Any:
     if platform_is_refusing(platform):
         return None
 
-    headers = _make_headers()
+    validators = _conditional_headers(platform, url, revalidate)
+    headers = _make_headers(validators)
     for attempt in range(3):
         try:
             resp = _http_get(url, headers=headers, timeout=REQUEST_TIMEOUT)
@@ -2164,10 +2285,28 @@ def _fetch_board_json(platform: str, slug: str, url: str) -> Any:
         if resp.status_code == 200:
             _note_board_answered(platform)
             _mark_alive(platform, slug)
+            if revalidate:
+                ats_etags.record(platform, slug, url, getattr(resp, "headers", {}))
             try:
-                return resp.json()
+                data = resp.json()
             except Exception:
+                # The body a 200 returned could not be read, so the validator
+                # just buffered for it describes a board this process never
+                # parsed. Keeping it would skip the board next cycle on the
+                # strength of a parse that failed.
+                ats_etags.forget(platform, url)
                 return None
+            if expect is not None and not isinstance(data, expect):
+                # Valid JSON of the wrong shape is the same failure wearing a
+                # different hat: the caller will discard it, so the validator
+                # must go too. Centralised here rather than left to each
+                # scraper's isinstance check, because a caller that forgot
+                # would cache a board it could not read and skip it thereafter.
+                ats_etags.forget(platform, url)
+                return None
+            return data
+        if resp.status_code == 304 and _handle_not_modified(platform, slug, bool(validators)):
+            return None
         if resp.status_code in (404, 410):
             # A real answer about a real board, so it also proves the platform
             # is talking to us -- otherwise a fleet whose sampled head is all
@@ -2269,7 +2408,8 @@ def _scrape_workable(slug: str, keywords: str, location: str, max_jobs: int) -> 
         return []
     data = _fetch_board_json(
         WORKABLE, slug,
-        f"https://apply.workable.com/api/v1/widget/accounts/{slug}?details=true")
+        f"https://apply.workable.com/api/v1/widget/accounts/{slug}?details=true",
+        revalidate=True, expect=dict)
     if not isinstance(data, dict):
         return []
     return _board_rows(
@@ -2285,7 +2425,8 @@ def _scrape_workable(slug: str, keywords: str, location: str, max_jobs: int) -> 
 def _scrape_breezy(slug: str, keywords: str, location: str, max_jobs: int) -> list[dict[str, Any]]:
     if _is_dead(BREEZY, slug):
         return []
-    data = _fetch_board_json(BREEZY, slug, f"https://{slug}.breezy.hr/json")
+    data = _fetch_board_json(BREEZY, slug, f"https://{slug}.breezy.hr/json",
+                             revalidate=True, expect=list)
     if not isinstance(data, list):
         return []
 
@@ -2366,7 +2507,8 @@ def _scrape_smartrecruiters(slug: str, keywords: str, location: str, max_jobs: i
 def _scrape_recruitee(slug: str, keywords: str, location: str, max_jobs: int) -> list[dict[str, Any]]:
     if _is_dead(RECRUITEE, slug):
         return []
-    data = _fetch_board_json(RECRUITEE, slug, f"https://{slug}.recruitee.com/api/offers/")
+    data = _fetch_board_json(RECRUITEE, slug, f"https://{slug}.recruitee.com/api/offers/",
+                             revalidate=True, expect=dict)
     if not isinstance(data, dict):
         return []
     return _board_rows(
@@ -2385,7 +2527,8 @@ def _scrape_teamtailor(slug: str, keywords: str, location: str, max_jobs: int) -
     if _is_dead(TEAMTAILOR, slug):
         return []
     # A JSON Feed document, so the jobs are under "items".
-    data = _fetch_board_json(TEAMTAILOR, slug, f"https://{slug}.teamtailor.com/jobs.json")
+    data = _fetch_board_json(TEAMTAILOR, slug, f"https://{slug}.teamtailor.com/jobs.json",
+                             revalidate=True, expect=dict)
     if not isinstance(data, dict):
         return []
 
@@ -2421,7 +2564,8 @@ def _scrape_rippling(slug: str, keywords: str, location: str, max_jobs: int) -> 
         return []
     data = _fetch_board_json(
         RIPPLING, slug,
-        f"https://api.rippling.com/platform/api/ats/v1/board/{slug}/jobs")
+        f"https://api.rippling.com/platform/api/ats/v1/board/{slug}/jobs",
+        revalidate=True, expect=list)
     if not isinstance(data, list):
         return []
 
@@ -2726,13 +2870,14 @@ def _enrich_budget(max_jobs: int, location: str) -> int:
     return min(max_jobs * _JOBVITE_LOCATION_OVERFETCH, _JOBVITE_MAX_CANDIDATES)
 
 
-def _fetch_board_html(platform: str, slug: str, url: str) -> str:
+def _fetch_board_html(platform: str, slug: str, url: str, revalidate: bool = False) -> str:
     """GET a rendered board page. Empty string on failure.
 
     Same dead-marking rule as the JSON boards: 404/410 marks, everything else
     is a failure to read rather than evidence the company is gone.
     """
-    headers = _make_headers({"Accept": "text/html,application/xhtml+xml"})
+    validators = _conditional_headers(platform, url, revalidate)
+    headers = _make_headers({"Accept": "text/html,application/xhtml+xml", **validators})
     for attempt in range(3):
         try:
             resp = _http_get(url, headers=headers, timeout=REQUEST_TIMEOUT)
@@ -2740,7 +2885,11 @@ def _fetch_board_html(platform: str, slug: str, url: str) -> str:
             return ""
         if resp.status_code == 200:
             _mark_alive(platform, slug)
+            if revalidate:
+                ats_etags.record(platform, slug, url, getattr(resp, "headers", {}))
             return resp.text or ""
+        if resp.status_code == 304 and _handle_not_modified(platform, slug, bool(validators)):
+            return ""
         if resp.status_code in (404, 410):
             _mark_dead(platform, slug)
             return ""
@@ -2769,7 +2918,8 @@ _JAZZHR_LOC = re.compile(r'fa-map-marker[^>]*></i>\s*([^<]*)', re.S)
 def _scrape_jazzhr(slug: str, keywords: str, location: str, max_jobs: int) -> list[dict[str, Any]]:
     if _is_dead(JAZZHR, slug):
         return []
-    html = _fetch_board_html(JAZZHR, slug, f"https://{slug}.applytojob.com/apply")
+    html = _fetch_board_html(JAZZHR, slug, f"https://{slug}.applytojob.com/apply",
+                             revalidate=True)
     if not html:
         return []
     rows: list[dict[str, Any]] = []
@@ -2808,7 +2958,8 @@ _JOBVITE_ROW = re.compile(
 def _scrape_jobvite(slug: str, keywords: str, location: str, max_jobs: int) -> list[dict[str, Any]]:
     if _is_dead(JOBVITE, slug):
         return []
-    html = _fetch_board_html(JOBVITE, slug, f"https://jobs.jobvite.com/{slug}")
+    html = _fetch_board_html(JOBVITE, slug, f"https://jobs.jobvite.com/{slug}",
+                             revalidate=True)
     if not html:
         return []
     # The listing renders "2 Locations" for any multi-site posting, which is not
@@ -2876,7 +3027,8 @@ def _scrape_applicantpro(slug: str, keywords: str, location: str, max_jobs: int)
     params = quote(json.dumps({"isInternal": 0, "showLocation": 1}))
     data = _fetch_board_json(
         APPLICANTPRO, slug,
-        f"https://{slug}.applicantpro.com/core/jobs/{found.group(1)}?getParams={params}")
+        f"https://{slug}.applicantpro.com/core/jobs/{found.group(1)}?getParams={params}",
+        revalidate=True, expect=dict)
     if not isinstance(data, dict):
         return []
     jobs = (data.get("data") or {}).get("jobs")
@@ -2935,11 +3087,14 @@ def _scrape_paylocity(slug: str, keywords: str, location: str, max_jobs: int) ->
         return []
     html_text = _fetch_board_html(
         PAYLOCITY, slug,
-        f"https://recruiting.paylocity.com/recruiting/jobs/All/{slug}")
+        f"https://recruiting.paylocity.com/recruiting/jobs/All/{slug}",
+        revalidate=True)
     if not html_text:
         return []
     found = _PAYLOCITY_PAGEDATA.search(html_text)
     if not found:
+        ats_etags.forget(
+            PAYLOCITY, f"https://recruiting.paylocity.com/recruiting/jobs/All/{slug}")
         # A board that renders without pageData is one this cannot read. Not a
         # 404, so it is not marked dead -- unreadable is not the same as gone.
         return []
@@ -3074,11 +3229,14 @@ def _scrape_personio(slug: str, keywords: str, location: str, max_jobs: int) -> 
         return []
 
     url = f"https://{slug}.jobs.personio.de/xml?language=en"
+    validators = _conditional_headers(PERSONIO, url, True)
     try:
-        resp = _http_get(url, headers=_make_headers(), timeout=REQUEST_TIMEOUT)
+        resp = _http_get(url, headers=_make_headers(validators), timeout=REQUEST_TIMEOUT)
     except Exception:
         return []
 
+    if resp.status_code == 304 and _handle_not_modified(PERSONIO, slug, bool(validators)):
+        return []
     if resp.status_code in (404, 410):
         _note_board_answered(PERSONIO)
         _mark_dead(PERSONIO, slug)
@@ -3098,6 +3256,9 @@ def _scrape_personio(slug: str, keywords: str, location: str, max_jobs: int) -> 
         return []
     _note_board_answered(PERSONIO)
     _mark_alive(PERSONIO, slug)
+    # After the parse, not before it: a feed this process could not read must
+    # not leave a validator behind that would skip the board next cycle.
+    ats_etags.record(PERSONIO, slug, url, getattr(resp, "headers", {}))
 
     def _text(node: Any, tag: str) -> str:
         found = node.find(tag)
@@ -3301,6 +3462,10 @@ def scrape_ats_platform(
     # may well answer now, and the breaker must never outlive the fan-out that
     # opened it.
     reset_refusal_breaker(platform)
+    # Loads this platform's stored validators once, here, rather than per board
+    # from fifty fetch threads; also discards anything a previous fan-out
+    # buffered but never committed. See services.ats_etags.
+    ats_etags.reset(platform)
 
     if company_slugs is None:
         company_slugs = load_company_lists().get(platform, [])
@@ -3326,6 +3491,11 @@ def scrape_ats_platform(
             else capacity.timeout(_fanout_budget(len(company_slugs), workers))
         )
         per_slug = _collect_results(futures, effective_budget)
+        # Only the boards whose rows survived the deadline may cache a
+        # validator. A fetch abandoned in flight has already been through the
+        # 200 branch and offered one; promoting that would skip a board whose
+        # postings never reached the archive. See ats_etags.promote.
+        ats_etags.promote(platform, per_slug.keys())
         # How much of the fleet this cycle actually reached. _collect_results
         # only printed the cancelled count, and reasoning about coverage from
         # that alone is how "43-100% of companies reached" was once misread as
