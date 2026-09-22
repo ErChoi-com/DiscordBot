@@ -357,6 +357,11 @@ class PriorityWorkScheduler:
             queued = len(self._heap)
             queued_interactive = sum(1 for t in self._heap if t.tier == INTERACTIVE)
             queued_promoted = sum(1 for t in self._heap if t.tier == PROMOTED)
+            # Waiting labels, not just tier counts. A caller sizing its own
+            # share of the pool has to be able to tell its queued work apart
+            # from everyone else's; the tier totals cannot, so ATS was
+            # subtracting its own backlog from its own budget.
+            queued_labels = [t.label for t in self._heap if t.label]
             in_flight = sorted(
                 (
                     {"label": label, "age_seconds": round(now - started, 1)}
@@ -378,6 +383,7 @@ class PriorityWorkScheduler:
                 # Anything not interactive or promoted is still plain
                 # background; keeping the old key's meaning intact.
                 "queued_background": queued - queued_interactive - queued_promoted,
+                "queued_labels": queued_labels,
                 "in_flight": in_flight,
             }
         with self._history_lock:

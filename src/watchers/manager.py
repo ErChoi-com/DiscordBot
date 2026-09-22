@@ -16,6 +16,7 @@ _T = TypeVar("_T")
 import discord
 
 from config import AppConfig
+from services import capacity
 from services import job_service, reddit_service
 from services import platform_support
 from services.ats_service import ATS_PLATFORMS as _ATS_PLATFORMS, BAMBOOHR as _BAMBOOHR, scrape_ats_platform as _scrape_ats_platform
@@ -120,6 +121,41 @@ ATS_VALIDATION_BUDGET_S = 900.0
 ATS_HARVEST_BUDGET_S = 900.0
 
 
+# Smallest per-platform budget the shrink below may hand out. Under this a
+# platform cannot finish even a small fleet, so a cycle that reached every
+# platform for 200s each would be worse than one that reached most of them
+# properly -- past here, truncation is the better trade.
+ATS_PLATFORM_TIMEOUT_FLOOR_S = 300
+
+
+def ats_effective_platform_timeout(
+    platform_count: int,
+    workers: int,
+    platform_timeout: int | float | None = None,
+) -> int:
+    """The per-platform budget that actually lets every wave run on THIS host.
+
+    Raising the configured budget to 1800s bought each platform far more of
+    its fleet, but it also broke the invariant the cycle bound exists to hold:
+    18 platforms one-at-a-time is 18 waves, and 18 x 1800s is well past the
+    four-hour cap, so the last waves were cancelled wholesale and the cycle
+    still returned looking like a success.
+
+    Shrinking the per-platform budget to fit is the honest trade. A wide host
+    is untouched -- 18 platforms over 12 workers is two waves, and two times
+    1800s is comfortably inside the cap -- so this only binds where the host
+    genuinely cannot afford the full budget, and there it hands every platform
+    a smaller turn rather than handing some of them none at all.
+    """
+    configured = platform_timeout or ATS_PLATFORM_TIMEOUT_S
+    waves = max(1, math.ceil(max(platform_count, 1) / max(workers, 1)))
+    affordable = ATS_CYCLE_TIMEOUT_CAP_S / waves
+    # The floor bounds the SHRINK; it must never raise a budget that was
+    # deliberately configured lower, or a caller asking for a short bound
+    # (a test, or a host tuned down on purpose) would silently get 300s.
+    return min(configured, max(ATS_PLATFORM_TIMEOUT_FLOOR_S, affordable))
+
+
 def ats_cycle_timeout(
     platform_count: int,
     workers: int,
@@ -138,7 +174,7 @@ def ats_cycle_timeout(
     a wave, on any host, which is the failure mode this codebase keeps finding:
     something stops happening and nothing says so.
     """
-    per_platform = int(platform_timeout or ATS_PLATFORM_TIMEOUT_S)
+    per_platform = ats_effective_platform_timeout(platform_count, workers, platform_timeout)
     waves = max(1, math.ceil(max(platform_count, 1) / max(workers, 1)))
     return min(waves * per_platform, ATS_CYCLE_TIMEOUT_CAP_S)
 
@@ -233,6 +269,29 @@ def ats_platform_slots(workers: int, reserved_interactive: int = 0) -> int:
     return max(1, general // 2)
 
 
+def _iter_task_labels(entries: Any) -> Iterator[str]:
+    """Yield a task label from each scheduler entry, whatever shape it arrives in.
+
+    stats() gives in_flight as {"label": ..., "age_seconds": ...} and
+    queued_labels as bare strings; tests have historically passed tuples.
+    Reading only one of those shapes is what broke the slot maths, so read
+    all three rather than trusting any single one.
+    """
+    for item in entries or []:
+        if isinstance(item, dict):
+            label = item.get("label")
+        elif isinstance(item, (tuple, list)):
+            label = item[0] if item else None
+        else:
+            label = item
+        if label:
+            yield str(label)
+
+
+def _is_ats_label(label: str) -> bool:
+    return label.startswith(scheduler_labels.ATS_SCRAPE)
+
+
 def dynamic_ats_platform_slots(
     scheduler_or_stats: Any,
     override: int | None = None,
@@ -262,25 +321,47 @@ def dynamic_ats_platform_slots(
     reserved = max(0, int(stats.get("reserved_interactive", 0) or 0))
     general = max(1, workers - reserved)
 
-    # Count active non-ATS work currently holding workers
-    in_flight = stats.get("in_flight") or []
-    other_in_flight = 0
-    for item in in_flight:
-        label = item[0] if isinstance(item, (tuple, list)) and item else str(item)
-        if label and not str(label).startswith("ats_scrape"):
-            other_in_flight += 1
-
-    # Count competing tasks waiting in queue
-    queued_competing = (
-        int(stats.get("queued_interactive", 0) or 0)
-        + int(stats.get("queued_promoted", 0) or 0)
-        + int(stats.get("queued_background", 0) or 0)
+    # Count active non-ATS work currently holding workers. stats() reports
+    # in_flight as dicts; a tuple/str reader silently matched none of them and
+    # scored every running ATS platform as a competitor, so the pool throttled
+    # itself to the floor the moment it started working.
+    other_in_flight = sum(
+        1 for label in _iter_task_labels(stats.get("in_flight")) if not _is_ats_label(label)
     )
+
+    # Count competing tasks waiting in queue. Same trap on the queue side: the
+    # tier totals include ATS's own backlog, so a saturated pool subtracted
+    # ATS's waiting platforms from ATS's own budget. Prefer real labels.
+    queued_labels = stats.get("queued_labels")
+    if queued_labels is None:
+        queued_competing = (
+            int(stats.get("queued_interactive", 0) or 0)
+            + int(stats.get("queued_promoted", 0) or 0)
+            + int(stats.get("queued_background", 0) or 0)
+        )
+    else:
+        queued_competing = sum(
+            1 for label in _iter_task_labels(queued_labels) if not _is_ats_label(label)
+        )
 
     # Floor: safe minimum so ATS never completely stalls (at least general // 3, min 1)
     floor = min_slots if min_slots is not None else max(1, general // 3)
-    # Ceiling: always leave at least 1 worker for unexpected watcher wakeups
-    ceiling = max_slots if max_slots is not None else max(1, general - 1)
+    # Ceiling: leave real room for the watcher fleet, not a token single slot.
+    #
+    # `general - 1` looks safe and is not, because this gate only decides who
+    # STARTS. A platform holds its slot for up to the full per-platform budget
+    # -- half an hour now, up from ten minutes -- and nothing reclaims it when
+    # a watcher wakes. So a cycle that happens to begin while the pool is idle
+    # pins 9 of 10 general workers for thirty minutes, and the nine channel and
+    # reddit watchers behind it share the one that is left. The recalculation
+    # reads as if it throttles back under load; for the life of a platform it
+    # cannot.
+    #
+    # Reserving a quarter of the general pool (floored at 2) keeps a couple of
+    # watchers able to start at any point in a cycle while still letting ATS
+    # take most of an otherwise idle host -- the expansion this is for.
+    watcher_headroom = max(2, general // 4)
+    ceiling = max_slots if max_slots is not None else max(1, general - watcher_headroom)
 
     # Dynamic available: general workers minus competing demand
     dynamic_available = general - other_in_flight - queued_competing
@@ -610,6 +691,8 @@ class WatcherManager:
     def format_job_watcher_message(item: dict[str, Any]) -> str:
         site_label = str(item.get("site_label") or "Unknown site")
         title = str(item.get("title") or "(job)").strip()
+        from services.location_norm import standardize_title_location
+        title = standardize_title_location(title, item.get("location"))
         if len(title) > 220:
             title = f"{title[:217].rstrip()}..."
 
@@ -966,9 +1049,7 @@ class WatcherManager:
         from services import ats_service
 
         workers = ats_service.fanout_workers(platform, fleet_size)
-        budget = getattr(
-            self.config, "ats_platform_fanout_budget_seconds", ATS_PLATFORM_FANOUT_BUDGET_S
-        )
+        budget = self._ats_fanout_budget_seconds()
         floor = ats_service.fanout_capacity(budget, workers)
         fan = self._ats_last_fanout(platform)
         return ats_fanout_cap(
@@ -1494,32 +1575,56 @@ class WatcherManager:
             def _scrape_one(platform: str) -> list[dict[str, Any]]:
                 return self._scrape_one_platform(platform)
 
+            self._ats_cycle_platform_count = len(platforms)
             cycle_started_ts = datetime.now(timezone.utc).timestamp()
             try:
                 async def _scrape_one_bounded(platform: str) -> list[dict[str, Any]]:
                     try:
-                        timeout = getattr(
-                            self.config, "ats_platform_timeout_seconds", ATS_PLATFORM_TIMEOUT_S
+                        # The same shrink the cycle bound is derived from. Taking
+                        # the configured value here instead would let a platform
+                        # hold a slot for longer than the cycle can afford, which
+                        # is how the last waves got cancelled unnoticed.
+                        timeout = ats_effective_platform_timeout(
+                            len(platforms),
+                            dynamic_ats_platform_slots(self.scheduler),
+                            getattr(
+                                self.config,
+                                "ats_platform_timeout_seconds",
+                                ATS_PLATFORM_TIMEOUT_S,
+                            ),
                         )
+                        drain_margin = min(
+                            float(getattr(
+                                self.config,
+                                "ats_platform_drain_margin_seconds",
+                                ATS_PLATFORM_DRAIN_MARGIN_S,
+                            )),
+                            float(timeout) * 0.25,
+                        )
+                        # Add drain margin headroom to the outer watchdog so that scheduler queue
+                        # latency, worker thread shutdown, dedup against the archive index, and
+                        # database logging (log_jobs) cannot falsely cause asyncio.wait_for to kill
+                        # the platform and drop its scraped listings when the inner fanout respected its bound.
                         return await asyncio.wait_for(
                             self._tracked_to_thread(
                                 _scrape_one, platform, label=scheduler_labels.ats_scrape_label(platform)
                             ),
-                            timeout=timeout,
+                            timeout=timeout + drain_margin,
                         )
                     except Exception as exc:
-                        # A platform cut off at the 600s bound is exactly when
-                        # coverage matters most -- without it the log says the
-                        # cycle failed but not how far it got.
                         fan = self._ats_last_fanout(platform)
                         print(
                             f"[ats-scrape] {platform} timed out or errored: "
                             f"{exception_text(exc)} ({fanout_reached(fan)})"
                         )
-                        health_tracker.record_ats_platform_result(
-                            platform, 0, error=exception_text(exc),
-                            submitted=fan["submitted"], completed=fan["completed"],
-                        )
+                        # If the platform already completed and recorded its results,
+                        # do not falsely overwrite them with an error.
+                        ph = health_tracker._ats.per_platform.get(platform)
+                        if not (ph and ph.last_job_count > 0 and not ph.last_was_error):
+                            health_tracker.record_ats_platform_result(
+                                platform, 0, error=exception_text(exc),
+                                submitted=fan["submitted"], completed=fan["completed"],
+                            )
                         return []
 
                 # Each platform is its own scheduler submission (BACKGROUND tier,
@@ -1586,6 +1691,38 @@ class WatcherManager:
                 )
                 print(f"[ats-scrape] Scrape cycle error: {exception_text(exc)}")
 
+    # Platform count for the cycle in progress; the fan-out and timeout
+    # shrink are both derived from it. Zero means "assume the full roster".
+    _ats_cycle_platform_count: int = 0
+
+    def _ats_fanout_budget_seconds(self) -> int:
+        """Fan-out budget matched to the turn a platform will actually get.
+
+        Both callers used the configured budget directly, which is only right
+        on a host wide enough to afford the configured per-platform timeout.
+        Where the wave count forces that timeout down, a fan-out still sized
+        to the configured value overshoots its own deadline every cycle.
+        """
+        count = self._ats_cycle_platform_count or len(_ATS_PLATFORMS)
+        # Early startup and the fleet-ordering path can both reach here before
+        # the scheduler is attached; fall back to the static split rather than
+        # failing the scrape over a budget lookup.
+        scheduler = getattr(self, "scheduler", None)
+        slots = (
+            dynamic_ats_platform_slots(scheduler)
+            if scheduler is not None
+            else ats_platform_slots(max(2, min(32, round(capacity.cpu_limit()))))
+        )
+        effective = ats_effective_platform_timeout(
+            count,
+            slots,
+            getattr(self.config, "ats_platform_timeout_seconds", ATS_PLATFORM_TIMEOUT_S),
+        )
+        margin = getattr(
+            self.config, "ats_platform_drain_margin_seconds", ATS_PLATFORM_DRAIN_MARGIN_S
+        )
+        return max(60, effective - int(margin))
+
     def _scrape_one_platform(self, platform: str) -> list[dict[str, Any]]:
         """Scrape one platform and record what it managed to reach.
 
@@ -1613,11 +1750,13 @@ class WatcherManager:
                 # That only works if the cycle actually stops when it should,
                 # and without this it did not -- the fan-out's own budget ran
                 # to hours while its caller allowed ten minutes.
-                max_seconds=getattr(
-                    self.config, "ats_platform_fanout_budget_seconds", ATS_PLATFORM_FANOUT_BUDGET_S
-                ),
+                max_seconds=self._ats_fanout_budget_seconds(),
             )
-            new_count = log_jobs(result) if result else 0
+            try:
+                new_count = log_jobs(result) if result else 0
+            except Exception as log_exc:
+                print(f"[ats-scrape] {platform}: error logging jobs to DB ({log_exc})")
+                new_count = 0
             fan = self._ats_last_fanout(platform)
             self._remember_fanout(platform, fan)
             if result:

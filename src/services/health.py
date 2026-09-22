@@ -745,11 +745,13 @@ def build_channel_health_embed(
     ats_embed = _discord.Embed(title="ATS Scrape Loop", color=ats_color)
 
     ats_icon = "🟢" if ats.task_alive else "🔴"
+    boards_reached = sum(ph.total_completed for ph in ats.per_platform.values())
+    boards_note = f" · **{boards_reached:,}** job boards reached"
     ats_lines = [
         f"{ats_icon} **{'Running' if ats.task_alive else 'Not running'}**",
         f"Last run: {_fmt_ago(ats.last_scrape_at)}",
         f"Today: **{ats.scrapes_today}/{ats.daily_cap}** scrapes",
-        f"Session total: **{ats.total_jobs_logged:,}** jobs logged",
+        f"Session total: **{ats.total_jobs_logged:,}** jobs logged{boards_note}",
     ]
     if ats.last_cycle_error and ats.last_cycle_error_at >= ats.last_scrape_at:
         # Only while it is the most recent thing the loop did: a cycle that
@@ -827,13 +829,15 @@ def build_all_health_embed(
 
     ats = tracker.get_ats_health()
     ats_icon = "🟢" if ats.task_alive else "🔴"
+    boards_reached = sum(ph.total_completed for ph in ats.per_platform.values())
     embed.add_field(
         name="ATS Loop",
         value=(
             f"{ats_icon} {'Running' if ats.task_alive else 'Stopped'} · "
             f"last {_fmt_ago(ats.last_scrape_at)} · "
             f"{ats.scrapes_today}/{ats.daily_cap} today · "
-            f"{ats.total_jobs_logged:,} total"
+            f"{ats.total_jobs_logged:,} total · "
+            f"{boards_reached:,} boards"
         ),
         inline=False,
     )

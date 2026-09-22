@@ -23,8 +23,11 @@ def test_dynamic_ats_platform_slots_idle():
         "queued_background": 0,
     }
     slots = dynamic_ats_platform_slots(stats)
-    # Ceiling is general - 1 = 10 - 1 = 9
-    assert slots == 9
+    # Ceiling leaves watcher headroom of max(2, general // 4) = 2, so 10 - 2 = 8.
+    # Not general - 1: the gate only decides who STARTS, and a platform holds
+    # its slot for the full per-platform budget, so a token single free worker
+    # would leave the whole watcher fleet queued behind a 30-minute scrape.
+    assert slots == 8
 
 
 def test_dynamic_ats_platform_slots_with_active_watchers():
@@ -33,19 +36,21 @@ def test_dynamic_ats_platform_slots_with_active_watchers():
         "workers": 12,
         "reserved_interactive": 2,
         "active": 3,
+        # Exactly the shape PriorityWorkScheduler.stats() emits: dicts, not tuples.
         "in_flight": [
-            ("job_scrape:123", 10.0),
-            ("job_scrape:456", 12.0),
-            ("reddit_scrape:wallpapers", 5.0),
-            ("ats_scrape:greenhouse", 20.0),  # ATS doesn't count against itself
+            {"label": "job_scrape:123", "age_seconds": 10.0},
+            {"label": "job_scrape:456", "age_seconds": 12.0},
+            {"label": "reddit_scrape:wallpapers", "age_seconds": 5.0},
+            {"label": "ats_scrape:greenhouse", "age_seconds": 20.0},  # must not count against itself
         ],
         "queued_interactive": 0,
         "queued_promoted": 1,
         "queued_background": 1,
+        "queued_labels": ["semantic_filter:9", "ats_scrape:lever"],
     }
     slots = dynamic_ats_platform_slots(stats)
-    # dynamic_available = 10 - 3 (other in flight) - 2 (queued) = 5
-    assert slots == 5
+    # 10 general - 3 other in flight - 1 competing queued (lever is ours) = 6
+    assert slots == 6
 
 
 def test_dynamic_ats_platform_slots_heavy_load_respects_floor():
@@ -54,10 +59,11 @@ def test_dynamic_ats_platform_slots_heavy_load_respects_floor():
         "workers": 12,
         "reserved_interactive": 2,
         "active": 8,
-        "in_flight": [(f"job_scrape:{i}", 5.0) for i in range(8)],
+        "in_flight": [{"label": f"job_scrape:{i}", "age_seconds": 5.0} for i in range(8)],
         "queued_interactive": 2,
         "queued_promoted": 1,
         "queued_background": 2,
+        "queued_labels": ["job_scrape:a", "job_scrape:b", "job_scrape:c", "job_scrape:d", "job_scrape:e"],
     }
     slots = dynamic_ats_platform_slots(stats)
     # floor is max(1, 10 // 3) = 3
@@ -119,3 +125,52 @@ def test_dynamic_gating_simulation():
         assert active_ats == 0
 
     asyncio.run(_runner())
+
+
+def test_dynamic_slots_reads_a_real_scheduler_not_an_invented_shape():
+    """Regression: the slot maths used to read in_flight as tuples.
+
+    stats() has always emitted dicts, so every running ATS platform fell
+    through the label check and was scored as a competitor -- the pool
+    throttled itself to the floor the moment it started working. The other
+    tests hand-build stats dicts, which is exactly how that drift survived;
+    this one drives the real scheduler so the shapes cannot diverge again.
+    """
+    import threading
+    from services import scheduler_labels
+    from services.priority_scheduler import PriorityWorkScheduler
+
+    sched = PriorityWorkScheduler(max_workers=12, reserved_interactive=2)
+    general = 12 - 2
+    try:
+        ceiling = general - max(2, general // 4)
+        idle = dynamic_ats_platform_slots(sched)
+        assert idle == ceiling, f"idle pool should reach the ceiling, got {idle}"
+
+        release = threading.Event()
+        running = threading.Semaphore(0)
+
+        def _hold() -> None:
+            running.release()
+            release.wait(10.0)
+
+        # Three genuine ATS platform tasks, labelled the way the cycle labels them.
+        for platform in ("greenhouse", "lever", "ashby"):
+            sched.submit(_hold, label=scheduler_labels.ats_scrape_label(platform))
+        for _ in range(3):
+            assert running.acquire(timeout=10.0), "ATS tasks never started"
+
+        live = sched.stats()
+        assert live["in_flight"], "expected ATS work in flight"
+        assert all(isinstance(e, dict) for e in live["in_flight"]), (
+            "stats() emits dicts; a reader assuming tuples silently matches nothing"
+        )
+
+        busy = dynamic_ats_platform_slots(sched)
+        assert busy == ceiling, (
+            f"ATS must not count its own {len(live['in_flight'])} platforms as "
+            f"competitors, but slots dropped to {busy}"
+        )
+    finally:
+        release.set()
+        sched.shutdown() if hasattr(sched, "shutdown") else None

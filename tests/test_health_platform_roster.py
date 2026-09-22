@@ -293,3 +293,19 @@ def test_a_checkout_without_the_breaker_reports_nothing_rather_than_raising():
     finally:
         if saved is not None:
             ats_service.refusal_report = saved
+
+
+def test_session_total_shows_total_job_boards_reached():
+    t = WatcherHealthTracker()
+    t.set_ats_roster(SIXTEEN)
+    t.record_ats_platform_result("lever", 100, completed=1500, submitted=1500)
+    t.record_ats_platform_result("greenhouse", 500, completed=8000, submitted=8000)
+
+    ats_embed = _ats(t)
+    status_field = _field(ats_embed, "Status")
+    assert "**9,500** job boards reached" in status_field.value
+
+    all_embed = _all(t)
+    loop_field = _field(all_embed, "ATS Loop")
+    assert "9,500 boards" in loop_field.value
+

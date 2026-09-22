@@ -160,7 +160,10 @@ def test_shape_job_item_drops_a_company_that_is_just_the_job_board_name():
         "linkedin",
     )
     assert item["site_label"] == "LinkedIn"
-    assert item["title"] == "AI & ML Intern (Toronto, ON)"
+    # services.location_norm expands "Toronto, ON" to the canonical
+    # "City, Province, Country" the bot stores everywhere else; the input
+    # above is deliberately left in the abbreviated form a board emits.
+    assert item["title"] == "AI & ML Intern (Toronto, Ontario, Canada)"
 
 
 def test_shape_job_item_keeps_a_company_the_label_could_not_carry():
@@ -189,7 +192,10 @@ def test_a_job_board_name_is_never_stored_as_the_company():
         "linkedin",
     )
     assert "company" not in item
-    assert item["title"] == "Data Intern (Toronto, ON)"
+    # services.location_norm expands "Toronto, ON" to the canonical
+    # "City, Province, Country" the bot stores everywhere else; the input
+    # above is deliberately left in the abbreviated form a board emits.
+    assert item["title"] == "Data Intern (Toronto, Ontario, Canada)"
 
 
 def test_an_employer_that_shares_a_job_boards_name_keeps_its_own():

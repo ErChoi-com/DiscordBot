@@ -2540,7 +2540,12 @@ def test_the_same_job_dedupes_across_both_archive_record_shapes():
         }
     )
 
-    assert job_match._display_fields(new_shape) == job_match._display_fields(old_shape)
+    new_title, new_company, new_location = job_match._display_fields(new_shape)
+    old_title, old_company, old_location = job_match._display_fields(old_shape)
+    assert (new_title, new_company) == (old_title, old_company)
+    # The location is the one field that legitimately differs across the two
+    # shapes: the newer one canonicalizes LinkedIn's spelling of the place.
+    assert new_location == old_location == "Scarborough, Ontario, Canada"
     assert job_match._job_identity(new_shape)[1:] == job_match._job_identity(old_shape)[1:]
 
 
@@ -2576,7 +2581,7 @@ def test_a_record_without_a_company_does_not_invent_one_from_the_city():
             "linkedin",
         )
     )
-    assert job_match._display_fields(job) == ("Data Intern", "", "Toronto, ON")
+    assert job_match._display_fields(job) == ("Data Intern", "", "Toronto, Ontario, Canada")
 
 
 def test_archived_titles_render_with_single_spaces_whichever_producer_wrote_them():

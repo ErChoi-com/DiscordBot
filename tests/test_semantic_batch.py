@@ -196,7 +196,7 @@ def test_inference_threads_are_a_bounded_share_of_the_host(monkeypatch):
     assert job_service.semantic_inference_threads() == job_service.SEMANTIC_INFERENCE_THREADS_MAX
 
 
-def test_loading_the_model_bounds_torch(monkeypatch):
+def test_loading_the_model_bounds_torch(monkeypatch, request):
     """set_num_threads is called with the bounded count, after the model
     loads; and the tokenizers' pool is switched off before the import."""
     seen: dict = {}
@@ -208,6 +208,15 @@ def test_loading_the_model_bounds_torch(monkeypatch):
     monkeypatch.setitem(sys.modules, "sentence_transformers", fake_st)
     monkeypatch.setattr(job_service, "semantic_plugin_available", lambda: True)
     monkeypatch.delenv("TOKENIZERS_PARALLELISM", raising=False)
+    # load_semantic_plugin_model is @lru_cache(maxsize=1). By the time a full
+    # run reaches this test another test has already called it for real, so the
+    # body -- and therefore every fake installed above -- never runs and `seen`
+    # stays empty. That is why this passed alone and in this file, and failed
+    # only in the whole suite. Cleared afterwards for the same reason in
+    # reverse: the stub model built here would otherwise be the cached answer
+    # every later test gets back.
+    job_service.load_semantic_plugin_model.cache_clear()
+    request.addfinalizer(job_service.load_semantic_plugin_model.cache_clear)
 
     assert job_service.load_semantic_plugin_model() is not None
     assert seen["threads"] == job_service.semantic_inference_threads()

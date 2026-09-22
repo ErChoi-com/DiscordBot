@@ -25,7 +25,22 @@ VENDORED -- still an unmodified copy, imported by nothing:
                       derived from, so a question about why one of them behaves
                       the way it does has an answer that is not a guess.
 
-tests/test_jba_package_docs.py keeps these two lists honest, because a file
+UNWIRED -- written here, exercised, but nothing in the bot imports it:
+
+    semantic_dedup    cosine dedup over job text. Not adopted (the bot never
+                      imports it -- its only importers are the two
+                      tests/stress_test_*.py files) and not vendored (it is
+                      not an upstream copy; it was written for this repo), so
+                      it had no honest home until this list existed.
+                      SEMANTIC_MODEL_DOCS.md documents a
+                      semantic_dedup_threshold of 0.92 that no running code
+                      reads, and 0.92 measures near-zero recall on full job
+                      text -- where an unused default drifts to. Wiring it in
+                      or deleting it is an open decision, and this list is
+                      here so it stays visible instead of being filed as one
+                      of the other two and forgotten.
+
+tests/test_jba_package_docs.py keeps these three lists honest, because a file
 quietly moving from the second group to the first is exactly how the previous
 description stopped being true.
 """

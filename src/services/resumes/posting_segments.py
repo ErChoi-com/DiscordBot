@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import re
 
-__all__ = ["split_description", "split_points"]
+__all__ = ["split_description", "split_points", "split_spans"]
 
 _HEADERS = [
     "about the role", "about the job", "about the position", "about the team", "about the opportunity",
@@ -214,3 +214,35 @@ def split_description(text: str) -> list[str]:
         if len(re.sub(r"\W", "", piece)) >= 2:
             pieces.append(piece)
     return pieces
+
+
+# Right-edge characters that are formatting rather than content. A colon or a
+# question mark is NOT here: it belongs to the header it closes ("Requirements:",
+# "Why Work With Us?"), and dropping it is what turned a classified-and-kept
+# piece back into "Requirements" -- a bare word the tool extractor then had to
+# guess about. split_description keeps stripping them, so the text the model
+# sees is byte-identical to what it was trained and calibrated on.
+_TRAILING_NOISE = " \t\n-–*•▪●◦·"
+
+
+def split_spans(text: str) -> list[tuple[int, int]]:
+    """`split_description`'s pieces as (start, end) offsets into `text`.
+
+    Same cuts and the same "at least two word characters" filter, so the two
+    lists line up index for index: piece i of split_description is the text
+    between span i's offsets. Callers that need to REMOVE pieces (rather than
+    classify them) rebuild from these offsets, which keeps the surviving text
+    exactly as the posting wrote it -- punctuation, casing and spacing intact.
+    """
+    text = text or ""
+    cuts = [0, *sorted(split_points(text)), len(text)]
+    spans: list[tuple[int, int]] = []
+    for a, b in zip(cuts, cuts[1:]):
+        start, end = a, b
+        while start < end and text[start] in _EDGE_CHARS:
+            start += 1
+        while end > start and text[end - 1] in _TRAILING_NOISE:
+            end -= 1
+        if len(re.sub(r"\W", "", text[start:end].strip(_EDGE_CHARS))) >= 2:
+            spans.append((start, end))
+    return spans

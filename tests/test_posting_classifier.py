@@ -2,9 +2,10 @@ from services.resumes import posting_classifier
 
 
 def test_classifier_fails_open_without_an_artifact(monkeypatch):
+    """No head at all: the description passes through byte-for-byte."""
     monkeypatch.setattr(posting_classifier, "load_posting_classifier", lambda: None)
     text = "Build Python services. Equal opportunity employer."
-    assert posting_classifier.retain_resume_relevant_text(text) == text
+    assert posting_classifier.retain_resume_relevant_text(text, use_engine=False) == text
 
 
 def test_classifier_removes_only_high_confidence_boilerplate(monkeypatch):
@@ -23,7 +24,10 @@ def test_classifier_removes_only_high_confidence_boilerplate(monkeypatch):
         lambda: (Model(), Tokenizer(), posting_classifier.LABELS, 128),
     )
     text = "Build Python services. Equal opportunity employer."
-    assert posting_classifier.retain_resume_relevant_text(text) == "Build Python services."
+    assert (
+        posting_classifier.retain_resume_relevant_text(text, use_engine=False)
+        == "Build Python services."
+    )
 
 
 def test_classifier_drops_all_boilerplate_when_every_piece_is_confidently_boilerplate(monkeypatch):
@@ -42,7 +46,12 @@ def test_classifier_drops_all_boilerplate_when_every_piece_is_confidently_boiler
         lambda: (Model(), Tokenizer(), posting_classifier.LABELS, 128),
     )
     text = "Equal opportunity employer. We value work-life balance."
-    assert posting_classifier.retain_resume_relevant_text(text, threshold=0.5) == ""
+    assert (
+        posting_classifier.retain_resume_relevant_text(
+            text, threshold=0.5, use_engine=False
+        )
+        == ""
+    )
 
 
 def test_default_threshold_is_calibrated_to_point_seven():
@@ -212,3 +221,87 @@ def test_content_loss_evaluation_at_threshold_point_seven():
     assert res["boilerplate_removed"] == 1.0
 
 
+def test_nomic_head_decides_before_the_minilm_artifact(monkeypatch):
+    """nomic answers, so the MiniLM artifact is never even loaded.
+
+    Ordering is the whole point of the change: the nomic path used to sit
+    behind `use_engine=False` AND behind a successful MiniLM load, so on any
+    host carrying posting_encoder.pt it never ran at all.
+    """
+    loads: list[int] = []
+
+    def _explode():
+        loads.append(1)
+        raise AssertionError("MiniLM must not be consulted when nomic answered")
+
+    monkeypatch.setattr(posting_classifier, "load_posting_classifier", _explode)
+    monkeypatch.setattr(
+        posting_classifier,
+        "_nomic_boilerplate_mask",
+        lambda pieces, threshold: [True, False],
+    )
+    text = "Build Python services. Equal opportunity employer."
+    assert posting_classifier.retain_resume_relevant_text(text) == "Build Python services."
+    assert loads == []
+
+
+def test_minilm_takes_over_when_the_nomic_head_is_unavailable(monkeypatch):
+    """A host without the nomic backend still gets boilerplate removal."""
+    import torch
+
+    class Tokenizer:
+        def __call__(self, pieces, **kwargs):
+            return {"input_ids": pieces, "attention_mask": pieces}
+
+    class Model:
+        def __call__(self, **kwargs):
+            return torch.tensor([[8.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 8.0]])
+
+    monkeypatch.setattr(
+        posting_classifier, "_nomic_boilerplate_mask", lambda pieces, threshold: None
+    )
+    monkeypatch.setattr(
+        posting_classifier,
+        "load_posting_classifier",
+        lambda: (Model(), Tokenizer(), posting_classifier.LABELS, 128),
+    )
+    text = "Build Python services. Equal opportunity employer."
+    assert posting_classifier.retain_resume_relevant_text(text) == "Build Python services."
+
+
+def test_the_two_heads_keep_separate_thresholds():
+    """Measured on the same 9,332-piece gold split (test_split.jsonl):
+
+        MiniLM      @0.70   9.2% of boilerplate removed, 0.0037 content loss
+        nomic @768  @0.70  15.7% removed, 0.0169 content loss
+        nomic @768  @0.80   7.3% removed, 0.0052 content loss
+
+    So nomic at MiniLM's threshold cuts 4.6x more real requirement text. One
+    shared number would mean whichever head loaded silently decided how much
+    of the posting survived.
+    """
+    assert posting_classifier.DEFAULT_THRESHOLD == 0.70
+    assert posting_classifier.NOMIC_THRESHOLD == 0.80
+    assert posting_classifier.NOMIC_DIM == 768
+
+
+def test_nomic_head_really_separates_boilerplate_from_duties():
+    """End to end through the real nomic weights -- no fakes.
+
+    Skipped rather than failed where the backend is absent, because that is a
+    host capability, not a defect in this module.
+    """
+    import pytest
+
+    duty = "You will own the CI/CD pipeline and write Python services."
+    eeo = (
+        "Acme is an equal opportunity employer and will consider all applicants "
+        "without regard to age, ancestry, citizenship, colour, religion, sex, or "
+        "sexual orientation, in accordance with applicable law."
+    )
+    mask = posting_classifier._nomic_boilerplate_mask(
+        [duty, eeo], posting_classifier.NOMIC_THRESHOLD
+    )
+    if mask is None:
+        pytest.skip("nomic posting head unavailable on this host")
+    assert mask == [True, False], mask

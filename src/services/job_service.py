@@ -209,7 +209,13 @@ def semantic_encode_batch() -> int:
 
 # ── Dedup FIFO constants (overridden at startup) ──────────────────────────────
 DEDUP_MAX_FIFO_FILES: int = 6
-DEDUP_MAX_ENTRIES_PER_FILE: int = 500
+# Measured: busiest real channel runs 146.1 postings/day mean, 246/day peak.
+# 6 files x 500 = 3,000 entries is only ~20.5 days of capacity at that peak --
+# it silently evicts rows ~10 days before the promised 30-day dedup window
+# expires. 30 days at the 246/day peak needs 7,380 entries; 6 x 1,500 = 9,000
+# gives margin. Each entry is a short line (~30 bytes), so 9,000/channel is
+# ~270KB -- negligible.
+DEDUP_MAX_ENTRIES_PER_FILE: int = 1500
 DEDUP_MONTHS_THRESHOLD: int = 1
 DEDUP_SEEN_LINKS_CAP: int = 80_000
 
@@ -250,44 +256,95 @@ def _site_scrape_slot(site: str, timeout: int | None = None):
             sem.release()
 
 
-def message_to_ascii_signature(message: str) -> str:
-    """Convert message to space-separated ASCII sums by word.
-    
-    Extracts alphanumeric characters from each word and sums their ASCII values.
-    Returns space-separated sums for each word.
-    
-    Examples:
-    - "Hello World" 
-      → "Hello": H(72) + e(101) + l(108) + l(108) + o(111) = 500
-      → "World": W(87) + o(111) + r(114) + l(108) + d(100) = 520
-      → Result: "500 520"
-    
-    - "Senior Python Developer"
-      → "Senior": S(83) + e(101) + n(110) + i(105) + o(111) + r(114) = 624
-      → "Python": P(80) + y(121) + t(116) + h(104) + o(111) + n(110) = 642
-      → "Developer": D(68) + e(101) + v(118) + e(101) + l(108) + o(111) + p(112) + e(101) + r(114) = 914
-      → Result: "624 642 914"
-    """
-    # Split by whitespace and punctuation, keep only words with alphanumeric chars
+def _split_alnum_words(message: str) -> list[str]:
+    """Split message into runs of alphanumeric characters (words)."""
     words = []
     current_word = []
-    
+
     for char in message:
         if char.isalnum():  # Include letters AND numbers
             current_word.append(char)
         elif current_word:
             words.append(''.join(current_word))
             current_word = []
-    
+
     if current_word:
         words.append(''.join(current_word))
-    
-    # Calculate ASCII sum for each word
+
+    return words
+
+
+def message_to_ascii_signature(message: str) -> str:
+    """Convert message to space-separated POSITION-WEIGHTED ASCII sums by word.
+
+    Extracts alphanumeric characters from each word and sums
+    sum((i+1) * ord(char)) over the word's characters (1-indexed position).
+    Returns space-separated sums for each word.
+
+    This replaces the old plain per-word ASCII sum, which was anagram-blind
+    and digit-permutation-blind. Measured over 167,312 distinct real
+    "<title> at <company>" messages from data/jba/jobs/jobs.db: the plain sum
+    produced 464 harmful collisions (~1 per 360 postings) -- e.g. "Intern
+    Architect" vs "Senior Architect", "... (Summer 2027)" vs "... (Winter
+    2027)", "Office Manager at scu" vs "at usc", "Store 1294" vs "Store 1735"
+    -- while still folding 953 benign punctuation/whitespace variants of the
+    SAME job (which we want to keep folding). Positional weighting cuts
+    harmful collisions to 103 (~1 per 1,624) while still keeping 960 benign
+    folds.
+
+    Examples (computed, not guessed):
+    - "Hello World"
+      → "Hello": (1*72)+(2*101)+(3*108)+(4*108)+(5*111) = 72+202+324+432+555 = 1585
+      → "World": (1*87)+(2*111)+(3*114)+(4*108)+(5*100) = 87+222+342+432+500 = 1583
+      → Result: "1585 1583"
+
+    - "Senior Python Developer"
+      → "Senior": (1*83)+(2*101)+(3*110)+(4*105)+(5*111)+(6*114) = 83+202+330+420+555+684 = 2274
+      → "Python": (1*80)+(2*121)+(3*116)+(4*104)+(5*111)+(6*110) = 80+242+348+416+555+660 = 2301
+      → "Developer": (1*68)+(2*101)+(3*118)+(4*101)+(5*108)+(6*111)+(7*112)+(8*101)+(9*114)
+                    = 68+202+354+404+540+666+784+808+1026 = 4852
+      → Result: "2274 2301 4852"
+    """
+    words = _split_alnum_words(message)
+
+    # Calculate position-weighted ASCII sum for each word.
+    word_sums = []
+    for word in words:
+        word_sum = sum((i + 1) * ord(char) for i, char in enumerate(word))
+        word_sums.append(str(word_sum))
+
+    return " ".join(word_sums)
+
+
+def message_to_legacy_ascii_signature(message: str) -> str:
+    """Convert message to space-separated PLAIN ASCII sums by word (old scheme).
+
+    This is the pre-positional-weighting scheme: sum(ord(char)) per word, with
+    no positional weight. Kept only so `is_message_duplicate` can still match
+    signatures written by the old scheme while they age out of the FIFO
+    (rows are written under `message_to_ascii_signature` going forward; this
+    is read-only). See `message_to_ascii_signature` for the measured harmful
+    collisions this scheme produces.
+
+    Examples:
+    - "Hello World"
+      → "Hello": H(72) + e(101) + l(108) + l(108) + o(111) = 500
+      → "World": W(87) + o(111) + r(114) + l(108) + d(100) = 520
+      → Result: "500 520"
+
+    - "Senior Python Developer"
+      → "Senior": S(83) + e(101) + n(110) + i(105) + o(111) + r(114) = 624
+      → "Python": P(80) + y(121) + t(116) + h(104) + o(111) + n(110) = 642
+      → "Developer": D(68) + e(101) + v(118) + e(101) + l(108) + o(111) + p(112) + e(101) + r(114) = 914
+      → Result: "624 642 914"
+    """
+    words = _split_alnum_words(message)
+
     word_sums = []
     for word in words:
         word_sum = sum(ord(char) for char in word)
         word_sums.append(str(word_sum))
-    
+
     return " ".join(word_sums)
 
 
@@ -480,6 +537,24 @@ def dedup_signature_for_message(message_content: str, listing_file: Path) -> str
     return f"{title_sig} {namespace_token}"
 
 
+def dedup_legacy_scheme_signature_for_message(message_content: str, listing_file: Path) -> str | None:
+    """Return watcher-scoped signature under the OLD plain-sum ASCII scheme.
+
+    Mirrors `dedup_signature_for_message`, but uses
+    `message_to_legacy_ascii_signature` instead of the current positional
+    scheme. Used only to MATCH rows written by the old scheme before it was
+    replaced; new rows are never written with this signature.
+    """
+    title = extract_title_from_message(message_content)
+    if not title:
+        return None
+    title_sig = message_to_legacy_ascii_signature(title)
+    if not title_sig:
+        return None
+    namespace_token = dedup_namespace_token_for_listing_file(listing_file)
+    return f"{title_sig} {namespace_token}"
+
+
 def dedup_legacy_signature_from_scoped(scoped_signature: str, listing_file: Path) -> str:
     """Return legacy signature form without namespace token.
 
@@ -573,6 +648,15 @@ def is_message_duplicate(message_content: str, listing_file: Path, months_thresh
         return False
     legacy_sig = dedup_legacy_signature_from_scoped(ascii_sig, listing_file)
 
+    # Also match against the OLD plain-sum ASCII scheme (pre-positional-
+    # weighting), scoped and unscoped, so the ~30 days of already-stored
+    # old-scheme signatures keep matching while they age out of the FIFO.
+    # We only ever WRITE the new (positional) scheme; this is read-only.
+    old_scheme_sig = dedup_legacy_scheme_signature_for_message(message_content, listing_file)
+    old_scheme_legacy_sig = (
+        dedup_legacy_signature_from_scoped(old_scheme_sig, listing_file) if old_scheme_sig else None
+    )
+
     current_time = compress_timestamp()
     threshold_seconds = months_threshold * 30 * 24 * 3600
 
@@ -604,7 +688,7 @@ def is_message_duplicate(message_content: str, listing_file: Path, months_thresh
                     file_exhausted = True
                     break
                 sig = " ".join(parts[:-1])
-                if sig == ascii_sig or sig == legacy_sig:
+                if sig == ascii_sig or sig == legacy_sig or sig == old_scheme_sig or sig == old_scheme_legacy_sig:
                     return True
             if file_exhausted:
                 break
@@ -1324,7 +1408,9 @@ def compact_job_description(
     if resolved_company:
         lines.append(f"Company: {resolved_company}")
     if resolved_location:
-        lines.append(f"Location: {resolved_location}")
+        from services.location_norm import normalize_location
+        norm_loc = normalize_location(resolved_location) or resolved_location
+        lines.append(f"Location: {norm_loc}")
     if apply_link:
         lines.append(f"Apply link: {apply_link}")
     if contact_emails:
@@ -1495,7 +1581,9 @@ def _readable_company(company: str) -> str:
 def shape_job_item(row: dict[str, Any], source: str) -> dict[str, Any]:
     title = fix_text_encoding(row.get("title") or "(job)")
     company = fix_text_encoding(row.get("company") or "").strip()
-    location_text = fix_text_encoding(row.get("location") or "").strip()
+    raw_location = fix_text_encoding(row.get("location") or "").strip()
+    from services.location_norm import normalize_location, is_likely_location
+    location_text = normalize_location(raw_location) or raw_location
     source_sites = collect_job_sites(row)
     source_label = site_labels_for_sites(source_sites)
     _company_lower = company.lower().replace("-", " ").replace("_", " ").strip()
@@ -1516,6 +1604,14 @@ def shape_job_item(row: dict[str, Any], source: str) -> dict[str, Any]:
     # stays here only when the label could not carry it, and a "company" that is
     # just the board's own name is dropped rather than repeated next to the city.
     _keep_company = bool(company) and not _company_in_label and not _is_job_board_name
+
+    # Strip any trailing parenthetical from title if it already contains redundant location or company
+    m_trailing = re.search(r"\s*\(([^)]+)\)\s*$", title)
+    if m_trailing:
+        inside = m_trailing.group(1).strip()
+        if is_likely_location(inside) or (company and inside.lower() == company.lower()):
+            title = title[:m_trailing.start()].strip()
+
     _suffix_parts = [company, location_text] if _keep_company else [location_text]
     suffix = ", ".join(part for part in _suffix_parts if part)
     if suffix:

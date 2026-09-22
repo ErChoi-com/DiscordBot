@@ -11,6 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from config import load_config
 from services.resumes import resume as resume_service
+from services.resumes import listing as listing_module
 from services.resumes.cache import ResumeExplicitCacheManager, load_resume_source_bundle
 from services.resumes.configkey import DEFAULT_GEMINI_MODEL, GeminiSettings, load_gemini_settings
 from services.resumes.listing import (
@@ -1570,6 +1571,7 @@ def test_scrape_job_posting_falls_back_to_job_service_on_http_error(monkeypatch)
                 "title": "Co-op/ Intern Engineer, Data & Analytics",
                 "company": "Kinaxis",
                 "location": "Ottawa, ON, CA",
+                "link": "https://ca.indeed.com/viewjob?jk=abcde",
                 "apply_link": "https://example.com/apply",
                 "contact_emails": ["jobs@example.com"],
                 "contact_phones": ["(111) 222-3333"],
@@ -1577,13 +1579,13 @@ def test_scrape_job_posting_falls_back_to_job_service_on_http_error(monkeypatch)
         ],
     )
 
-    result = scrape_job_posting("https://ca.indeed.com/viewjob?jk=abc")
+    result = scrape_job_posting("https://ca.indeed.com/viewjob?jk=abcde")
 
     assert result.title == "Co-op/ Intern Engineer, Data & Analytics"
     assert result.company == "Kinaxis"
     assert result.location == "Ottawa, ON, CA"
     assert "Apply link:" in result.description
-    assert result.source_url == "https://ca.indeed.com/viewjob?jk=abc"
+    assert result.source_url == "https://ca.indeed.com/viewjob?jk=abcde"
 
 
 def test_scrape_job_posting_raises_when_fallback_unavailable(monkeypatch) -> None:
@@ -1623,17 +1625,52 @@ def test_scrape_job_posting_falls_back_to_exported_descriptions_when_board_scrap
             {
                 "site": "indeed",
                 "title": "Software Intern",
-                "description": "Posting URL: https://ca.indeed.com/viewjob?jk=abc\nDescription: Build APIs.",
-                "link": "https://ca.indeed.com/viewjob?jk=abc",
+                "description": "Posting URL: https://ca.indeed.com/viewjob?jk=abcde\nDescription: Build APIs.",
+                "link": "https://ca.indeed.com/viewjob?jk=abcde",
             }
         ],
     )
 
-    result = scrape_job_posting("https://ca.indeed.com/viewjob?jk=abc")
+    result = scrape_job_posting("https://ca.indeed.com/viewjob?jk=abcde")
 
     assert result.title == "Software Intern"
     assert "Build APIs." in result.description
-    assert result.source_url == "https://ca.indeed.com/viewjob?jk=abc"
+    assert result.source_url == "https://ca.indeed.com/viewjob?jk=abcde"
+
+
+def test_scrape_job_posting_refuses_fallback_rows_for_a_different_posting(monkeypatch) -> None:
+    """Board searches return whatever the board lists. Real case 2026-09-14: a
+    Simon-Kucher internship came back as a CATSA Data Engineer row (same site,
+    same city code in the path) and the resume was tailored to the wrong job."""
+    class _Response:
+        def raise_for_status(self) -> None:
+            raise requests.HTTPError("403 Client Error: Forbidden")
+
+    monkeypatch.setattr("services.resumes.listing.requests.get", lambda *args, **kwargs: _Response())
+    monkeypatch.setattr("services.resumes.listing.browser_service.ensure_ready", lambda: False)
+    monkeypatch.setitem(listing_module._DIRECT_API_SCRAPERS, "glassdoor", lambda *args: None)
+    posting = (
+        "https://fr.glassdoor.ca/job-listing/summer-2027-intern-healthcare-life-sciences-division-"
+        "toronto-ug-masters-simon-kucher-JV_KO0,71_KE72,84.htm?jl=1010198477629"
+    )
+    unrelated = [
+        {"title": "Data Engineer (Toronto)", "company": "Tactable",
+         "link": "https://fr.glassdoor.ca/job-listing/data-engineer-tactable-JV_IC2281069_KO0,13_KE14,22.htm?jl=1010259221587"},
+        {"title": "No link row", "company": "Nowhere"},
+    ]
+    monkeypatch.setattr("services.resumes.listing.scrape_jobs_from_board_url", lambda url, max_items=5: unrelated)
+    monkeypatch.setattr("services.resumes.listing.scrape_job_descriptions_from_all_sites", lambda **kwargs: unrelated)
+
+    with pytest.raises(requests.HTTPError):
+        scrape_job_posting(posting)
+
+    # The same row set WITH the requested posting in it is still used.
+    same = {"title": "Summer 2027 Intern", "company": "Simon-Kucher",
+            "link": posting.replace("fr.glassdoor.ca", "www.glassdoor.ca")}
+    monkeypatch.setattr(
+        "services.resumes.listing.scrape_jobs_from_board_url", lambda url, max_items=5: unrelated + [same]
+    )
+    assert scrape_job_posting(posting).company == "Simon-Kucher"
 
 
 def test_scrape_job_posting_uses_indeed_graphql_fallback_when_available(monkeypatch) -> None:
@@ -1832,6 +1869,7 @@ def test_scrape_job_posting_linkedin_falls_back_when_guest_api_html_is_empty_she
                 "title": "Board Fallback Job",
                 "company": "Fallback Co",
                 "location": "Remote",
+                "link": "https://ca.linkedin.com/jobs/view/4436972760",
             }
         ],
     )
@@ -2757,13 +2795,51 @@ def test_load_gemini_settings_falls_back_to_env_for_openrouter_and_groq(monkeypa
 
 def _make_openai_compat_response(content: str) -> object:
     class _R:
+        status_code = 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc) -> None:
+            pass
+
         def raise_for_status(self) -> None:
             pass
 
         def json(self) -> dict:
             return {"choices": [{"message": {"content": content}}]}
 
+        def iter_content(self, chunk_size: int = 8192):
+            yield json.dumps(self.json()).encode()
+
     return _R()
+
+
+def test_provider_timeout_bounds_a_trickling_response(monkeypatch) -> None:
+    """A per-read timeout never fires while keep-alive bytes trickle in; one
+    build waited 47 minutes. The deadline covers the whole exchange."""
+    import services.resumes.listing as listing_module
+
+    clock = iter(range(0, 10_000, 5))
+    monkeypatch.setattr(listing_module.time, "monotonic", lambda: next(clock))
+
+    class _Trickle:
+        status_code = 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc) -> None:
+            pass
+
+        def iter_content(self, chunk_size: int = 8192):
+            while True:
+                yield b" "
+
+    monkeypatch.setattr(listing_module.requests, "post", lambda *a, **kw: _Trickle())
+    with pytest.raises(requests.Timeout):
+        listing_module._generate_with_openai_compatible_provider(
+            "https://example.com/v1/chat", "key", "model", "prompt", timeout_seconds=30)
 
 
 def test_generate_resume_rewrite_falls_back_to_openrouter_when_no_gemini_key(
@@ -3164,3 +3240,166 @@ def test_repair_latex_with_llm_falls_through_on_provider_exception(monkeypatch) 
 
     assert fixed_latex == fixed
     assert provider == "openrouter"
+
+
+def test_glassdoor_graph_scraper_reads_the_requested_listing(monkeypatch) -> None:
+    """Glassdoor pages 403 plain clients; the JobDetail query needs a warmed
+    browser-fingerprinted session plus a CSRF header (2026-09-14 probe)."""
+    import types as _types
+
+    from services.resumes.listing import _scrape_glassdoor_job_posting_with_graph
+
+    sent: dict = {}
+
+    class _Resp:
+        def __init__(self, status: int, text: str = "", payload=None) -> None:
+            self.status_code, self.text, self._payload = status, text, payload
+
+        def json(self):
+            return self._payload
+
+    class _Session:
+        def __init__(self, impersonate: str) -> None:
+            sent["impersonate"] = impersonate
+
+        def get(self, url, timeout):
+            sent["warmup"] = url
+            return _Resp(200, "<html>no token here</html>")
+
+        def post(self, url, json, headers, timeout):
+            sent.update(url=url, body=json, headers=headers)
+            job = {"description": "<div><b>About</b><ul><li>Build Python data pipelines</li></ul></div>",
+                   "jobTitleText": "Data Intern"}
+            header = {"employerNameFromSearch": "Simon-Kucher", "locationName": "Toronto"}
+            return _Resp(200, payload=[{"data": {"jobview": {"job": job, "header": header}}}])
+
+    monkeypatch.setitem(sys.modules, "curl_cffi", _types.SimpleNamespace(requests=_types.SimpleNamespace(Session=_Session)))
+    url = "https://fr.glassdoor.ca/job-listing/data-intern-simon-kucher-JV_KO0,11_KE12,24.htm?jl=1010198477629"
+
+    result = _scrape_glassdoor_job_posting_with_graph(url, 20, "ua")
+
+    assert result is not None
+    assert (result.title, result.company, result.location) == ("Data Intern", "Simon-Kucher", "Toronto")
+    assert "Build Python data pipelines" in result.description
+    assert sent["impersonate"] == "chrome"
+    assert sent["warmup"] == "https://fr.glassdoor.ca/Job/index.htm"
+    assert sent["url"] == "https://fr.glassdoor.ca/graph"
+    assert sent["body"][0]["variables"]["jl"] == 1010198477629
+    assert sent["headers"]["gd-csrf-token"]
+    # No listing id in the URL: nothing to query, no network.
+    sent.clear()
+    assert _scrape_glassdoor_job_posting_with_graph("https://www.glassdoor.ca/Jobs/index.htm", 20, "ua") is None
+    assert sent == {}
+
+
+def test_blocked_page_is_read_from_its_json_ld_through_an_impersonated_fetch(monkeypatch) -> None:
+    """ZipRecruiter answered plain requests with 403 on 42 of 42 links
+    (2026-09-14) but serves the schema.org JobPosting to a browser-fingerprinted
+    fetch."""
+    class _Blocked:
+        def raise_for_status(self) -> None:
+            raise requests.HTTPError("403 Client Error: Forbidden")
+
+    page = (
+        '<html><script type="application/ld+json">'
+        '{"@type": "JobPosting", "title": "Electrical Engineering Co-Op",'
+        ' "hiringOrganization": {"name": "Discovery Silver"},'
+        ' "jobLocation": {"address": {"addressLocality": "Timmins", "addressRegion": "ON"}},'
+        ' "description": "<p>Design PLC logic and review single-line diagrams.</p>"}'
+        "</script></html>"
+    )
+    fetched: list[str] = []
+    monkeypatch.setattr("services.resumes.listing.requests.get", lambda *a, **k: _Blocked())
+    monkeypatch.setattr("services.resumes.listing.browser_service.ensure_ready", lambda: False)
+    monkeypatch.setattr(
+        "services.resumes.listing._fetch_page_impersonated",
+        lambda url, timeout: fetched.append(url) or page,
+    )
+    url = "https://www.ziprecruiter.com/c/Discovery-Silver/Job/Electrical-Engineering-Co-Op/-in-Timmins,ON?jid=abc123"
+
+    result = scrape_job_posting(url)
+
+    assert fetched == [url]
+    assert (result.title, result.company, result.location) == ("Electrical Engineering Co-Op", "Discovery Silver", "Timmins, ON")
+    assert "single-line diagrams" in result.description
+
+    # A page with no JobPosting block is not trusted: the ladder carries on.
+    monkeypatch.setattr("services.resumes.listing._fetch_page_impersonated", lambda url, timeout: "<html>Just a moment...</html>")
+    monkeypatch.setattr("services.resumes.listing.scrape_jobs_from_board_url", lambda url, max_items=5: [])
+    monkeypatch.setattr("services.resumes.listing.scrape_job_descriptions_from_all_sites", lambda **kwargs: [])
+    with pytest.raises(requests.HTTPError):
+        scrape_job_posting(url)
+
+
+def test_embedded_greenhouse_boards_yield_board_candidates() -> None:
+    from services.resumes.listing import _greenhouse_job_refs
+
+    assert _greenhouse_job_refs("https://app.careerpuck.com/job-board/lyft/job/8797069002?gh_jid=8797069002")[0] == (
+        "lyft", "8797069002")
+    assert ("observeai", "5365919008") in _greenhouse_job_refs("https://www.observe.ai/position?gh_jid=5365919008")
+    assert _greenhouse_job_refs("https://example.com/careers") == []
+
+
+def test_a_body_opening_with_a_label_is_still_body() -> None:
+    """LinkedIn bodies arrive flattened; one opening "Location: Calgary HQ ..."
+    was counted as a header, so a 5k posting read as a title-only scrape."""
+    from services.resumes.structured import _extract_jd_tools, usable_job_description_chars
+
+    description = ("Source site: linkedin\nTitle: Analytics Intern\nLocation: Calgary\nDescription:\n"
+                   "Location: Calgary Headquarters Position Type: Internship. Build models in VBA and SQL. " * 1)
+    assert usable_job_description_chars(description) > 60
+    assert "VBA" in _extract_jd_tools(description, ())
+
+
+def test_a_posting_redirected_to_its_board_index_is_unavailable(monkeypatch) -> None:
+    """An expired job redirects to the company's list of openings; that list
+    must not be scraped as the posting, nor sent down the fallback rungs."""
+    import pytest
+    from services.resumes import listing
+
+    class _Response:
+        url = "https://jobs.example.com/acme?error=true"
+        text = "<html><h1>Current Openings at Acme</h1>33 jobs Sales Manager Marketing Director</html>"
+
+        def raise_for_status(self):
+            return None
+
+    monkeypatch.setattr("services.resumes.listing.requests.get", lambda url, headers=None, timeout=None: _Response())
+    monkeypatch.setattr(listing, "_record_scrape_outcome", lambda *a, **k: None)
+    monkeypatch.setattr(listing, "_fallback_scrape_job_posting_with_job_service",
+                        lambda _url: pytest.fail("an expired posting must not fall back to keyword search"))
+
+    with pytest.raises(listing.PostingUnavailableError):
+        listing.scrape_job_posting("https://jobs.example.com/acme/jobs/42", allow_browser=False)
+    # A trailing-slash or same-page redirect is still the posting.
+    assert not listing._redirected_off_posting("https://a.com/jobs/1", "https://a.com/jobs/1/")
+
+
+def test_a_fast_transient_provider_failure_gets_one_more_pass(monkeypatch) -> None:
+    """ "503 high demand" / upstream-overloaded failures succeeded when repeated;
+    a rate limit is never retried (it goes to cooldown instead)."""
+    from services.resumes import listing
+    from services.resumes.configkey import GeminiSettings
+
+    calls: list[str] = []
+
+    def fake_generate(**kwargs):
+        calls.append(kwargs["api_key"])
+        if kwargs["api_key"] == "flaky" and calls.count("flaky") == 1:
+            raise RuntimeError("empty response (Upstream error from Nvidia: Service temporarily overloaded)")
+        if kwargs["api_key"] == "limited":
+            raise requests.HTTPError("429 Error for url: https://api.groq.com")
+        return '{"ok": true}'
+
+    monkeypatch.setattr(listing, "_generate_with_openai_compatible_provider", fake_generate)
+    monkeypatch.setattr(listing.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(listing, "_PROVIDER_COOLDOWN_UNTIL", {})
+    candidates = [listing.ResumeProviderCandidate(name="groq", api_key="limited", model="m"),
+                  listing.ResumeProviderCandidate(name="openrouter", api_key="flaky", model="m")]
+    errors: list[str] = []
+
+    replies = list(listing._iter_provider_responses(GeminiSettings(api_key=None, model="gemini-2.5-pro"), "prompt", candidates=candidates, errors=errors))
+
+    assert replies == [("openrouter", '{"ok": true}')]
+    assert calls == ["limited", "flaky", "flaky"]
+    assert any("temporarily overloaded" in error for error in errors)

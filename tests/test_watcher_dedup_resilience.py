@@ -473,6 +473,44 @@ def test_is_message_duplicate_accepts_legacy_plain_signature_rows(tmp_path: Path
     assert job_service.is_message_duplicate(message, listing_file, months_threshold=2) is True
 
 
+def test_positional_signature_separates_measured_harmful_collisions() -> None:
+    """Regression for the measured plain-ASCII-sum collisions (see
+    job_service.message_to_ascii_signature docstring): "Intern Architect" vs
+    "Senior Architect" and "Store 1294" vs "Store 1735" are anagram/digit
+    permutations that the OLD per-word plain sum collapsed into the same
+    signature. The new positional-weighted scheme must tell them apart, while
+    still folding pure punctuation/whitespace variants of the SAME job (the
+    953 benign folds we want to keep).
+
+    This test fails against the old scheme (message_to_legacy_ascii_signature):
+    "Intern"/"Senior" are anagrams of each other's letters-as-multiset in the
+    sense that a plain sum only cares about the character bag, and "1294"/
+    "1735" are digit permutations, so the old function collapses both pairs.
+    """
+    # Harmful pair 1: different seniority, same character bag per word.
+    harmful_a1, harmful_a2 = "Intern Architect", "Senior Architect"
+    # Harmful pair 2: different store numbers, same digits.
+    harmful_b1, harmful_b2 = "Store 1294", "Store 1735"
+    # Benign pair: punctuation/whitespace variant of the same job title.
+    benign_1 = "Registered Nurse, Home Health Visits"
+    benign_2 = "Registered Nurse,-Home Health Visits"
+
+    # New (positional) scheme: harmful pairs must now differ.
+    assert job_service.message_to_ascii_signature(harmful_a1) != job_service.message_to_ascii_signature(harmful_a2)
+    assert job_service.message_to_ascii_signature(harmful_b1) != job_service.message_to_ascii_signature(harmful_b2)
+    # New (positional) scheme: the benign punctuation variant still folds.
+    assert job_service.message_to_ascii_signature(benign_1) == job_service.message_to_ascii_signature(benign_2)
+
+    # Old (legacy plain-sum) scheme: this is exactly the bug being fixed --
+    # both harmful pairs collide under the old scheme. If this assertion ever
+    # fails, the "harmful" fixtures above no longer demonstrate a real
+    # regression and must be replaced with a fresh measured collision.
+    assert job_service.message_to_legacy_ascii_signature(harmful_a1) == job_service.message_to_legacy_ascii_signature(harmful_a2)
+    assert job_service.message_to_legacy_ascii_signature(harmful_b1) == job_service.message_to_legacy_ascii_signature(harmful_b2)
+    # Old scheme still folds the benign punctuation variant too.
+    assert job_service.message_to_legacy_ascii_signature(benign_1) == job_service.message_to_legacy_ascii_signature(benign_2)
+
+
 def test_namespace_sanitization_for_unusual_listing_names(tmp_path: Path) -> None:
     listing_file = tmp_path / ".message listing 12/34 ? job.json"
     dedup_dir = job_service.ensure_dedup_directory_for_listing_file(listing_file)

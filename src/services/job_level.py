@@ -176,6 +176,12 @@ def extract_term(title: str) -> tuple[str, str] | None:
     return None
 
 
+# Seniority classification is Nomic-only by decision. Both constants exist so
+# the loader can check the checkpoint itself rather than trusting meta.json,
+# which shipped a Nomic label over a bge checkpoint.
+SENIORITY_BACKBONE = "nomic-ai/nomic-embed-text-v1.5"
+NOMIC_HIDDEN_SIZE = 768
+
 _SENIORITY_MODEL_CACHE = None
 _SENIORITY_MODEL_LOADED = False
 
@@ -202,7 +208,32 @@ def _get_fine_tuned_seniority_model():
 
         meta = json.loads(meta_path.read_text(encoding="utf-8"))
         labels = meta.get("labels", [INTERN, NEWGRAD, JUNIOR, MID, SENIOR, STAFF])
-        base_model = meta.get("backbone") or meta.get("base") or "BAAI/bge-small-en-v1.5"
+        base_model = meta.get("backbone") or meta.get("base") or SENIORITY_BACKBONE
+
+        # Seniority runs on Nomic. A checkpoint trained on anything else is
+        # refused here rather than left to fail deeper in load_state_dict.
+        #
+        # This is not hypothetical: the shipped seniority_encoder.pt is a
+        # fine-tuned BAAI/bge-small-en-v1.5 (word_embeddings [30522, 384] over
+        # 12 layers) while its meta.json claims Nomic ([30528, 768]). The
+        # mismatch raised a size error on every single call, the bare except
+        # below turned that into None, and seniority silently ran on the
+        # SemanticEngine fallback -- correct backbone, but by accident, and
+        # with no way to tell from the outside that 133MB of weights were
+        # being loaded and thrown away every process start.
+        # Checked against the WEIGHTS, not the label. The label is the thing
+        # that was wrong: meta.json claims Nomic over a bge checkpoint, so
+        # trusting it is exactly how this failed silently for so long.
+        probe_state = torch.load(pt_path, map_location="cpu", weights_only=True)
+        embed = probe_state.get("encoder.embeddings.word_embeddings.weight")
+        shape = tuple(embed.shape) if embed is not None else None
+        if shape is not None and shape[-1] != NOMIC_HIDDEN_SIZE:
+            print(
+                f"[seniority] ignoring {pt_path.name}: word_embeddings {shape} "
+                f"is not Nomic (expected hidden size {NOMIC_HIDDEN_SIZE}); "
+                f"meta.json says '{base_model}'. Using the Nomic SemanticEngine."
+            )
+            return None
         prefix = meta.get("prefix", "")
         feature_dim = int(meta.get("embedding_dim", 384))
         max_len = int(meta.get("max_len", 64))

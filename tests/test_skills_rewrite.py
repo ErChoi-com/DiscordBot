@@ -427,7 +427,7 @@ def test_render_llm_rewrite_lets_llm_place_a_jd_injected_tool_directly(catalog) 
 def test_llm_rewrite_skills_success_via_fake_provider(catalog, monkeypatch) -> None:
     seen_prompts: list[str] = []
 
-    def fake_gemini(settings, prompt, cache_name, client_factory, model_override=None, json_response=False):
+    def fake_gemini(settings, prompt, cache_name, client_factory, model_override=None, json_response=False, **_kwargs):
         seen_prompts.append(prompt)
         return json.dumps({"skills": {"Languages:": ["Python", "SQL"], "Tools:": ["Docker", "Git"]}})
 
@@ -499,7 +499,7 @@ def test_llm_rewrite_skills_accepts_listing_sourced_items_in_strong_aggressive(
     """
     calls: list[object] = []
 
-    def fake_gemini(settings, prompt, cache_name, client_factory, model_override=None, json_response=False):
+    def fake_gemini(settings, prompt, cache_name, client_factory, model_override=None, json_response=False, **_kwargs):
         calls.append(model_override)
         if model_override:  # gemini-flash is tried first (see candidate sort)
             return json.dumps({"skills": {"Languages:": ["Rust", "Go"]}})  # entirely invented
@@ -979,3 +979,425 @@ def test_reconcile_prune_still_drops_an_item_with_no_listing_relevance() -> None
     )
     tools = next(l for l in out.splitlines() if "Tools:" in l)
     assert "Blender" not in tools
+
+
+def test_added_listing_terms_do_not_push_the_candidates_own_skills_off_a_line() -> None:
+    """Strong mode rendered "Design Tools: biology, Functions, physics,
+    chemistry, Algebra, Trigonometry" -- every real tool gone (2026-09-15)."""
+    from services.resumes.structured import _reconcile_skills_and_bullets
+
+    tail = "\n".join([
+        r"\section*{Skills}",
+        r"\textbf{Design Tools:} Fusion360, CAD, Multisim, Quartus II, Vivado, Onshape \\",
+        "",
+    ])
+    bullets = "\n".join(
+        r"\item Taught \textbf{" + subject + "} to three students." for subject in
+        ("biology", "physics", "chemistry", "Algebra", "Trigonometry", "Functions")
+    )
+    out = _reconcile_skills_and_bullets(
+        tail, bullets, (), min_items_per_line=4, allow_unowned=True,
+        own_skills=("fusion360", "cad", "multisim", "quartus ii", "vivado", "onshape"),
+    )
+    kept = [tool for tool in ("Fusion360", "CAD", "Multisim", "Quartus II", "Vivado", "Onshape") if tool in out]
+    assert len(kept) >= 4, out
+
+
+def test_uncategorised_bolds_never_land_on_one_of_several_specialist_lines() -> None:
+    from services.resumes.structured import _reconcile_skills_and_bullets
+
+    tail = "\n".join([
+        r"\section*{Skills}",
+        r"\textbf{Hardware \& Lab:} Oscilloscope, Multimeter \\",
+        r"\textbf{Design Tools:} Fusion360, Multisim \\",
+        r"\textbf{Development:} Git, Linux",
+        "",
+    ])
+    bullets = r"\item Taught \textbf{biology} and \textbf{Algebra} to three students."
+    out = _reconcile_skills_and_bullets(tail, bullets, (), allow_unowned=True)
+    assert "biology" not in out and "Algebra" not in out, out
+
+
+def test_jd_rewrite_injects_a_few_listing_tools_and_never_into_design_tools() -> None:
+    """Strong mode put 15 DevOps terms in front of "Design Tools" (2026-09-15)."""
+    from services.resumes.structured import MAX_INJECTED_SKILLS, _rewrite_skills_for_jd
+
+    tail = "\n".join([
+        r"\section*{Skills}",
+        r"\textbf{Design Tools:} Fusion360, Multisim \\",
+        r"\textbf{Tools:} Git, Docker \\",
+        r"\textbf{Development:} Linux",
+        "",
+    ])
+    tools = ("Databricks", "Terraform", "Jenkins", "MLFlow", "Kubernetes", "Ansible")
+    out = _rewrite_skills_for_jd(tail, tools, [], ())
+    design = next(line for line in out.splitlines() if "Design Tools" in line)
+    assert not any(tool in design for tool in tools), design
+    assert sum(tool in out for tool in tools) <= MAX_INJECTED_SKILLS, out
+
+
+def test_a_bolded_plain_word_is_not_added_to_skills() -> None:
+    """Strong mode rendered "Tools: WCAG, AODA, RESTful, JSON, healthcare"."""
+    from services.resumes.structured import _reconcile_skills_and_bullets
+
+    tail = "\n".join([r"\section*{Skills}", r"\textbf{Tools:} Git, Docker \\", ""])
+    bullets = r"\item Tested \textbf{healthcare} portals against \textbf{WCAG} with \textbf{Selenium}."
+    out = _reconcile_skills_and_bullets(tail, bullets, ("WCAG",), allow_unowned=True)
+    assert "healthcare" not in out and "WCAG" in out and "Selenium" in out, out
+
+
+# --- names_a_skill: posting furniture is not a skill in ANY mode -------------
+# Strong-aggressive may claim skills the candidate does not own; a job-posting
+# section heading is not a claim it could ever have meant to make. Measured
+# 2026-09-16 over 1,281 harvested Discord listings, the extractor offered
+# "Nice-to-Have" from 30 postings, R&D 75, PhD 46, LinkedIn 39, YouTube 38.
+
+def test_names_a_skill_rejects_job_description_section_headings() -> None:
+    from services.resumes.structured import names_a_skill
+
+    for heading in ("Nice-to-Have", "Nice to Have", "Nice-to-Haves", "Must-Have",
+                    "Requirements", "Qualifications", "Responsibilities",
+                    "Preferred", "The Role", "Who You Are"):
+        assert not names_a_skill(heading), heading
+
+
+def test_names_a_skill_rejects_boards_credentials_and_departments() -> None:
+    from services.resumes.structured import names_a_skill
+
+    for junk in ("LinkedIn", "YouTube", "Indeed", "JazzHR", "Taleo",
+                 "CandidateExperience", "TAE",          # ATS page furniture
+                 "PhD", "MSc", "BEng", "MBA",           # credentials -> Education
+                 "R&D", "BLDG", "HQ"):                  # org units
+        assert not names_a_skill(junk), junk
+
+
+def test_names_a_skill_keeps_real_tools_including_awkward_shapes() -> None:
+    """The gate must not be a bludgeon: these all have junk-like shapes."""
+    from services.resumes.structured import names_a_skill
+
+    for tool in ("Python", "C++", "Node.js", "scikit-learn", "CI/CD", "Power BI",
+                 "SolidWorks", "AutoCAD", "OpenGL", "TypeScript", "Log4Shell",
+                 "QA", "SAP", "AWS", "Kubernetes", "Revit", "MATLAB"):
+        assert names_a_skill(tool), tool
+
+
+def test_ats_vendor_footer_is_stripped_but_real_prose_survives() -> None:
+    """"Powered by JazzHR 474VKBnjZW" put a tracking id on a resume as a tool.
+
+    Anchored on the vendor name, never on "powered by" alone -- 25 of 1,302
+    harvested descriptions match the bare phrase and include real job text.
+    """
+    from services.resumes.structured import strip_listing_plumbing
+
+    assert "JazzHR" not in strip_listing_plumbing("Great role. Powered by JazzHR 474VKBnjZW")
+    assert "VKBnjZW" not in strip_listing_plumbing("Great role. Powered by JazzHR 474VKBnjZW")
+
+    prose = "Our plant is powered by our electricity grid and we value safety."
+    assert strip_listing_plumbing(prose) == prose
+
+
+def test_extractor_does_not_offer_a_section_heading_as_a_tool() -> None:
+    """End-to-end through the real extractor, not just the predicate."""
+    from services.resumes.structured import _extract_jd_tools
+
+    description = (
+        "About the Role\n"
+        "You will build data pipelines.\n"
+        "Nice-to-Have: experience with Kubernetes and Terraform.\n"
+        "A PhD is preferred. Follow us on LinkedIn.\n"
+        "Powered by JazzHR 474VKBnjZW\n"
+    )
+    tools = {t.lower() for t in _extract_jd_tools(description, ("python",))}
+
+    assert "kubernetes" in tools and "terraform" in tools
+    for junk in ("nice-to-have", "phd", "linkedin", "jazzhr", "vkbnjzw"):
+        assert junk not in tools, (junk, sorted(tools))
+
+
+def test_names_a_skill_rejects_inline_location_metadata() -> None:
+    """"Primary Location ON-Markham" put a province-city tag on a resume as a
+    tool, beside Docker (r61ag build 008, 2026-09-16). The extractor already
+    suppresses a "Location:" FIELD; this shape arrives as body prose.
+    """
+    from services.resumes.structured import names_a_skill
+
+    for tag in ("ON-Markham", "BC-Vancouver", "QC-Montreal", "CA-Remote"):
+        assert not names_a_skill(tag), tag
+
+    # An all-caps tail is an initialism, not a place: real products must live.
+    for product in ("CD-ROM", "MS-DOS", "T-SQL", "X-Ray", "G-Code", "C-STORE"):
+        assert names_a_skill(product), product
+
+
+# --- skill_is_adjacent: aggressive mode may substitute, not switch discipline -
+# The owner's rule: aggressive may add skills ADJACENT to ones the candidate
+# already has; strong-aggressive keeps full leeway. These cases come from real
+# builds on freshly harvested Discord listings (2026-09-16).
+
+_SOFTWARE_STUDENT = ("python", "sql", "c++", "javascript/node.js", "pytest",
+                     "playwright", "postgresql", "sqlite", "docker", "git",
+                     "github", "tensorflow", "react")
+_HARDWARE_STUDENT = ("java", "python", "c++", "matlab", "verilog", "oscilloscope",
+                     "multimeter", "fusion360", "quartus ii", "vivado",
+                     "multisim", "git", "linux", "arduino")
+
+
+def test_adjacent_allows_a_substitution_inside_a_family_the_candidate_owns() -> None:
+    from services.resumes.structured import skill_is_adjacent
+
+    # Owns PostgreSQL/SQLite -> MySQL is a defensible substitution.
+    assert skill_is_adjacent("MySQL", _SOFTWARE_STUDENT)
+    # Owns pytest/Playwright -> Selenium likewise.
+    assert skill_is_adjacent("Selenium", _SOFTWARE_STUDENT)
+    # Owns Fusion360 -> another CAD package.
+    assert skill_is_adjacent("SolidWorks", _HARDWARE_STUDENT)
+    assert skill_is_adjacent("Altium", _HARDWARE_STUDENT)
+
+
+def test_adjacent_blocks_a_whole_regulated_discipline() -> None:
+    """Real aggressive builds put these on a computer engineering student.
+
+    Three or four acronyms asserting an entire licensed discipline at once is
+    the worst failure mode found: a recruiter in that field knows you do not
+    simply list IATF 16949.
+    """
+    from services.resumes.structured import skill_is_adjacent
+
+    for leap in ("IATF 16949", "ISO 9001", "FMEA", "SPC",      # manufacturing QA
+                 "GMP", "GxP", "CAPAs"):                        # pharma regulatory
+        assert not skill_is_adjacent(leap, _SOFTWARE_STUDENT), leap
+
+
+def test_adjacent_blocks_a_family_the_candidate_has_nothing_in() -> None:
+    from services.resumes.structured import skill_is_adjacent
+
+    # No cloud anywhere in this candidate's material.
+    assert not skill_is_adjacent("Azure", _SOFTWARE_STUDENT)
+    # A hardware student owns no database: "Oracle" was a real ephlex fabrication.
+    assert not skill_is_adjacent("Oracle", _HARDWARE_STUDENT)
+    # Not a CAD user.
+    assert not skill_is_adjacent("AutoCAD", _SOFTWARE_STUDENT)
+
+
+def test_adjacency_fails_closed_on_an_unrecognised_term() -> None:
+    """A guardrail that waves through what it does not recognise is not one."""
+    from services.resumes.structured import skill_is_adjacent, skill_family
+
+    assert skill_family("WCAG") is None
+    assert not skill_is_adjacent("WCAG", _SOFTWARE_STUDENT)
+    assert not skill_is_adjacent("Zorblatt Framework", _SOFTWARE_STUDENT)
+
+
+def test_skill_family_reads_the_head_of_a_versioned_name() -> None:
+    from services.resumes.structured import skill_family
+
+    assert skill_family("ISO 9001:2015") == "manufacturing_quality"
+    assert skill_family("Python 3") == "languages"
+    assert skill_family("Quartus II") == "eda_hardware"
+
+
+# --- chokepoint integrity ----------------------------------------------------
+# names_a_skill guarded only pass 2 of _extract_jd_tools. Two other live paths
+# bypassed it, both reachable with realistic input, and the predicate-level
+# tests above gave a false sense of coverage because they never went through
+# the real extractor.
+
+def test_curated_pass_does_not_offer_an_ats_product_named_in_body_prose() -> None:
+    """_KNOWN_DOMAIN_TERMS carries iCIMS/Taleo as real recruiting-ops tools, so
+    the CURATED pass offered them to every candidate whose posting said "apply
+    through iCIMS". Pass 1 runs first and feeds every downstream consumer.
+    """
+    from services.resumes.structured import _extract_jd_tools
+
+    tools = {t.lower() for t in _extract_jd_tools(
+        "We review every application in iCIMS. Submit through Taleo as well. "
+        "Follow us on LinkedIn.", ())}
+
+    assert "icims" not in tools and "taleo" not in tools and "linkedin" not in tools
+
+
+def test_curated_pass_still_yields_real_tools() -> None:
+    """The gate must not cost pass 1 its actual job."""
+    from services.resumes.structured import _extract_jd_tools
+
+    tools = {t.lower() for t in _extract_jd_tools(
+        "You will own CI/CD pipelines, use Selenium and Splunk, and follow "
+        "DevOps practice with Salesforce.", ())}
+
+    for real in ("ci/cd", "selenium", "splunk", "devops", "salesforce"):
+        assert real in tools, (real, sorted(tools))
+
+
+def test_strong_aggressive_reconcile_still_refuses_non_skills() -> None:
+    """allow_unowned answers "may this candidate claim a skill they lack",
+    which strong-aggressive answers yes by design. It does NOT answer "is this
+    string a skill at all" -- conflating the two let a bolded "iCIMS" become
+    the Skills section's only item.
+    """
+    from services.resumes.structured import _reconcile_skills_and_bullets
+
+    tail = "\\section*{Skills}\n\\textbf{Tools:} Docker, Kubernetes \\\\"
+    anchors = ("docker", "kubernetes")
+
+    furniture = "\\item Coordinated with recruiters via \\textbf{iCIMS} to track candidates."
+    assert "iCIMS" not in _reconcile_skills_and_bullets(
+        tail, furniture, (), anchors, allow_unowned=True)
+
+    # A real tool bolded in a bullet must still reach Skills in this mode.
+    real = "\\item Built pipelines with \\textbf{Terraform} across environments."
+    assert "Terraform" in _reconcile_skills_and_bullets(
+        tail, real, (), anchors, allow_unowned=True)
+
+
+# --- generality of the furniture rules ---------------------------------------
+
+def test_ats_footer_covers_every_vendor_the_scraper_tracks() -> None:
+    """The vendor list is the scraper's own (data/dead_slugs/<vendor>.json).
+    Hardcoding the few seen in one investigation let "Powered by Oracle
+    <trackingid>" through while JazzHR was caught.
+    """
+    from services.resumes.structured import strip_listing_plumbing, ATS_VENDOR_NAMES
+
+    assert "oracle" in ATS_VENDOR_NAMES
+    for vendor in ("Oracle", "JazzHR", "Workday", "Greenhouse", "Lever"):
+        cleaned = strip_listing_plumbing(f"Great role. Powered by {vendor} 474VKBnjZW")
+        assert vendor not in cleaned, vendor
+        assert "VKBnjZW" not in cleaned, vendor
+
+
+def test_section_labels_cover_the_whole_moscow_vocabulary() -> None:
+    from services.resumes.structured import names_a_skill
+
+    for heading in ("Nice-to-Have", "Must-Have", "Should-Have", "Could-Have"):
+        assert not names_a_skill(heading), heading
+
+
+def test_location_tags_are_checked_against_real_province_codes() -> None:
+    """A bare two-capitals shape rule also blocked "PS-Vita"; the file's own
+    CD-ROM/MS-DOS principle says a product must not be collateral damage.
+    """
+    from services.resumes.structured import names_a_skill
+
+    for tag in ("ON-Markham", "BC-Vancouver", "QC-Montreal", "TX-Austin"):
+        assert not names_a_skill(tag), tag
+    for product in ("PS-Vita", "CD-ROM", "MS-DOS", "T-SQL"):
+        assert names_a_skill(product), product
+
+
+def test_board_metadata_footer_is_stripped_before_extraction() -> None:
+    """LinkedIn flattens its metadata block into the end of the description:
+    "Seniority level ... Employment type ... Job function ... Industries ...".
+    The Industries VALUE was bolded into a rendered bullet as a domain the
+    candidate claimed: "...quality control metrics for \\textbf{Appliances,}
+    Electrical, and Electronics Manufacturing" (r62st build 004, 2026-09-16).
+    Present in 531 of 1,302 harvested descriptions.
+    """
+    from services.resumes.structured import strip_listing_plumbing, _extract_jd_tools
+
+    description = (
+        "We need a quality engineer to run inspections and own SPC charts. "
+        "Seniority level Not Applicable Employment type Full-time Job function "
+        "Quality Assurance Industries Appliances, Electrical, and Electronics Manufacturing"
+    )
+    cleaned = strip_listing_plumbing(description)
+
+    assert "Appliances" not in cleaned
+    assert "Employment type" not in cleaned
+    # The real job text in front of the block must survive untouched.
+    assert "own SPC charts" in cleaned
+
+    tools = {t.lower() for t in _extract_jd_tools(description, ())}
+    assert not any("appliance" in t for t in tools), sorted(tools)
+
+
+def test_board_metadata_scrub_leaves_ordinary_prose_alone() -> None:
+    """Anchored to the trailing block, so a posting using the words in real
+    sentences keeps them."""
+    from services.resumes.structured import strip_listing_plumbing
+
+    prose = "We are hiring at a senior level. Seniority is valued here and the team ships fast."
+    assert strip_listing_plumbing(prose) == prose
+
+
+# --- description boilerplate scrub -------------------------------------------
+# Families identified empirically (2026-09-16) by counting how many DISTINCT
+# COMPANIES repeat each sentence across 1,281 harvested Discord postings, so the
+# rules generalise instead of matching the strings one investigation happened to
+# see. Counting companies rather than postings matters: one employer posting 40
+# near-identical roles would otherwise look like boilerplate.
+
+_BOILERPLATE_CASES = {
+    "eeo": "Acme is an equal opportunity employer and will consider all applicants "
+           "without regard to age, ancestry, citizenship, colour, family status, "
+           "gender identity, marital status, place of origin, race, religion, sex, "
+           "or sexual orientation, in accordance with applicable law.",
+    "accommodation": "Accommodations are available on request for candidates taking "
+                     "part in all aspects of the selection process.",
+    "apply_anyway": "Worried you do not meet all the requirements? Studies have shown "
+                    "that many applicants apply only to job opportunities when they "
+                    "feel they meet 100% of the criteria.",
+    "only_those_selected": "We appreciate your interest in our company however only "
+                           "those candidates selected for an interview will be contacted.",
+    "ai_screening": "These tools assist our recruitment team but do not replace human "
+                    "judgment. Final hiring decisions are ultimately made by humans.",
+}
+
+
+def test_each_boilerplate_family_is_removed_from_the_description() -> None:
+    from services.resumes.structured import strip_listing_plumbing
+
+    lead = "You will own the CI/CD pipeline and write Python services. "
+    for name, boilerplate in _BOILERPLATE_CASES.items():
+        cleaned = strip_listing_plumbing(lead + boilerplate)
+        assert "CI/CD pipeline" in cleaned, name          # real text survives
+        # The distinctive phrase of each family is gone.
+        probe = boilerplate.split(".")[0].split()[-4:]
+        assert " ".join(probe) not in cleaned, (name, cleaned)
+
+
+def test_a_long_eeo_sentence_is_removed_whole() -> None:
+    """The sentence tail was capped at 300 chars while real EEO sentences
+    enumerate every protected class and run far longer, so the closing anchor
+    never matched and the whole sentence survived -- 8 of 300 sampled postings
+    carried one for this reason alone.
+    """
+    from services.resumes.structured import strip_listing_plumbing
+
+    cleaned = strip_listing_plumbing("Build data pipelines. " + _BOILERPLATE_CASES["eeo"])
+
+    assert "equal opportunity" not in cleaned.lower()
+    assert "sexual orientation" not in cleaned.lower()
+    assert "Build data pipelines" in cleaned
+
+
+def test_generic_but_real_requirements_are_not_treated_as_boilerplate() -> None:
+    """These recur at 10+ distinct companies because every employer wants them,
+    and a frequency-driven scrub would eat them. They describe the PERSON'S
+    SKILLS; boilerplate describes the hiring process or the company. That
+    distinction is the rule, not the repetition count.
+    """
+    from services.resumes.structured import strip_listing_plumbing
+
+    for requirement in (
+        "Strong analytical and problem-solving skills.",
+        "Strong written and verbal communication skills.",
+        "Ability to work effectively in a fast-paced, cross-functional Agile environment.",
+        "2+ years of hands on experience in UNIX.",
+        "Familiarity with Agile methodologies (Scrum/Kanban).",
+    ):
+        assert strip_listing_plumbing(requirement).strip() == requirement, requirement
+
+
+def test_boilerplate_removal_reaches_the_prompt_path_not_only_tool_extraction() -> None:
+    """It used to run only inside _extract_jd_tools, so it protected the TOOL
+    LIST while the prompt the model reads to write bullets still carried every
+    EEO and accommodation sentence -- and those competed for the description
+    excerpt's character budget against the requirement text tailoring needs.
+    """
+    from services.resumes.structured import excerpt_job_description
+
+    description = "Own the deployment pipeline. " + _BOILERPLATE_CASES["eeo"]
+    excerpt = excerpt_job_description(description)
+
+    assert "Own the deployment pipeline" in excerpt
+    assert "equal opportunity" not in excerpt.lower()

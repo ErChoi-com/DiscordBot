@@ -153,12 +153,55 @@ from watchers.manager import WatcherManager  # noqa: E402
 
 
 def _watcher(recorder: dict):
-    return SimpleNamespace(
+    """Enough of a WatcherManager for _scrape_one_platform to run on.
+
+    _scrape_one_platform calls self._ats_fanout_budget_seconds(), which reads
+    self._ats_cycle_platform_count, self.scheduler (via
+    dynamic_ats_platform_slots) and self.config -- none of which this fixture
+    used to carry, so the real call raised AttributeError before the spy ever
+    recorded kwargs (the KeyError: 'kwargs' seen from the test side).
+    """
+    fake_self = SimpleNamespace(
         _ordered_slugs=lambda platform: ["a", "b"],
         _ats_last_fanout=lambda platform: {"submitted": 2, "completed": 2},
         _remember_fanout=lambda platform, fan: None,
         health=SimpleNamespace(record_ats_platform_result=lambda *a, **k: recorder.setdefault("health", (a, k))),
+        # Matches the real fleet size used elsewhere in this file's sibling
+        # (18 platforms) so ats_effective_platform_timeout sees the same wave
+        # count a real cycle would -- 18 platforms over 10 general workers is
+        # 2 waves, well inside the 4h cap, so it does not shrink the
+        # configured 1800s budget and max_seconds below comes out to exactly
+        # ATS_PLATFORM_FANOUT_BUDGET_S (1800 - 180 = 1620).
+        _ats_cycle_platform_count=18,
+        scheduler=SimpleNamespace(
+            stats=lambda: {
+                "workers": 12,
+                "reserved_interactive": 2,
+                "active": 0,
+                "completed": 0,
+                "dropped": 0,
+                "promoted": 0,
+                "queued": 0,
+                "queued_interactive": 0,
+                "queued_promoted": 0,
+                "queued_background": 0,
+                "queued_labels": [],
+                "in_flight": [],
+                "label_costs": {},
+            }
+        ),
+        config=SimpleNamespace(
+            ats_platform_timeout_seconds=ATS_PLATFORM_TIMEOUT_S,
+            ats_platform_drain_margin_seconds=ATS_PLATFORM_DRAIN_MARGIN_S,
+            ats_platform_fanout_budget_seconds=ATS_PLATFORM_FANOUT_BUDGET_S,
+        ),
     )
+    # _scrape_one_platform calls self._ats_fanout_budget_seconds() directly
+    # (not through the class), so the fake self needs the real method bound
+    # to it -- a SimpleNamespace has no method resolution order to find it on
+    # WatcherManager the way a real instance would.
+    fake_self._ats_fanout_budget_seconds = lambda: WatcherManager._ats_fanout_budget_seconds(fake_self)
+    return fake_self
 
 
 def _call(monkeypatch, recorder):
@@ -194,3 +237,22 @@ def test_the_fleet_order_is_still_passed_with_it(monkeypatch):
     recorder: dict = {}
     _call(monkeypatch, recorder)
     assert recorder["kwargs"]["company_slugs"] == ["a", "b"]
+
+
+def test_log_jobs_error_does_not_drop_scraped_results(monkeypatch):
+    """If log_jobs raises an exception (e.g. transient sqlite lock), the scraped
+    jobs must still be returned rather than wiping out the scrape."""
+    recorder: dict = {}
+
+    def _spy(**kwargs):
+        return [{"title": "job1", "job_url": "url1"}]
+
+    def _failing_log_jobs(rows):
+        raise RuntimeError("database locked")
+
+    monkeypatch.setattr("watchers.manager._scrape_ats_platform", _spy)
+    monkeypatch.setattr("services.jba.merge_data.log_jobs", _failing_log_jobs)
+    results = WatcherManager._scrape_one_platform(_watcher(recorder), PLATFORM)
+    assert len(results) == 1
+    assert results[0]["title"] == "job1"
+

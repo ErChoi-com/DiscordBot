@@ -165,7 +165,7 @@ def test_render_llm_domain_gated_hides_entry(catalog) -> None:
     # Low min_visible_bullets so the 2-entry fixture doesn't trip the
     # capacity-rollback safety net (tested separately below) — this test is
     # about the plain gate-and-hide path.
-    catalog.render_config = replace(catalog.render_config, min_visible_bullets=1)
+    catalog.render_config = replace(catalog.render_config, min_visible_bullets=1, min_page_bullets=0)
     electrical_id = _entry_id(catalog, "electrical")
     selection = StructuredSelection(ranking=[electrical_id])
     latex, report = render_structured_resume(
@@ -193,6 +193,30 @@ def test_render_llm_domain_gated_rolled_back_when_page_cannot_be_filled(catalog)
     assert electrical_id in report.ignored_exclusions
 
 
+def test_rolled_back_off_domain_entry_cannot_borrow_listing_tools(catalog) -> None:
+    """Kept only for capacity, an off-domain entry rendered "maintaining a
+    Perl script to audit financial logs" (2026-09-15). Its own tools stay."""
+    from dataclasses import replace
+
+    catalog.render_config = replace(catalog.render_config, aggressive=True, adjacent_tool_leeway=True)
+    electrical_id = _entry_id(catalog, "electrical")
+    software_id = _entry_id(catalog, "software")
+    selection = StructuredSelection(
+        ranking=[electrical_id],
+        exclusions=[software_id],
+        bullets={electrical_id: [
+            "Designed PCB circuits for STM32 avionics while maintaining a Perl build script.",
+            "Performed board bring-up and debugging of flight boards with oscilloscopes.",
+        ]},
+    )
+    latex, report = render_structured_resume(
+        catalog, selection, jd_inject_tools=("Perl", "STM32"), llm_domain_gated=frozenset({electrical_id})
+    )
+    assert electrical_id in report.visible_entries  # rolled back in
+    assert "Perl" not in latex
+    assert "debugging of flight boards" in latex, report.canonical_fallbacks
+
+
 def test_render_config_domain_fit_gate_still_disabled_in_aggressive_mode(catalog) -> None:
     """llm_domain_gated is a caller-supplied set — render_structured_resume
     itself has no aggressive-awareness. The exemption lives at the call site
@@ -202,7 +226,7 @@ def test_render_config_domain_fit_gate_still_disabled_in_aggressive_mode(catalog
     decision (covered by the specialist-gate aggressive test)."""
     from dataclasses import replace
 
-    catalog.render_config = replace(catalog.render_config, aggressive=True, min_visible_bullets=1)
+    catalog.render_config = replace(catalog.render_config, aggressive=True, min_visible_bullets=1, min_page_bullets=0)
     electrical_id = _entry_id(catalog, "electrical")
     selection = StructuredSelection(ranking=[electrical_id])
     _, report = render_structured_resume(
@@ -227,7 +251,7 @@ def test_audit_gates_entry_via_fake_provider(catalog, monkeypatch) -> None:
     electrical_id = _entry_id(catalog, "electrical")
     seen_prompts: list[str] = []
 
-    def fake_gemini(settings, prompt, cache_name, client_factory, model_override=None, json_response=False):
+    def fake_gemini(settings, prompt, cache_name, client_factory, model_override=None, json_response=False, **_kwargs):
         seen_prompts.append(prompt)
         items, id_map = build_domain_fit_audit_items(catalog)
         numeric_id = next(k for k, v in id_map.items() if v == electrical_id)

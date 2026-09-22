@@ -130,7 +130,8 @@ def test_a_platform_bounded_before_it_started_says_so_rather_than_zero_of_zero(t
     monkeypatch.setattr(manager_module, "ATS_PLATFORM_TIMEOUT_S", 0.05)
     # The cycle bound is derived from the platform bound; hold it open so the
     # platform's own bound, not the cycle's, is what fires.
-    monkeypatch.setattr(manager_module, "ats_cycle_timeout", lambda platforms, workers: 30)
+    monkeypatch.setattr(manager_module, "ats_cycle_timeout", # signature gained a platform_timeout argument when the bound became derived
+        lambda platforms, workers, platform_timeout=None: 30)
     monkeypatch.setattr(ats_service, "LAST_FANOUT", {})
     monkeypatch.setattr(manager, "_ordered_slugs", lambda platform: ["a"])
     monkeypatch.setattr("services.jba.merge_data.log_jobs", lambda rows: len(rows))

@@ -147,10 +147,13 @@ def test_scrape_filter_and_log_jobs_reach_the_same_verdict(store):
     kept listing is announced but never recorded, and recurs every cycle."""
     # One pinned value: _iso() is microsecond-precise, so calling it twice would
     # yield two genuinely different dates and the "duplicate" would not be one.
-    original_date = _iso(100)
+    # 80 days ago: inside the 90-day DEDUP_WINDOW_DAYS (measured: p99=46d,
+    # max=65d repost gap over 814 real repost events), unlike the old 122-day
+    # window this test previously assumed.
+    original_date = _iso(80)
     archived = _job("https://x/1", posted=original_date)
-    archived["scraped_at"] = _iso(100)
-    _archive(store, _day(100)[:7], _day(100), [archived])
+    archived["scraped_at"] = _iso(80)
+    _archive(store, _day(80)[:7], _day(80), [archived])
 
     incoming = [
         _job("https://x/1", posted=original_date),   # exact duplicate -> both drop

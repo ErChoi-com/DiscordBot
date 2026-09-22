@@ -24,22 +24,71 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from watchers import manager as manager_module
-from watchers.manager import WatcherManager, ats_cycle_timeout, ats_platform_slots
+from watchers.manager import (
+    ATS_PLATFORM_DRAIN_MARGIN_S,
+    ATS_PLATFORM_TIMEOUT_S,
+    WatcherManager,
+    ats_cycle_timeout,
+    ats_platform_slots,
+)
 
 REAL_HOST = (12, 2)  # workers, reserved_interactive -- this bot's actual shape
+
+
+def _contested_stats(workers: int, reserved: int) -> dict:
+    """The real PriorityWorkScheduler.stats() shape, under the load this
+    whole test file is about: job/reddit watchers holding some workers and a
+    couple more of their tasks queued behind ATS.
+
+    Matches every key stats() actually emits -- including in_flight as a list
+    of {"label", "age_seconds"} dicts, not tuples, which is the shape
+    dynamic_ats_platform_slots requires (a tuple reader silently matched none
+    of them and mis-scored the pool).
+
+    Deliberately NOT idle: dynamic_ats_platform_slots expands ATS up to
+    general-1 (9 of 10 here) the moment nothing else is competing, which is
+    the intended behaviour but is not what REAL_HOST's "5" below has ever
+    meant in this file -- that number is the shared-pool case the docstring
+    describes (job/reddit watchers running against ATS), so the fixture models
+    3 other tasks in flight and 2 more of theirs queued: general(10) - 3 - 2
+    = 5, matching the slot count this file has always exercised.
+    """
+    return {
+        "workers": workers,
+        "reserved_interactive": reserved,
+        "active": 3,
+        "completed": 0,
+        "dropped": 0,
+        "promoted": 0,
+        "queued": 3,
+        "queued_interactive": 0,
+        "queued_promoted": 0,
+        "queued_background": 2,
+        "queued_labels": ["job_scrape:2", "reddit_scrape:wallpapers"],
+        "in_flight": [
+            {"label": "job_scrape:0", "age_seconds": 30.0},
+            {"label": "job_scrape:1", "age_seconds": 20.0},
+            {"label": "reddit_scrape:python", "age_seconds": 10.0},
+        ],
+        "label_costs": {},
+    }
 
 
 def _manager(workers: int, reserved: int):
     """Enough of a WatcherManager to call the real fan-out method on.
 
-    Deliberately not a constructed WatcherManager: that needs a discord client,
-    config and store, none of which the fan-out touches. The method under test
-    is the real one.
+    Deliberately not a constructed WatcherManager: that needs a discord client
+    and store, none of which the fan-out touches. The method under test is the
+    real one, and it now also reads self.scheduler and self.config, so both
+    need to be present with the real shapes.
     """
     return SimpleNamespace(
-        scheduler=SimpleNamespace(
-            stats=lambda: {"workers": workers, "reserved_interactive": reserved}
-        )
+        scheduler=SimpleNamespace(stats=lambda: _contested_stats(workers, reserved)),
+        config=SimpleNamespace(
+            ats_platform_timeout_seconds=ATS_PLATFORM_TIMEOUT_S,
+            ats_platform_drain_margin_seconds=ATS_PLATFORM_DRAIN_MARGIN_S,
+            ats_platform_fanout_budget_seconds=ATS_PLATFORM_TIMEOUT_S - ATS_PLATFORM_DRAIN_MARGIN_S,
+        ),
     )
 
 
@@ -108,12 +157,15 @@ def test_the_cycle_bound_is_derived_from_the_gate_not_the_pool():
     """ats_cycle_timeout counts waves. A wave is now the gate width, so passing
     the worker count would under-estimate the cycle and cancel its last wave --
     the exact failure that function was written to prevent."""
-    captured: list[tuple[int, int]] = []
+    captured: list[tuple[int, int, int | float | None]] = []
     real = manager_module.ats_cycle_timeout
 
-    def _spy(platform_count: int, workers: int) -> int:
-        captured.append((platform_count, workers))
-        return real(platform_count, workers)
+    # The caller now also forwards the configured per-platform timeout bound
+    # (self.config.ats_platform_timeout_seconds), so the spy has to accept it
+    # too or the real call raises before the assertion below ever runs.
+    def _spy(platform_count: int, workers: int, platform_timeout=None) -> int:
+        captured.append((platform_count, workers, platform_timeout))
+        return real(platform_count, workers, platform_timeout)
 
     manager_module.ats_cycle_timeout = _spy
     try:
@@ -122,7 +174,9 @@ def test_the_cycle_bound_is_derived_from_the_gate_not_the_pool():
     finally:
         manager_module.ats_cycle_timeout = real
 
-    assert captured == [(18, 5)], f"got {captured}; 12 here would halve the budget"
+    assert captured == [(18, 5, ATS_PLATFORM_TIMEOUT_S)], (
+        f"got {captured}; 12 here would halve the budget"
+    )
 
 
 def test_the_bound_actually_covers_the_waves_the_gate_creates():

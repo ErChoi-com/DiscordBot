@@ -40,6 +40,7 @@ def _section(name: str) -> set[str]:
     start = doc.index(f"{name} --")
     rest = doc[start + len(name):]
     other = min((i for i in (rest.find("\nADOPTED"), rest.find("\nVENDORED"),
+                             rest.find("\nUNWIRED"),
                              rest.find("\ntests/")) if i > 0), default=len(rest))
     body = rest[:other]
     return {m for m in _modules() if re.search(rf"^\s{{4}}{m}\b", body, re.M)}
@@ -110,12 +111,35 @@ def test_every_listed_name_is_a_real_module():
 
 
 def test_every_module_is_classified():
-    """A module in neither list is one nobody decided about."""
-    assert _section("ADOPTED") | _section("VENDORED") == _modules()
+    """A module in no list is one nobody decided about.
+
+    UNWIRED was added for semantic_dedup, which fit neither existing list:
+    adopted claims something imports it (nothing in the bot does) and vendored
+    claims an upstream copy (it was written here). Filing it under either
+    would have made one of those lists say something untrue, which is the
+    exact drift these tests exist to catch.
+    """
+    assert (
+        _section("ADOPTED") | _section("VENDORED") | _section("UNWIRED")
+    ) == _modules()
 
 
 def test_no_module_is_in_both_lists():
-    assert not (_section("ADOPTED") & _section("VENDORED"))
+    adopted, vendored, unwired = (
+        _section("ADOPTED"), _section("VENDORED"), _section("UNWIRED"))
+    assert not (adopted & vendored)
+    assert not (adopted & unwired)
+    assert not (vendored & unwired)
+
+
+def test_no_unwired_module_is_imported_by_the_bot():
+    """The list's whole claim. If something starts importing one of these it
+    is adopted, and saying so is the point."""
+    for module in sorted(_section("UNWIRED")):
+        importers = _external_importers(module)
+        assert not importers, (
+            f"{module} is listed as unwired but is imported by "
+            f"{sorted(importers)} -- adopt it in the docstring")
 
 
 # ── and each list is true ───────────────────────────────────────────────────

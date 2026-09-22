@@ -41,7 +41,11 @@ class AppConfig:
     # ── Deduplication ─────────────────────────────────────────────────────────
     dedup_months_threshold: int = 1
     dedup_max_fifo_files: int = 6
-    dedup_max_entries_per_file: int = 500
+    # Busiest measured channel: 146.1 postings/day mean, 246/day peak. A 30-day
+    # window at that peak needs 7,380 entries; 6 files x 1500 = 9,000 gives
+    # margin (6 x 500 = 3,000 was only ~20.5 days -- evicting ~10 days before
+    # the promised 30-day window). ~30 bytes/entry -> ~270KB/channel, negligible.
+    dedup_max_entries_per_file: int = 1500
 
     # ── Network timeouts (seconds) ────────────────────────────────────────────
     http_timeout_seconds: int = 20
@@ -260,7 +264,7 @@ def load_config(base_dir: Path | None = None) -> AppConfig:
         # dedup
         dedup_months_threshold=int(dd.get("months_threshold", 1)),
         dedup_max_fifo_files=int(dd.get("max_fifo_files", 6)),
-        dedup_max_entries_per_file=int(dd.get("max_entries_per_file", 500)),
+        dedup_max_entries_per_file=int(dd.get("max_entries_per_file", 1500)),
         # network
         http_timeout_seconds=int(net.get("http_timeout_seconds", 20)),
         subprocess_scrape_timeout_seconds=int(net.get("subprocess_scrape_timeout_seconds", 90)),

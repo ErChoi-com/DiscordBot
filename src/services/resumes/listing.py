@@ -3,11 +3,12 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import html
 import re
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 from urllib.parse import parse_qs, urlparse
 
 import requests
@@ -23,9 +24,11 @@ from .. import (
 from .. import browser_service
 from .cache import normalize_gemini_model_name
 from .configkey import GeminiSettings
-from .resume import LLM_PROVIDER_SWITCH_ORDER, PROVIDER_CAPABILITIES, TEMPLATE_PATH, extract_latex_document, read_resume_template, resolve_provider_capabilities
+from .resume import GEMINI_LITE_SLOT, GEMINI_MODEL_FAMILY, LLM_PROVIDER_SWITCH_ORDER, PROVIDER_CAPABILITIES, TEMPLATE_PATH, extract_latex_document, read_resume_template, resolve_provider_capabilities
 from .structured import (
     StructuredSelection,
+    refit_render_config,
+    structured_refit,
     _build_user_request_block,
     _effective_render_config,
     _extract_jd_tools,
@@ -118,6 +121,10 @@ class ResumeRewriteResult:
     used_cache_name: str | None = None
     latex_document: str | None = None
     used_provider: str | None = None
+    # Structured builds only: re-render the SAME selection with `k` fewer
+    # visible bullets (negative k: more) and no LLM call, returning
+    # (latex, bullets_removed). See fit_structured_to_pages.
+    refit: Callable[[int], tuple[str, int]] | None = None
 
 
 def normalize_space(text: str) -> str:
@@ -228,12 +235,64 @@ def _visible_text_from_soup(soup: BeautifulSoup) -> str:
     return "\n".join(line for line in lines if line)
 
 
+HIGHLIGHT_MIN_CHARS = 35
+HIGHLIGHT_MAX_CHARS = 260
+
+#: Structure that survives whitespace collapse, in the order it is trusted.
+#: List glyphs are unambiguous; a sentence end followed by a capital is next;
+#: a spaced dash is the weakest and runs last so it only splits what is left.
+#: The sentence rule requires a letter or ")" before the stop so that version
+#: numbers and "3.5 years" are not boundaries.
+_HIGHLIGHT_GLYPHS = re.compile(r"[•▪‣●·◦⁃∙]+")
+_HIGHLIGHT_SENTENCE = re.compile(r"(?<=[a-zA-Z)][.!?])\s+(?=[A-Z])")
+_HIGHLIGHT_DASH = re.compile(r"\s[-–—]\s")
+
+
+def _segment_collapsed_text(raw_text: str) -> list[str]:
+    """Recover line-ish pieces from text whose line breaks were collapsed.
+
+    Every ATS scraper below builds its detail text as
+    `normalize_space(soup.get_text("\\n", strip=True))`. `get_text("\\n")`
+    creates the newlines and `normalize_space` — `re.sub(r"\\s+", " ")` — then
+    collapses every one of them back into a space. Measured on the archive,
+    **97.2% of postings arrive as a single unbroken line**, and a 4,000-char
+    line clears neither the 35 nor the 260 bound, so `_extract_highlights`
+    returned nothing for 96.2% of them.
+
+    HTML entities are unescaped first, and not only for tidiness: `&amp;` and
+    `&nbsp;` end in a semicolon, which the sentence rule would read as a
+    boundary — that split "Required Skills &amp;" from "Abilities): 5+ years
+    experience..." in testing.
+    """
+    pieces = [html.unescape(raw_text)]
+    for splitter in (_HIGHLIGHT_GLYPHS, _HIGHLIGHT_SENTENCE, _HIGHLIGHT_DASH):
+        pieces = [part for piece in pieces for part in splitter.split(piece)]
+    return [normalize_space(piece) for piece in pieces]
+
+
 def _extract_highlights(raw_text: str, limit: int = 10) -> list[str]:
+    """Requirement-shaped lines from a posting, for the resume prompt.
+
+    These are a prompt input — `build_structured_prompt` renders them and falls
+    back to the literal "- (none parsed)" — so a posting that yields none hands
+    the model an unstructured blob and no requirements list.
+    """
+    highlights = _collect_highlights(raw_text.split("\n"), limit)
+    if highlights:
+        return highlights
+    # Only when the structured pass found NOTHING. Segmentation is a recovery
+    # path for text that lost its line breaks, never a second opinion about
+    # text that still has them: an early return here is what guarantees every
+    # posting that works today keeps its exact highlights.
+    return _collect_highlights(_segment_collapsed_text(raw_text), limit)
+
+
+def _collect_highlights(lines: Iterable[str], limit: int) -> list[str]:
     seen: set[str] = set()
     highlights: list[str] = []
-    for line in raw_text.split("\n"):
+    for line in lines:
         candidate = normalize_space(line)
-        if len(candidate) < 35 or len(candidate) > 260:
+        if len(candidate) < HIGHLIGHT_MIN_CHARS or len(candidate) > HIGHLIGHT_MAX_CHARS:
             continue
         if not DESCRIPTION_HINT_PATTERN.search(candidate):
             continue
@@ -535,6 +594,22 @@ def _extract_greenhouse_job_ref(posting_url: str) -> tuple[str, str] | None:
     return match.group(1), match.group(2)
 
 
+def _greenhouse_job_refs(posting_url: str) -> list[tuple[str, str]]:
+    """Board/job candidates, including embedded boards (careerpuck, company
+    career pages) that only carry ?gh_jid= -- their token is the /job-board/
+    segment or the company domain ("observe.ai" -> observe, observeai)."""
+    refs = [ref for ref in [_extract_greenhouse_job_ref(posting_url)] if ref]
+    parsed = urlparse(posting_url)
+    job_id = (parse_qs(parsed.query).get("gh_jid") or [""])[0]
+    if job_id.isdigit():
+        segments = [part for part in parsed.path.split("/") if part]
+        if "job-board" in segments[:-1]:
+            refs.append((segments[segments.index("job-board") + 1], job_id))
+        labels = [label for label in parsed.netloc.lower().split(".")[:-1] if label not in ("www", "careers", "jobs", "app")]
+        refs += [(labels[-1], job_id), ("".join(labels) + parsed.netloc.rsplit(".", 1)[-1], job_id)] if labels else []
+    return list(dict.fromkeys(refs))[:4]
+
+
 def _scrape_greenhouse_job_posting_with_api(
     posting_url: str,
     timeout_seconds: int,
@@ -548,19 +623,17 @@ def _scrape_greenhouse_job_posting_with_api(
     source, and matches the same "prefer the vendor's public API over
     scraping a rendered page" pattern used for LinkedIn/Indeed.
     """
-    job_ref = _extract_greenhouse_job_ref(posting_url)
-    if job_ref is None:
-        return None
-    board_token, job_id = job_ref
-
-    api_url = f"https://boards-api.greenhouse.io/v1/boards/{board_token}/jobs/{job_id}?content=true"
     headers = {"User-Agent": user_agent, "Accept": "application/json"}
-    try:
-        response = _get_with_retry(api_url, headers=headers, timeout=max(5, int(timeout_seconds)))
-        response.raise_for_status()
-        data = response.json()
-    except (requests.RequestException, ValueError):
-        return None
+    data = None
+    for board_token, job_id in _greenhouse_job_refs(posting_url):
+        api_url = f"https://boards-api.greenhouse.io/v1/boards/{board_token}/jobs/{job_id}?content=true"
+        try:
+            response = _get_with_retry(api_url, headers=headers, timeout=max(5, int(timeout_seconds)))
+            response.raise_for_status()
+            data = response.json()
+            break
+        except (requests.RequestException, ValueError):
+            continue
 
     if not isinstance(data, dict):
         return None
@@ -900,7 +973,26 @@ def _scrape_icims_job_posting_with_ld_json(
 
     if not html_text:
         return None
+    return _posting_from_ld_json(html_text, posting_url, "icims")
 
+
+def _fetch_page_impersonated(url: str, timeout_seconds: int) -> str | None:
+    """Page HTML through a Chrome-fingerprinted session, or None."""
+    try:
+        from curl_cffi import requests as browser_requests
+
+        response = browser_requests.Session(impersonate="chrome").get(url, timeout=max(5, int(timeout_seconds)))
+    except Exception:
+        return None
+    return response.text if response.status_code == 200 and response.text else None
+
+
+def _posting_from_ld_json(html_text: str, posting_url: str, site: str) -> ScrapedJobPosting | None:
+    """The schema.org JobPosting a page embeds as JSON-LD, or None.
+
+    Job boards publish this block for search engines, so it carries the full
+    description even on pages whose visible markup is a script shell.
+    """
     posting: dict[str, Any] | None = None
     for match in _LD_JSON_PATTERN.finditer(html_text):
         try:
@@ -944,7 +1036,7 @@ def _scrape_icims_job_posting_with_ld_json(
         title=title,
         company=company,
         location=location,
-        site="icims",
+        site=site,
         detail_text=detail_text,
     )
     highlights = _extract_highlights(detail_text or description_raw)
@@ -965,7 +1057,135 @@ def _scrape_icims_job_posting_with_ld_json(
 # *specific* posting. Tried before the generic page fetch, since it's the
 # only one of these fallbacks precise enough to hit the exact posting (the
 # job-board search fallback further below only does generic keyword search).
+_GLASSDOOR_JOB_QUERY = (
+    "query JobDetailQuery($jl: Long!, $queryString: String, $pageTypeEnum: PageTypeEnum) {"
+    " jobview: jobView(listingId: $jl contextHolder: {queryString: $queryString, pageTypeEnum: $pageTypeEnum}) {"
+    " job { description jobTitleText } header { employerNameFromSearch locationName } } }"
+)
+
+
+def _scrape_glassdoor_job_posting_with_graph(
+    posting_url: str,
+    timeout_seconds: int,
+    user_agent: str,
+) -> ScrapedJobPosting | None:
+    """One Glassdoor listing via its JobDetail GraphQL query. Pages 403 plain
+    clients; a Chrome-fingerprinted session warmed on /Job/index.htm with any
+    gd-csrf-token header gets the full description.
+    """
+    listing_id = (parse_qs(urlparse(posting_url).query).get("jl") or [""])[0]
+    if not listing_id.isdigit():
+        return None
+    try:
+        from curl_cffi import requests as browser_requests
+    except ImportError:
+        return None
+    origin = "{0.scheme}://{0.netloc}".format(urlparse(posting_url))
+    timeout = max(5, int(timeout_seconds))
+    try:
+        session = browser_requests.Session(impersonate="chrome")
+        warmup = session.get(f"{origin}/Job/index.htm", timeout=timeout)
+        # The warm-up's cookies are what the endpoint checks; the CSRF header
+        # only has to be present (measured: any value passes, omitting it 403s).
+        token_match = re.search(r'"token":\s*"([^"]+)"', warmup.text or "")
+        response = session.post(
+            f"{origin}/graph",
+            json=[{
+                "operationName": "JobDetailQuery",
+                "variables": {"jl": int(listing_id), "queryString": "q", "pageTypeEnum": "SERP"},
+                "query": _GLASSDOOR_JOB_QUERY,
+            }],
+            headers={
+                "gd-csrf-token": token_match.group(1) if token_match else "1",
+                "apollographql-client-name": "job-search-next",
+            },
+            timeout=timeout,
+        )
+        if response.status_code != 200:
+            return None
+        jobview = ((response.json() or [{}])[0].get("data") or {}).get("jobview") or {}
+    except Exception:
+        return None
+
+    job = jobview.get("job") or {}
+    header = jobview.get("header") or {}
+    detail_text = normalize_space(
+        BeautifulSoup(str(job.get("description") or ""), "html.parser").get_text("\n", strip=True)
+    )
+    if not detail_text:
+        return None
+    title = normalize_space(str(job.get("jobTitleText") or "")) or "Job Posting"
+    company = normalize_space(str(header.get("employerNameFromSearch") or "")) or None
+    location = normalize_space(str(header.get("locationName") or "")) or None
+    description_raw = compact_job_description(
+        posting_url=posting_url,
+        title=title,
+        company=company,
+        location=location,
+        site="glassdoor",
+        detail_text=detail_text,
+    )
+    highlights = _extract_highlights(detail_text) or [
+        line for line in description_raw.splitlines() if ":" in line
+    ][:5]
+    return ScrapedJobPosting(
+        title=title,
+        company=company,
+        location=location,
+        description=description_raw,
+        highlights=highlights,
+        source_url=posting_url,
+    )
+
+
+_ORACLE_JOB_URL = re.compile(r"^https://([^/]+\.oraclecloud\.com)/hcmUI/CandidateExperience/[^/]+/sites/([^/]+)/job/(\d+)")
+
+
+def _scrape_oracle_job_posting_with_api(
+    posting_url: str,
+    timeout_seconds: int,
+    user_agent: str,
+) -> ScrapedJobPosting | None:
+    """Oracle Cloud HCM pages are an empty JS shell; the requisition-details
+    REST endpoint the page itself calls is public."""
+    match = _ORACLE_JOB_URL.match(posting_url)
+    if match is None:
+        return None
+    host, site_number, job_id = match.groups()
+    api_url = (f"https://{host}/hcmRestApi/resources/latest/recruitingCEJobRequisitionDetails"
+               f'?expand=all&onlyData=true&finder=ById;Id="{job_id}",siteNumber={site_number}')
+    try:
+        response = _get_with_retry(api_url, headers={"User-Agent": user_agent, "Accept": "application/json"},
+                                   timeout=max(5, int(timeout_seconds)))
+        response.raise_for_status()
+        item = (response.json().get("items") or [None])[0]
+    except (requests.RequestException, ValueError, AttributeError):
+        return None
+    if not isinstance(item, dict):
+        return None
+    parts = [item.get(key) or "" for key in (
+        "ShortDescriptionStr", "ExternalDescriptionStr", "ExternalResponsibilitiesStr", "ExternalQualificationsStr")]
+    detail_text = "\n".join(
+        normalize_space(BeautifulSoup(part, "html.parser").get_text("\n", strip=True)) for part in parts if part)
+    if not detail_text:
+        return None
+    title = normalize_space(str(item.get("Title") or "")) or "Job Posting"
+    location = normalize_space(str(item.get("PrimaryLocation") or "")) or None
+    description_raw = compact_job_description(
+        posting_url=posting_url, title=title, company=None, location=location, site="oracle", detail_text=detail_text)
+    return ScrapedJobPosting(
+        title=title,
+        company=None,
+        location=location,
+        description=description_raw,
+        highlights=_extract_highlights(detail_text),
+        source_url=posting_url,
+    )
+
+
 _DIRECT_API_SCRAPERS: dict[str, Callable[[str, int, str], "ScrapedJobPosting | None"]] = {
+    "oracle": _scrape_oracle_job_posting_with_api,
+    "glassdoor": _scrape_glassdoor_job_posting_with_graph,
     "linkedin": _scrape_linkedin_job_posting_with_guest_api,
     "indeed": _scrape_indeed_job_posting_with_graphql,
     "greenhouse": _scrape_greenhouse_job_posting_with_api,
@@ -976,12 +1196,38 @@ _DIRECT_API_SCRAPERS: dict[str, Callable[[str, int, str], "ScrapedJobPosting | N
 }
 
 
+#: Query parameters that carry a posting's own id (Glassdoor jl, Indeed jk,
+#: LinkedIn currentJobId, Greenhouse gh_jid, generic jobId).
+_POSTING_ID_PARAMS = ("jl", "jk", "currentjobid", "gh_jid", "jobid")
+
+
+def _posting_identity(url: str) -> set[str]:
+    """Tokens identifying ONE posting: id query params, 9+ digit path ids, path."""
+    parsed = urlparse(url.strip())
+    tokens: set[str] = set()
+    for key, values in parse_qs(parsed.query).items():
+        if key.lower() in _POSTING_ID_PARAMS:
+            tokens.update(f"id:{v}" for v in values if len(v) >= 5)
+    tokens.update(f"id:{n}" for n in re.findall(r"\d{9,}", parsed.path))
+    path = parsed.path.rstrip("/").lower()
+    if path.count("/") >= 2:
+        tokens.add(f"path:{path}")
+    return tokens
+
+
+def _is_same_posting(row: dict, posting_url: str) -> bool:
+    candidate = str(row.get("link") or row.get("job_url") or row.get("url") or "")
+    return bool(candidate) and bool(_posting_identity(candidate) & _posting_identity(posting_url))
+
+
 def _fallback_scrape_job_posting_with_job_service(posting_url: str) -> ScrapedJobPosting | None:
     site = job_site_from_url(posting_url)
     if site is None:
         return None
 
-    rows = scrape_jobs_from_board_url(posting_url, max_items=5)
+    # Both sources are searches, not fetches: use a row only when it IS the
+    # requested posting (72 of 117 Glassdoor links came back as another job).
+    rows = [row for row in scrape_jobs_from_board_url(posting_url, max_items=5) if _is_same_posting(row, posting_url)]
     if not rows:
         # Secondary fallback: query the new description-export path, narrowed to the same board.
         default_location = "Canada" if ".ca/" in posting_url.lower() or ".ca" in posting_url.lower() else "United States"
@@ -992,6 +1238,7 @@ def _fallback_scrape_job_posting_with_job_service(posting_url: str) -> ScrapedJo
             results_per_site=5,
             max_descriptions=5,
         )
+        exported_rows = [row for row in exported_rows or [] if _is_same_posting(row, posting_url)]
         if not exported_rows:
             return None
 
@@ -1104,7 +1351,9 @@ def scrape_job_posting(
     # first — it's both more reliable and more precise than the generic
     # page-fetch path below (which, on fallback, can only search by keyword,
     # not fetch the exact posting).
-    direct_api_scraper = _DIRECT_API_SCRAPERS.get(job_site_from_url(posting_url) or "")
+    site_key = job_site_from_url(posting_url) or (
+        "oracle" if _ORACLE_JOB_URL.match(posting_url) else "greenhouse" if "gh_jid=" in posting_url else "")
+    direct_api_scraper = _DIRECT_API_SCRAPERS.get(site_key)
     if direct_api_scraper is not None:
         try:
             direct_result = direct_api_scraper(posting_url, timeout_seconds, user_agent)
@@ -1125,8 +1374,26 @@ def scrape_job_posting(
             timeout=max(5, int(timeout_seconds)),
         )
         response.raise_for_status()
+        landed = str(getattr(response, "url", None) or posting_url)
+        if _redirected_off_posting(posting_url, landed):
+            _record_scrape_outcome(posting_url, "expired", started, error=f"redirected to {landed}")
+            raise PostingUnavailableError(f"posting no longer available (redirected to {landed})")
         html_text = response.text
+    except PostingUnavailableError:
+        raise
     except requests.RequestException as page_exc:
+        # Blocks are usually TLS-fingerprint gates: a Chrome-fingerprinted fetch
+        # gets the page (ZipRecruiter 403s plain requests). Only its JSON-LD
+        # JobPosting is trusted; otherwise continue to the browser rung.
+        impersonated = _fetch_page_impersonated(posting_url, timeout_seconds)
+        structured = (
+            _posting_from_ld_json(impersonated, posting_url, job_site_from_url(posting_url) or "page")
+            if impersonated
+            else None
+        )
+        if structured is not None:
+            _record_scrape_outcome(posting_url, "impersonated_ld_json", started)
+            return structured
         html_rung = "browser"
         html_text = (
             _scrape_job_posting_with_browser(posting_url, timeout_seconds)
@@ -1358,29 +1625,41 @@ def _provider_switch_candidates(
     settings: GeminiSettings,
 ) -> list[ResumeProviderCandidate]:
     gemini_api_key = normalize_space(str(settings.api_key or "")) or None
-    providers: dict[str, ResumeProviderCandidate] = {
-        "gemini": ResumeProviderCandidate(
-            name="gemini",
-            api_key=gemini_api_key,
-            model=normalize_gemini_model_name(settings.model),
-        ),
-        "gemini-flash": ResumeProviderCandidate(
-            name="gemini-flash",
-            api_key=gemini_api_key,
-            model=normalize_gemini_model_name("gemini-3.1-flash-lite"),
-        ),
-        "openrouter": ResumeProviderCandidate(
+    providers: dict[str, list[ResumeProviderCandidate]] = {
+        "gemini": _gemini_family_candidates(settings.model, gemini_api_key),
+        "openrouter": [ResumeProviderCandidate(
             name="openrouter",
             api_key=settings.openrouter_api_key or _openrouter_api_key(),
             model=settings.openrouter_model,
-        ),
-        "groq": ResumeProviderCandidate(
+        )],
+        "groq": [ResumeProviderCandidate(
             name="groq",
             api_key=settings.groq_api_key or _groq_api_key(),
             model=settings.groq_model,
-        ),
+        )],
     }
-    return [providers[name] for name in LLM_PROVIDER_SWITCH_ORDER if name in providers]
+    return [c for name in LLM_PROVIDER_SWITCH_ORDER for c in providers.get(name, [])]
+
+
+def _gemini_family_candidates(
+    configured_model: str, api_key: str | None
+) -> list[ResumeProviderCandidate]:
+    """Expand the "gemini" reference: configured model, then GEMINI_MODEL_FAMILY.
+
+    The configured model keeps the plain "gemini" slot (the only one with a
+    context cache); the lite model keeps "gemini-flash" because cheap-first
+    call sites sort on that name; every other model is "gemini:<model>".
+    """
+    lite_name, lite_model = GEMINI_LITE_SLOT
+    configured = normalize_gemini_model_name(configured_model)
+    out = [ResumeProviderCandidate(name="gemini", api_key=api_key, model=configured)]
+    for model in GEMINI_MODEL_FAMILY:
+        full = normalize_gemini_model_name(model)
+        if full == configured:
+            continue
+        name = lite_name if model == lite_model else f"gemini:{model}"
+        out.append(ResumeProviderCandidate(name=name, api_key=api_key, model=full))
+    return out
 
 
 def _build_json_response_config() -> Any:
@@ -1400,12 +1679,20 @@ def _generate_with_gemini(
     client_factory: Callable[[str], Any] | None,
     model_override: str | None = None,
     json_response: bool = False,
+    timeout_seconds: float | None = None,
 ) -> str:
     factory = client_factory
     if factory is None:
         from google import genai
+        from google.genai import types as genai_types
 
-        factory = lambda api_key: genai.Client(api_key=api_key)
+        # Without an explicit timeout the SDK waits on a stalled connection
+        # forever: a trial build sat in this call for 30+ minutes (2026-09-14)
+        # while every other provider here already had a request timeout.
+        http_options = (
+            genai_types.HttpOptions(timeout=int(timeout_seconds * 1000)) if timeout_seconds else None
+        )
+        factory = lambda api_key: genai.Client(api_key=api_key, http_options=http_options)
     client = factory(settings.api_key)
 
     model = model_override or normalize_gemini_model_name(settings.model)
@@ -1449,6 +1736,31 @@ def _extract_openai_compatible_content(payload: dict[str, Any]) -> str:
     return ""
 
 
+class PostingUnavailableError(RuntimeError):
+    """The posting URL now lands somewhere else (the listing was taken down)."""
+
+
+def _redirected_off_posting(requested: str, final: str) -> bool:
+    """True when a fetch was redirected up to a parent page. An expired
+    Greenhouse job lands on its board index (`/<board>?error=true`), whose
+    list of 30+ other openings was tailored to as if it were the posting
+    (36 of 1135 trial listings, 2026-09-15)."""
+    asked, landed = urlparse(requested), urlparse(final)
+    asked_path, landed_path = asked.path.rstrip("/"), landed.path.rstrip("/")
+    if landed.netloc != asked.netloc or landed_path == asked_path:
+        return False
+    return "error=true" in landed.query or asked_path.startswith(landed_path + "/")
+
+
+def _usable_selection(selection: StructuredSelection | None) -> StructuredSelection | None:
+    """None for a reply that decided nothing. Groq, handed a prompt truncated
+    past its entries, returned the bare JSON skeleton; it was reported as
+    tailored and cached over the listing's good selection (2026-09-15)."""
+    if selection is None or selection.ranking or any(t.strip() for ts in selection.bullets.values() for t in ts):
+        return selection
+    return None
+
+
 def _generate_with_openai_compatible_provider(
     endpoint: str,
     api_key: str,
@@ -1474,25 +1786,44 @@ def _generate_with_openai_compatible_provider(
     if json_response:
         body["response_format"] = {"type": "json_object"}
 
-    response = requests.post(
-        endpoint,
-        headers=headers,
-        json=body,
-        timeout=max(10, int(timeout_seconds)),
-    )
-    if json_response and response.status_code == 400:
+    status, raw = _post_with_deadline(endpoint, headers, body, timeout_seconds)
+    if json_response and status == 400:
         # Some models behind OpenRouter/Groq reject response_format; retry
         # without it rather than losing the provider entirely.
         body.pop("response_format", None)
-        response = requests.post(
-            endpoint,
-            headers=headers,
-            json=body,
-            timeout=max(10, int(timeout_seconds)),
-        )
-    response.raise_for_status()
-    payload = response.json()
-    return _extract_openai_compatible_content(payload)
+        status, raw = _post_with_deadline(endpoint, headers, body, timeout_seconds)
+    if status >= 400:
+        raise requests.HTTPError(f"{status} Error for url: {endpoint}")
+    payload = json.loads(raw)
+    text = _extract_openai_compatible_content(payload)
+    if not text:
+        # "empty response" was all a failed build reported; the payload says why
+        # (a 200 carrying an upstream error, or a reasoning model out of tokens).
+        error = payload.get("error") if isinstance(payload, dict) else None
+        choice = (payload.get("choices") or [{}])[0] if isinstance(payload, dict) else {}
+        reason = (error.get("message") if isinstance(error, dict) else None) or f"finish_reason={choice.get('finish_reason')}"
+        raise RuntimeError(f"empty response ({str(reason)[:160]})")
+    return text
+
+
+def _post_with_deadline(endpoint: str, headers: dict, body: dict, timeout_seconds: float) -> tuple[int, bytes]:
+    """POST whose timeout bounds the WHOLE exchange. A requests timeout is per
+    read, and OpenRouter holds queued requests open with keep-alive bytes: one
+    trial build waited 47 minutes on a 45 s timeout (2026-09-15)."""
+    limit = max(10, int(timeout_seconds))
+    deadline = time.monotonic() + limit
+    with requests.post(endpoint, headers=headers, json=body, timeout=limit, stream=True) as response:
+        chunks = []
+        for chunk in response.iter_content(chunk_size=8192):
+            chunks.append(chunk)
+            if time.monotonic() > deadline:
+                raise requests.Timeout(f"no complete response within {limit}s")
+        return response.status_code, b"".join(chunks)
+
+
+#: Seconds before the second pass over transiently failed providers.
+TRANSIENT_RETRY_DELAY_SECONDS = 5
+_TRANSIENT_PROVIDER_ERROR = re.compile(r"\b50[234]\b|UNAVAILABLE|overloaded|high demand", re.IGNORECASE)
 
 
 def _iter_provider_responses(
@@ -1519,9 +1850,36 @@ def _iter_provider_responses(
     `candidates` overrides the default fallback order (e.g. the grounding
     audit puts gemini-flash first). `errors` collects per-provider skip and
     failure reasons when the caller wants to report them.
+
+    Providers that fail fast and transiently get one more pass after a short
+    wait: two of eight trial builds went untailored in ~12s on "503 high
+    demand" and "Upstream error: temporarily overloaded", and the same call
+    succeeded when repeated (2026-09-15).
     """
     sink = errors if errors is not None else []
-    for provider in (candidates if candidates is not None else _provider_switch_candidates(settings)):
+    providers = candidates if candidates is not None else _provider_switch_candidates(settings)
+    retry: list[ResumeProviderCandidate] = []
+    yield from _provider_pass(settings, prompt, client_factory, providers, sink, retry,
+                              json_response=json_response, cache_name=cache_name)
+    if retry:
+        time.sleep(TRANSIENT_RETRY_DELAY_SECONDS)
+        yield from _provider_pass(settings, prompt, client_factory, retry, sink, None,
+                                  json_response=json_response, cache_name=cache_name)
+
+
+def _provider_pass(
+    settings: GeminiSettings,
+    prompt: str,
+    client_factory: Callable[[str], Any] | None,
+    providers: list[ResumeProviderCandidate],
+    sink: list[str],
+    retry: list[ResumeProviderCandidate] | None,
+    *,
+    json_response: bool,
+    cache_name: str | None,
+):
+    """One pass of `_iter_provider_responses`; fast transient failures go to `retry`."""
+    for provider in providers:
         if not provider.api_key:
             sink.append(f"{provider.name}: missing API key")
             continue
@@ -1539,16 +1897,18 @@ def _iter_provider_responses(
             cache_name if capabilities and capabilities.supports_context_cache else None
         )
         timeout = capabilities.request_timeout_seconds if capabilities else 45
+        started = time.monotonic()
 
         try:
-            if provider.name in ("gemini", "gemini-flash"):
+            if provider.name.startswith("gemini"):
                 text = _generate_with_gemini(
                     settings,
                     effective_prompt,
                     effective_cache_name,
                     client_factory,
-                    model_override=provider.model if provider.name == "gemini-flash" else None,
+                    model_override=provider.model if provider.name != "gemini" else None,
                     json_response=json_response,
+                    timeout_seconds=timeout,
                 )
             elif provider.name == "openrouter":
                 text = _generate_with_openai_compatible_provider(
@@ -1574,9 +1934,12 @@ def _iter_provider_responses(
                 continue
         except Exception as exc:
             message = str(exc)
+            elapsed = time.monotonic() - started
             if "429" in message or "RESOURCE_EXHAUSTED" in message or "rate limit" in message.lower():
                 _PROVIDER_COOLDOWN_UNTIL[provider.name] = time.monotonic() + PROVIDER_COOLDOWN_SECONDS
-            sink.append(f"{provider.name}: {exc}")
+            elif retry is not None and elapsed < 30 and _TRANSIENT_PROVIDER_ERROR.search(message):
+                retry.append(provider)
+            sink.append(f"{provider.name} ({elapsed:.0f}s): {exc}")
             continue
 
         if not text.strip():
@@ -1669,8 +2032,34 @@ def _audit_selection_grounding(
         if not isinstance(verdicts, list):
             errors.append(f"{provider_name}: no verdicts in response")
             continue
-        flagged = apply_grounding_verdicts(selection, id_map, verdicts)
-        return f"ok:{provider_name}", flagged
+        # Aggressive is licensed to fabricate lightly, so it reverts only the
+        # claims that make a resume indefensible in an interview — invented
+        # credentials and invented figures. Reverting everything the judge
+        # flags took a 64-listing aggressive run from 89.8% tailored to 17.7%:
+        # the audit was not catching a defect, it was cancelling the mode.
+        # Normal mode keeps the strict policy; strong-aggressive never reaches
+        # here, since it disables the audit outright.
+        observed: list[str] = []
+        flagged = apply_grounding_verdicts(
+            selection,
+            id_map,
+            verdicts,
+            revert_only_high_risk=_effective_render_config(
+                catalog.render_config
+            ).aggressive,
+            observed=observed,
+        )
+        # Reported in the STATUS, never appended to `flagged`: the caller adds
+        # `flagged` to `canonical_fallbacks`, so a claim that was deliberately
+        # left standing would be counted as a bullet that fell back to
+        # canonical — inflating the exact metric this change exists to protect.
+        status = f"ok:{provider_name}"
+        trimmed = sum("trimmed ungrounded clause" in note for note in observed)
+        if len(observed) > trimmed:
+            status += f" ({len(observed) - trimmed} allowed as light fabrication)"
+        if trimmed:
+            status += f" ({trimmed} trimmed)"
+        return status, flagged
 
     return "failed: " + ("; ".join(errors) if errors else "no providers available"), []
 
@@ -1899,6 +2288,11 @@ def _generate_structured_rewrite(
     `user_directive` is the caller's free-form ``(...)`` steer, passed to the
     prompt as a request the model honours only within the existing rules.
     """
+    build_started = time.monotonic()
+
+    def _within_time_budget() -> bool:
+        return time.monotonic() - build_started < OPTIONAL_PASS_TIME_BUDGET_SECONDS
+
     if strong_aggressive:
         catalog.render_config.strong_aggressive = True
         catalog.render_config.aggressive = True
@@ -1929,7 +2323,7 @@ def _generate_structured_rewrite(
         json_response=True,
         errors=provider_errors,
     ):
-        candidate = parse_structured_response(text, catalog)
+        candidate = _usable_selection(parse_structured_response(text, catalog))
         if candidate is None:
             provider_errors.append(f"{provider_name}: response contained no valid JSON decisions")
             continue
@@ -1958,7 +2352,7 @@ def _generate_structured_rewrite(
     if selection is None:
         cached_raw = _load_cached_selection(cache_path)
         if cached_raw:
-            cached_selection = parse_structured_response(cached_raw, catalog)
+            cached_selection = _usable_selection(parse_structured_response(cached_raw, catalog))
             if cached_selection is not None:
                 selection = cached_selection
                 used_provider = "cache"
@@ -1987,6 +2381,9 @@ def _generate_structured_rewrite(
         _effective_render_config(catalog.render_config).grounding_audit
         and selection.bullets
         and _within_allowance(allowance, "grounding_audit")
+        # Not time-budgeted: in modes that enable it this is the only guard
+        # against invented claims, and skipping it shipped a fabricated plant
+        # dashboard (2026-09-15). Provider calls have hard deadlines now.
     ):
         grounding_audit_status, grounding_flagged = _audit_selection_grounding(
             settings, catalog, selection, client_factory
@@ -2006,6 +2403,7 @@ def _generate_structured_rewrite(
         _effective_render_config(catalog.render_config).grounding_audit
         and not deterministic_fallback
         and _within_allowance(allowance, "domain_fit_audit")
+        and _within_time_budget()
     ):
         domain_fit_status, llm_domain_gated, domain_fit_flagged = _audit_domain_fit(
             settings, catalog, job.title, scraped_job.description or "", client_factory
@@ -2028,6 +2426,7 @@ def _generate_structured_rewrite(
         _effective_render_config(catalog.render_config).allow_invented_metrics
         and selection.bullets
         and not deterministic_fallback
+        and _within_time_budget()
     ):
         metric_injection_status, metric_injection_notes = _inject_metrics(
             settings, catalog, job.title, selection, client_factory
@@ -2051,6 +2450,7 @@ def _generate_structured_rewrite(
         catalog.render_config.strong_aggressive
         and not deterministic_fallback
         and _within_allowance(allowance, "skills_rewrite")
+        and _within_time_budget()
     ):
         # Own cache entry (mode suffix keeps it from colliding with the main
         # selection cache above) — rebuilding the same listing/profile/mode
@@ -2070,7 +2470,7 @@ def _generate_structured_rewrite(
             cache_path=skills_cache_path,
             jd_inject_tools=jd_tools,
         )
-    latex_document, report = render_structured_resume(
+    latex_document, report, refit = structured_refit(
         catalog,
         selection,
         jd_tools,
@@ -2173,6 +2573,42 @@ def _generate_structured_rewrite(
         scraped_job=scraped_job,
         latex_document=latex_document,
         used_provider=used_provider,
+        refit=refit,
+    )
+
+
+_TEMPLATE_PLACEHOLDER = re.compile(
+    r"\b(Job Title|Project Title|Company Name|Your Name|School Name|City, ST|Month Year)\b|\{(Company|School)\}")
+
+
+def _template_placeholders(template_text: str) -> list[str]:
+    """Every sample-template placeholder on live (uncommented) template lines."""
+    found: list[str] = []
+    for line in template_text.splitlines():
+        live = re.split(r"(?<!\\)%", line, maxsplit=1)[0]
+        found += [match.group(0) for match in _TEMPLATE_PLACEHOLDER.finditer(live)]
+    return found
+
+
+def posting_from_listing_message(job: JobContext) -> ScrapedJobPosting | None:
+    """A minimal posting built from the Discord listing when the page cannot
+    be loaded: its title line plus any other message text, links removed."""
+    title = normalize_space(job.title)
+    if not title:
+        return None
+    lines = [
+        # The "[Oracle/Fa Evmr ...]" routing tag named a vendor the model then wrote in as a skill.
+        normalize_space(re.sub(r"https?://\S+|^\s*\[[^\]]*\]", "", line))
+        for line in (job.source_message or "").splitlines()
+    ]
+    body = "\n".join(line for line in lines if line and line != title)
+    return ScrapedJobPosting(
+        title=title,
+        company=None,
+        location=None,
+        description=f"Title: {title}\n{body}".strip(),
+        highlights=[],
+        source_url=job.posting_url,
     )
 
 
@@ -2190,11 +2626,54 @@ def generate_resume_rewrite(
     user_directive: str = "",
     allowance: Any = None,
 ) -> ResumeRewriteResult:
+    try:
+        template_text = read_resume_template(template_path)
+    except OSError:
+        template_text = None  # missing templates are handled by the paths below
+    if template_text is not None and (
+        "\\documentclass" not in template_text or "\\begin{document}" not in template_text
+    ):
+        # A saved "template" that is not a LaTeX document (one profile held a
+        # pasted Lorem Ipsum web page) produced an empty PDF after spending
+        # every LLM call. Say so before any of that work.
+        return ResumeRewriteResult(
+            status="error",
+            message=(
+                "Your saved resume template is not a LaTeX document (no \\documentclass / "
+                "\\begin{document}). Re-upload your resume's .tex file, then run this again."
+            ),
+        )
+    placeholders = _template_placeholders(template_text or "")
+    if len(placeholders) >= 3:
+        # 6 of 9 saved profiles were an unfilled sample; every build printed
+        # "Job Title, Company -- City, ST" above invented bullets (2026-09-15).
+        return ResumeRewriteResult(
+            status="error",
+            message=(
+                "Your saved resume template is still the unfilled sample (it contains "
+                + ", ".join(f'"{p}"' for p in list(dict.fromkeys(placeholders))[:3])
+                + "). Replace those with your own jobs, projects and school, re-upload it, then run this again."
+            ),
+        )
+
     scrape = scraper or scrape_job_posting
     try:
         scraped_job = scrape(job.posting_url)
     except Exception as exc:
-        return ResumeRewriteResult(status="error", message=f"Failed to scrape posting URL: {exc}")
+        # An unreachable posting used to end the build with no resume at all.
+        # The Discord listing still names the role (and often company and
+        # location), which is exactly what the thin-description path below
+        # already tailors from and warns about.
+        scraped_job = posting_from_listing_message(job)
+        if scraped_job is None:
+            return ResumeRewriteResult(status="error", message=f"Failed to scrape posting URL: {exc}")
+    else:
+        # A JS-shell page "succeeds" with no description; the listing's own
+        # preview text is then the better source.
+        from_message = posting_from_listing_message(job)
+        scraped_body = scraped_job.description.partition("Description:")[2].strip()
+        if from_message is not None and len(from_message.description) > len(scraped_body) + 150:
+            scraped_job = replace(scraped_job, description=f"{scraped_job.description}\n{from_message.description}")
 
     # Profiles whose template uses the % [category] convention get the
     # structured pipeline: the LLM only returns JSON decisions and the LaTeX is
@@ -2480,6 +2959,103 @@ def build_latex_condense_prompt(latex_document: str, page_count: int, max_pages:
     )
 
 
+#: Seconds into a build after which the optional LLM passes (grounding and
+#: domain-fit audits, metric injection, skills rewrite) are skipped, exactly as
+#: when their providers fail. A build on fallback providers (300s timeouts)
+#: took 31 minutes end to end (2026-09-14).
+OPTIONAL_PASS_TIME_BUDGET_SECONDS = 180
+
+#: Bullet counts a deterministic refit sheds, in order, before giving up. One
+#: at a time to 4, then coarser: a page 30% onto page two needed 6 (2026-09-15).
+SHED_STEPS = (1, 2, 3, 4, 6, 8)
+#: A last page filled below this fraction gets bullets back (see
+#: fit_structured_to_pages). A full page with 0.5in margins measures ~0.95.
+UNDERFILL_FRACTION = 0.85
+#: Growth steps tried largest first; each costs one compile (~5s).
+GROW_STEPS = (4, 2, 1)
+
+
+def measure_page_fill(pdf_bytes: bytes | None) -> float | None:
+    """How far down the last page the lowest text reaches, 0..1 (None if unknown)."""
+    if not pdf_bytes:
+        return None
+    try:
+        import io
+
+        from pypdf import PdfReader
+
+        page = PdfReader(io.BytesIO(pdf_bytes)).pages[-1]
+        height = float(page.mediabox.height)
+        lows: list[float] = []
+
+        def visit(text, cm, tm, _font, _size):
+            if text.strip():
+                lows.append(tm[5] * cm[3] + cm[5])
+
+        page.extract_text(visitor_text=visit)
+        return (1.0 - min(lows) / height) if lows and height else None
+    except Exception:
+        return None
+
+
+def fit_structured_to_pages(
+    latex_document: str,
+    compile_result: Any,
+    max_pages: int,
+    refit: Callable[[int], tuple[str, int]] | None,
+    compiler: Callable[[str], Any],
+    page_fill: Callable[[bytes | None], float | None] = measure_page_fill,
+) -> tuple[str, Any, int]:
+    """Fit a structured build to its page budget by re-rendering, no LLM.
+
+    Overflow: shed bullets by the renderer's depth-first rules until it fits.
+    Underfilled (< UNDERFILL_FRACTION): add bullets back, largest step that fits.
+    Capacity is template-specific, so the compile is the measurement. Returns
+    (document, compile_result, bullets_removed); negative means bullets added.
+    """
+    pages = getattr(compile_result, "page_count", None)
+    limit = max(1, int(max_pages))
+    if refit is None or getattr(compile_result, "status", None) != "ok" or not pages:
+        return latex_document, compile_result, 0
+    tried: set[str] = set()
+    if pages <= limit:
+        fill = page_fill(getattr(compile_result, "pdf_bytes", None))
+        if fill is None or fill >= UNDERFILL_FRACTION:
+            return latex_document, compile_result, 0
+        # Greedy: keep the largest step that still fits, then re-measure. One
+        # step and done left a fifth of a page blank (2026-09-15).
+        best, added = (latex_document, compile_result, 0), 0
+        for more in GROW_STEPS:
+            while True:
+                candidate, removed = refit(-(added + more))
+                if removed >= -added or candidate in tried:
+                    break  # nothing left to add at this step
+                tried.add(candidate)
+                result = compiler(candidate)
+                if getattr(result, "status", None) != "ok" or not 0 < (getattr(result, "page_count", None) or 0) <= limit:
+                    break
+                best, added = (candidate, result, removed), -removed
+                fill = page_fill(getattr(result, "pdf_bytes", None))
+                if fill is None or fill >= UNDERFILL_FRACTION:
+                    return best
+        return best
+    for fewer in SHED_STEPS:
+        candidate, removed = refit(fewer)
+        # A step may remove more than asked when the trim drops a whole entry;
+        # giving up there shipped a 2-page resume that one more bullet fixed
+        # (2026-09-15). The step count above is the bound.
+        if candidate in tried or candidate == latex_document:
+            continue  # this step rendered the same page as a previous one
+        tried.add(candidate)
+        result = compiler(candidate)
+        candidate_pages = getattr(result, "page_count", None)
+        if getattr(result, "status", None) != "ok" or not candidate_pages:
+            continue
+        if candidate_pages <= limit:
+            return candidate, result, removed
+    return latex_document, compile_result, 0
+
+
 def condense_latex_if_overflowing(
     latex_document: str,
     compile_result: Any,
@@ -2541,11 +3117,14 @@ def extract_job_context_from_message(message_content: str) -> JobContext | None:
         return None
 
     posting_url, apply_url = extract_job_urls(lines, message_content)
-    if posting_url is None:
+    # A bare link is not a title: a pasted LinkedIn profile URL was built
+    # against as a job named "https://www.linkedin.com/in/..." (2026-09-15).
+    title = next((line for line in lines if not re.fullmatch(r"<?https?://\S+>?", line.strip())), None)
+    if posting_url is None or title is None:
         return None
 
     return JobContext(
-        title=clean_title(lines[0]),
+        title=clean_title(title),
         posting_url=posting_url,
         apply_url=apply_url,
         source_message=message_content.strip(),

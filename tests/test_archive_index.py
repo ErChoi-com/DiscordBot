@@ -168,10 +168,12 @@ def test_sighting_just_inside_the_window_does_suppress(archive):
     assert (dropped, kept) == (1, [])
 
 
-def test_window_cutoff_is_about_four_months():
+def test_window_cutoff_is_about_ninety_days():
+    # 90 days: measured over 814 real repost events (p99=46d, max=65d repost
+    # gap), replacing the old ~4-month (122-day) window.
     cutoff = datetime.fromisoformat(archive_index.window_cutoff())
     days = (datetime.now(timezone.utc) - cutoff).days
-    assert 118 <= days <= 126, f"window is {days} days, expected ~4 months"
+    assert 86 <= days <= 94, f"window is {days} days, expected ~90 days"
 
 
 def test_sighting_with_unknown_first_seen_is_not_treated_as_recent(archive):

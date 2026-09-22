@@ -68,10 +68,33 @@ assert CATALOG is not None
 # A ranking that fills the page with Experience entries, pushing the embedded
 # project (eebot) and most other Projects off the resume — the letter's
 # material. Mirrors what a real ML-listing selection looks like.
-ML_FLAVOURED_RANKING = [
-    next(e.entry_id for e in CATALOG.entries if fragment in e.entry_id)
-    for fragment in ("goopter", "markham", "mcg3d", "obotz")
-]
+# The template is gitignored too, so it is not just PRESENT-or-absent: the
+# profile on any given machine may define a different set of entries than any
+# fixed list of names. Naming entries here ("goopter", "markham", ...) raised
+# StopIteration during COLLECTION when one was missing, aborting the whole run
+# for the same reason the existence check above exists. Trimming that list is
+# not a fix either -- a shorter ranking stops filling the page, so nothing is
+# pushed off and the premise these tests rest on quietly evaporates.
+#
+# Build the ranking from the catalog instead, and put the entry whose omission
+# is under test LAST so it is crowded out however many entries the profile has.
+_COVER_MATERIAL = "eebot"  # the omitted entry whose baseinfo Notes must travel
+
+
+def _ranking_that_omits(fragment: str) -> list[str]:
+    experience = [e.entry_id for e in CATALOG.entries if e.section == "Experience"]
+    projects = [e.entry_id for e in CATALOG.entries if e.section != "Experience"]
+    held_back = [e for e in projects if fragment in e.lower()]
+    return experience + [e for e in projects if e not in held_back] + held_back
+
+
+ML_FLAVOURED_RANKING = _ranking_that_omits(_COVER_MATERIAL)
+if not any(_COVER_MATERIAL in e for e in ML_FLAVOURED_RANKING):
+    pytest.skip(
+        f"local profile has no {_COVER_MATERIAL!r} entry to push off the page; "
+        "these tests need a known omitted entry to follow into the letter.",
+        allow_module_level=True,
+    )
 
 KEYLESS_SETTINGS = GeminiSettings(api_key=None, model="gemini-3.5-flash")
 GEMINI_SETTINGS = GeminiSettings(api_key="fake-key", model="gemini-3.5-flash")

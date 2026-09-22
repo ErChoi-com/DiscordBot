@@ -81,7 +81,8 @@ def last_fanout(monkeypatch):
 @pytest.fixture
 def one_worker(monkeypatch):
     monkeypatch.setattr(ats_service, "fanout_workers", lambda platform, fleet_size: 1)
-    return ats_service.fanout_capacity(ATS_PLATFORM_FANOUT_BUDGET_S, 1)
+    monkeypatch.setattr(WatcherManager, "_ats_fanout_budget_seconds", lambda self: 480)
+    return ats_service.fanout_capacity(480, 1)
 
 
 def _fleet(monkeypatch, platform, slugs, preferred=()):

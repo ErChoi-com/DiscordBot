@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import inspect
 import re
 import shutil
 import sys
@@ -20,12 +21,15 @@ from services.resumes.listing import (
 )
 from services.resumes.structured import (
     MAX_VISIBLE_BULLETS,
+    MAX_ENTRY_DEPTH,
+    MIN_ENTRY_DEPTH,
     MIN_VISIBLE_BULLETS,
     StructuredSelection,
     _bold_jd_tools,
     _extract_jd_tools,
     _inject_jd_tools_into_skills,
     _SKIP_JD_INJECT,
+    _DOMAIN_AMBIGUOUS,
     build_structured_prompt,
     enforce_cross_bullet_consistency,
     extract_json_object,
@@ -46,17 +50,17 @@ def _isolate_structured_state(tmp_path, monkeypatch):
     listing_module._PROVIDER_COOLDOWN_UNTIL.clear()
 
 
-PROFILE_DIR = Path(__file__).resolve().parents[1] / "src" / "services" / "resumes" / "resumes_cache" / "xboxsignout._"
+from resume_profile_fixture import frozen_profile_dir
 
-# resumes_cache/ is gitignored: it holds Ernest's real profile (template.tex,
-# baseinfo.txt), which is personal data and deliberately not in the repo. These
-# tests read it at import time, so on a clean checkout -- every CI runner -- the
-# read raises during COLLECTION, and a collection error aborts the entire pytest
-# run rather than just this file. Skip at module level instead.
-if not (PROFILE_DIR / "template.tex").exists():
+# A frozen snapshot of a real profile (see tests/resume_profile_fixture.py), so
+# editing the live resume cannot break these tests. It is personal data and
+# gitignored; skip at module level when absent, since a collection error would
+# abort the entire pytest run rather than just this file.
+PROFILE_DIR = frozen_profile_dir()
+if PROFILE_DIR is None:
     pytest.skip(
-        "resumes_cache profile data not present (gitignored); "
-        "these tests require the local profile.",
+        "tests/fixtures/resume_profile not present (gitignored); "
+        "these tests require the frozen profile snapshot.",
         allow_module_level=True,
     )
 TEMPLATE_TEXT = (PROFILE_DIR / "template.tex").read_text(encoding="utf-8")
@@ -66,6 +70,17 @@ BASEINFO_TEXT = (PROFILE_DIR / "baseinfo.txt").read_text(encoding="utf-8")
 # (budget, adjacent-tool leeway) applies, exactly as in production.
 CATALOG = load_structured_profile(PROFILE_DIR / "template.tex", PROFILE_DIR / "baseinfo.txt")
 assert CATALOG is not None
+
+
+#: The Experience entry the rendering tests below exercise. Named once so a
+#: fixture refresh that renames it is a one-line change.
+EXPERIENCE_FRAGMENT = "constellation"
+
+
+def _unbolded(text: str) -> str:
+    """Text with \\textbf wrappers removed: rendering re-decides bolding (it
+    caps bold terms per bullet), so bullet content is compared without it."""
+    return re.sub(r"\\textbf\{([^{}]*)\}", r"\1", text)
 
 
 def _entry_id(fragment: str) -> str:
@@ -367,8 +382,17 @@ def test_effective_render_config_scales_only_when_aggressive() -> None:
         grounding_audit=False,
     )
     scaled = _effective_render_config(aggressive)
-    assert scaled.max_bold_per_bullet == 8
+    # +1, not +4/+2 (2026-09-08): a ceiling of 8 let one sentence carry
+    # eight bolded names, which reads as a parts list on the rendered
+    # page. Measured mean is 0.93 bolds/bullet, so the ceiling never
+    # drove density — it only permitted the outliers.
+    assert scaled.max_bold_per_bullet == 7
     assert scaled.adjacent_tool_leeway is True
+    # Aggressive INHERITS the audit (2026-09-08) rather than forcing it either
+    # way. This fixture opted OUT explicitly (grounding_audit=False above), and
+    # a profile's explicit opt-out must survive the mode scaler — see
+    # test_effective_render_config_mode_matrix for the default case, where the
+    # field's True default now reaches aggressive as its docstring always said.
     assert scaled.grounding_audit is False
     # Never touched: max_bullet_chars looks like a style knob but live-trial
     # evidence (2026-07-12) showed raising it breaks the page-character-budget
@@ -851,16 +875,93 @@ def _count_visible_bullets(latex: str) -> int:
     "ranking_fragments",
     [
         [],  # template order
-        ["goopter", "markham", "mcg3d", "obotz"],  # experience first
+        ["goopter", "constellation", "mcg3d", "obotz"],  # experience first
         ["web-messaging", "mcg3d", "goopter"],  # web-flavoured
     ],
 )
 def test_render_bullet_count_within_budget(ranking_fragments: list[str]) -> None:
     assert CATALOG is not None
+    config = CATALOG.render_config
     selection = StructuredSelection(ranking=[_entry_id(f) for f in ranking_fragments])
     latex, report = render_structured_resume(CATALOG, selection)
-    assert MIN_VISIBLE_BULLETS <= report.visible_bullet_count <= MAX_VISIBLE_BULLETS
+    assert config.min_visible_bullets <= report.visible_bullet_count <= config.max_visible_bullets
     assert _count_visible_bullets(latex) == report.visible_bullet_count
+    # Depth over breadth: the budget is met by dropping tail entries, never by
+    # rendering a page of one-bullet name-drops.
+    per_entry = _bullets_per_visible_entry(latex, report.visible_entries)
+    by_id = {e.entry_id: e for e in CATALOG.entries}
+    for entry_id, count in per_entry.items():
+        assert min(MIN_ENTRY_DEPTH, len(by_id[entry_id].bullets)) <= count <= MAX_ENTRY_DEPTH, per_entry
+
+
+def _bullets_per_visible_entry(latex: str, visible: list[str]) -> dict[str, int]:
+    """Bullet count under each visible entry, located by its verbatim header."""
+    by_id = {e.entry_id: e for e in CATALOG.entries}
+    starts = sorted(
+        (latex.find(by_id[eid].header.strip().splitlines()[0]), eid) for eid in visible
+    )
+    assert all(pos >= 0 for pos, _ in starts), starts
+    bounds = [pos for pos, _ in starts[1:]] + [len(latex)]
+    return {
+        eid: latex[pos:end].count(r"\item")
+        for (pos, eid), end in zip(starts, bounds)
+    }
+
+
+def test_tight_budget_drops_tail_entries_instead_of_thinning_to_one_bullet() -> None:
+    """Real failure 2026-09-14: this profile (min_visible_bullets=1) rendered 9
+    entries at 12 bullets, most with ONE bullet, and still spilled onto a second
+    page. The trim only ever thinned; it never dropped an entry."""
+    assert CATALOG is not None
+    from dataclasses import replace as _replace
+
+    catalog = _replace(
+        CATALOG, render_config=_replace(CATALOG.render_config, max_total_bullet_chars=1600)
+    )
+    latex, report = render_structured_resume(catalog, StructuredSelection())
+    per_entry = _bullets_per_visible_entry(latex, report.visible_entries)
+    assert len(report.visible_entries) < len(CATALOG.entries)
+    assert sum(1 for count in per_entry.values() if count == 1) <= 1, per_entry
+    # The most relevant (first-ranked) entry keeps its full (capped) depth.
+    ranked_first = next(e for e in CATALOG.entries if e.entry_id in per_entry)
+    assert per_entry[ranked_first.entry_id] == min(len(ranked_first.bullets), MAX_ENTRY_DEPTH), per_entry
+
+
+def test_domain_gating_cannot_leave_a_near_empty_page() -> None:
+    """Real build 2026-09-14: the domain-fit audit gated 11 of 12 entries on a
+    teacher listing and the page shipped one entry and three bullets."""
+    assert CATALOG is not None
+    assert CATALOG.render_config.min_visible_bullets == 1  # the profile's own knob
+    keep = next(e for e in CATALOG.entries if "obotz" in e.entry_id)
+    gated = frozenset(e.entry_id for e in CATALOG.entries if e.entry_id != keep.entry_id)
+    selection = StructuredSelection(ranking=[keep.entry_id])
+
+    _latex, report = render_structured_resume(CATALOG, selection, llm_domain_gated=gated)
+    assert report.visible_bullet_count >= CATALOG.render_config.min_page_bullets
+    assert keep.entry_id in report.visible_entries
+
+    from dataclasses import replace as _replace
+
+    opted_out = _replace(CATALOG, render_config=_replace(CATALOG.render_config, min_page_bullets=0))
+    _latex, bare = render_structured_resume(opted_out, selection, llm_domain_gated=gated)
+    assert bare.visible_entries == [keep.entry_id]
+
+
+def test_no_entry_shows_more_than_max_entry_depth_even_with_room() -> None:
+    """A 7-bullet internship took 7 of 16 bullets on a real build (2026-09-14)."""
+    assert CATALOG is not None
+    deep = max(CATALOG.entries, key=lambda e: len(e.bullets))
+    assert len(deep.bullets) > MAX_ENTRY_DEPTH  # the profile really has one
+    selection = StructuredSelection(
+        ranking=[deep.entry_id],
+        bullet_order={deep.entry_id: list(reversed(range(len(deep.bullets))))},
+    )
+    latex, report = render_structured_resume(CATALOG, selection)
+    per_entry = _bullets_per_visible_entry(latex, report.visible_entries)
+    assert per_entry[deep.entry_id] == MAX_ENTRY_DEPTH
+    # The cap keeps the model's preferred bullets, not the template's first four.
+    shown = latex[latex.find(deep.header.strip().splitlines()[0]):]
+    assert deep.bullets[-1][:40] in shown
 
 
 def test_render_ranking_decides_visibility() -> None:
@@ -870,7 +971,7 @@ def test_render_ranking_decides_visibility() -> None:
     ranking = [
         _entry_id(f)
         for f in (
-            "web-messaging", "mcg3d", "goopter", "markham",
+            "web-messaging", "mcg3d", "goopter", EXPERIENCE_FRAGMENT,
             "terrain", "bookstore", "obotz", "particle",
         )
     ]
@@ -915,15 +1016,16 @@ def test_render_preserves_mandatory_blocks() -> None:
         assert "Toronto Metropolitan University" in latex
 
 
-def test_render_preserves_markham_metrics_when_visible() -> None:
+def test_render_preserves_entry_bullets_when_visible() -> None:
     assert CATALOG is not None
-    latex, _ = render_structured_resume(
-        CATALOG, StructuredSelection(ranking=[_entry_id("markham")])
+    entry = next(e for e in CATALOG.entries if e.entry_id == _entry_id(EXPERIENCE_FRAGMENT))
+    latex, report = render_structured_resume(
+        CATALOG, StructuredSelection(ranking=[entry.entry_id])
     )
-    assert "City of Markham" in latex
-    assert "41\\%" in latex
-    assert "14\\%" in latex
-    assert "20\\%" in latex
+    assert entry.entry_id in report.visible_entries
+    assert entry.header in latex
+    for bullet in entry.bullets[:3]:
+        assert _unbolded(bullet.strip()) in _unbolded(latex)
 
 
 # ---------------------------------------------------------------------------
@@ -1123,7 +1225,7 @@ def test_generate_resume_rewrite_structured_path_with_json_response(tmp_path: Pa
     response = json.dumps(
         {
             "keywords": ["Python", "TensorFlow"],
-            "ranking": [_entry_id("goopter"), _entry_id("markham")],
+            "ranking": [_entry_id("goopter"), _entry_id(EXPERIENCE_FRAGMENT)],
             "bullets": {},
         }
     )
@@ -1175,7 +1277,7 @@ def test_generate_resume_rewrite_aggressive_flag_reaches_prompt_and_summary(tmp_
     response = json.dumps(
         {
             "keywords": ["Python", "TensorFlow"],
-            "ranking": [_entry_id("goopter"), _entry_id("markham")],
+            "ranking": [_entry_id("goopter"), _entry_id(EXPERIENCE_FRAGMENT)],
             "bullets": {},
         }
     )
@@ -1621,9 +1723,20 @@ def test_prompt_mentions_limited_rewrite_budget(monkeypatch) -> None:
 def test_prompt_contains_prose_quality_rules() -> None:
     assert CATALOG is not None
     prompt = build_structured_prompt("Engineer", "Job description", [], CATALOG)
-    assert "NO EMPTY PURPOSE CLAUSES" in prompt
     assert "NEVER REDUCE SPECIFICITY" in prompt
     assert "VARY SENTENCE SHAPE" in prompt
+    # The standalone "NO EMPTY PURPOSE CLAUSES" rule was folded into the STAR
+    # rule (3b) as the ban on a Result that adds no fact. The wording moved;
+    # the prohibition and its worked examples must not have.
+    assert "BANNED as a Result" in prompt
+    for example in (
+        "supporting business objectives",
+        "ensuring clean and reliable rendering",
+        "driving successful customer engagement",
+        "prioritizing safety and correctness",
+    ):
+        assert example in prompt, example
+    assert "if it is not measurable, cut it" in prompt
 
 
 # ---------------------------------------------------------------------------
@@ -2693,28 +2806,30 @@ def test_tool_moved_within_entry_is_not_invented() -> None:
 def test_bullet_order_front_loads_relevant_bullet() -> None:
     """bullet_order reorders an entry's bullets, most relevant first."""
     assert CATALOG is not None
-    markham = next(e for e in CATALOG.entries if "markham" in e.entry_id)
+    entry = next(e for e in CATALOG.entries if e.entry_id == _entry_id(EXPERIENCE_FRAGMENT))
     selection = StructuredSelection(
-        ranking=[markham.entry_id],
-        bullet_order={markham.entry_id: [2, 0, 1]},
+        ranking=[entry.entry_id],
+        bullet_order={entry.entry_id: [2, 0, 1]},
     )
     latex, report = render_structured_resume(CATALOG, selection)
-    assert markham.entry_id in report.visible_entries
-    block = latex.split(markham.header, 1)[1].split("\\end{itemize}", 1)[0]
-    first_bullet = block.split("\\item", 2)[1]
-    assert "20\\%" in first_bullet  # canonical bullet 2 leads
+    assert entry.entry_id in report.visible_entries
+    block = latex.split(entry.header, 1)[1].split(entry.list_end, 1)[0]
+    first_bullet = block.split(entry.item_command, 2)[1]
+    assert _unbolded(entry.bullets[2].strip()) in _unbolded(first_bullet)  # canonical bullet 2 leads
 
 
 def test_bullet_order_invalid_indices_ignored() -> None:
     assert CATALOG is not None
-    markham = next(e for e in CATALOG.entries if "markham" in e.entry_id)
+    entry = next(e for e in CATALOG.entries if e.entry_id == _entry_id(EXPERIENCE_FRAGMENT))
     selection = StructuredSelection(
-        ranking=[markham.entry_id],
-        bullet_order={markham.entry_id: [9, 7]},  # out of range
+        ranking=[entry.entry_id],
+        bullet_order={entry.entry_id: [99, 98]},  # out of range
     )
     latex, report = render_structured_resume(CATALOG, selection)
-    # All three canonical bullets still render, original order.
-    assert "41\\%" in latex and "14\\%" in latex and "20\\%" in latex
+    # The leading canonical bullets still render, in their original order.
+    plain = _unbolded(latex)
+    positions = [plain.find(_unbolded(b.strip())) for b in entry.bullets[:3]]
+    assert -1 not in positions and positions == sorted(positions)
 
 
 def test_parse_response_reads_bullet_order() -> None:
@@ -2937,13 +3052,13 @@ def test_all_selection_knobs_together_produce_coherent_report() -> None:
     goopter = next(e for e in CATALOG.entries if "goopter" in e.entry_id)
     obotz = next(e for e in CATALOG.entries if "obotz" in e.entry_id)
     terrain = next(e for e in CATALOG.entries if "terrain" in e.entry_id)
-    markham = next(e for e in CATALOG.entries if "markham" in e.entry_id)
+    experience = next(e for e in CATALOG.entries if EXPERIENCE_FRAGMENT in e.entry_id)
 
     selection = StructuredSelection(
-        ranking=[goopter.entry_id, terrain.entry_id, markham.entry_id],
+        ranking=[goopter.entry_id, terrain.entry_id, experience.entry_id],
         keywords=["python", "kafka"],
         exclusions=[obotz.entry_id],
-        weak_bullets={markham.entry_id: [0]},
+        weak_bullets={experience.entry_id: [0]},
         bullet_order={goopter.entry_id: list(range(len(goopter.bullets)))[::-1]},
     )
     latex, report = render_structured_resume(CATALOG, selection)
@@ -2987,6 +3102,10 @@ def test_aggressive_char_trim_floor_dips_deeper_than_normal() -> None:
     normal_cat = copy.deepcopy(CATALOG)
     aggressive_cat = copy.deepcopy(CATALOG)
     aggressive_cat.render_config.aggressive = True
+    # The floors below are relative to min_visible_bullets; pin it so the test
+    # does not depend on whatever the profile's structured_config.json sets.
+    normal_cat.render_config.min_visible_bullets = 14
+    aggressive_cat.render_config.min_visible_bullets = 14
 
     long_bullet = "Implemented distributed " + "microservice orchestration " * 9
     bullets = {
@@ -3021,7 +3140,10 @@ def test_provider_order_gemini_first() -> None:
     names = [p.name for p in candidates]
 
     assert names[0] == "gemini"
-    assert set(names) == {"gemini", "gemini-flash", "openrouter", "groq"}
+    # "gemini" expands to the whole model family before the other vendors.
+    assert names[-2:] == ["openrouter", "groq"]
+    assert all(n.startswith("gemini") for n in names[:-2])
+    assert "gemini-flash" in names
 
 
 def test_lowest_priority_first_reverses_the_provider_chain() -> None:
@@ -3354,7 +3476,9 @@ class TestInjectJdToolsIntoSkills:
         )
         assert result == self.SKILLS_TAIL
 
-    def test_fallback_to_last_skills_line(self):
+    def test_leftovers_go_only_to_a_generic_line(self):
+        """ServiceNow is not a language, and a QA posting's 16 terms landed on
+        "Design Tools" through this fallback (2026-09-15)."""
         tail = (
             "\\section*{Skills}\n"
             "\\textbf{Languages:} Python \\\\\n"
@@ -3362,11 +3486,12 @@ class TestInjectJdToolsIntoSkills:
             "\\section*{Education}\n"
             "\\textbf{TMU} -- BEng\n"
         )
-        result = _inject_jd_tools_into_skills(
-            tail, ("ServiceNow",), skill_anchors=(),
-        )
-        langs_line = [l for l in result.splitlines() if "\\textbf{Languages:}" in l][0]
-        assert "ServiceNow" in langs_line
+        assert "ServiceNow" not in _inject_jd_tools_into_skills(tail, ("ServiceNow",), skill_anchors=())
+        generic = tail.replace("\\textbf{Languages:} Python \\\\\n",
+                               "\\textbf{Languages:} Python \\\\\n\\textbf{Other:} Excel \\\\\n")
+        other_line = [l for l in _inject_jd_tools_into_skills(generic, ("ServiceNow",), skill_anchors=()).splitlines()
+                      if "\\textbf{Other:}" in l][0]
+        assert "ServiceNow" in other_line
 
     def test_does_not_inject_into_education_section(self):
         result = _inject_jd_tools_into_skills(
@@ -3516,7 +3641,7 @@ from services.resumes.structured import TemplateEntry, _entry_metric_menu
 def test_prompt_contains_ownership_scope_rule() -> None:
     assert CATALOG is not None
     prompt = build_structured_prompt("Engineer", "Job description", [], CATALOG)
-    assert "OWNERSHIP AND SCOPE" in prompt
+    assert "12. OWNERSHIP" in prompt
     assert "scale, cost, reliability, adoption" in prompt
     # Invented figures are permitted by owner decision (2026-08-25); the rule
     # now steers the model toward supplying one rather than forbidding it.
@@ -3704,9 +3829,9 @@ def test_rewrite_scope_notes_renumbered_after_new_rules(monkeypatch) -> None:
     assert CATALOG is not None
     monkeypatch.setattr(CATALOG.render_config, "rewrite_scope", "limited")
     prompt = build_structured_prompt("Engineer", JD_LANG_DESC, [], CATALOG)
-    assert "16. REWRITE BUDGET" in prompt
-    assert "14. OWNERSHIP AND SCOPE" in prompt
-    assert "15. LISTING LANGUAGE EVERYWHERE" in prompt
+    assert "14. REWRITE BUDGET" in prompt
+    assert "12. OWNERSHIP" in prompt
+    assert "13. LISTING LANGUAGE EVERYWHERE" in prompt
 
 
 # ---------------------------------------------------------------------------
@@ -4262,11 +4387,11 @@ def test_effective_render_config_mode_matrix() -> None:
     leeway = dc_replace(base, adjacent_tool_leeway=True)
     assert _effective_render_config(leeway) == leeway
 
-    # Aggressive: leeway + audit off + bold cap +2; budgets untouched.
+    # Aggressive: leeway + audit off + bold cap +1; budgets untouched.
     ag = _effective_render_config(dc_replace(base, aggressive=True))
     assert ag.adjacent_tool_leeway is True
-    assert ag.grounding_audit is False
-    assert ag.max_bold_per_bullet == base.max_bold_per_bullet + 2
+    assert ag.grounding_audit is True
+    assert ag.max_bold_per_bullet == base.max_bold_per_bullet + 1
     assert ag.max_bullet_chars == base.max_bullet_chars
     assert ag.min_visible_bullets == base.min_visible_bullets
     assert ag.max_total_bullet_chars == base.max_total_bullet_chars
@@ -4280,7 +4405,7 @@ def test_effective_render_config_mode_matrix() -> None:
     assert sa.adjacent_tool_leeway is True
     assert sa.grounding_audit is False
     assert sa.rewrite_scope == "full"
-    assert sa.max_bold_per_bullet == base.max_bold_per_bullet + 4
+    assert sa.max_bold_per_bullet == base.max_bold_per_bullet + 1
     assert sa.max_bullet_chars == base.max_bullet_chars + 120
     assert sa.min_visible_bullets == base.min_visible_bullets
 
@@ -4306,7 +4431,7 @@ def test_effective_render_config_mode_matrix() -> None:
     profile_sa = _effective_render_config(dc_replace(profile, strong_aggressive=True))
     assert profile_sa.max_visible_bullets == 15
     assert profile_sa.max_total_bullet_chars == 2650
-    assert profile_sa.max_bold_per_bullet == 10
+    assert profile_sa.max_bold_per_bullet == 7
 
 
 # ── reorder_skills_for_keywords: the listing's own text, not just the top-10
@@ -4972,7 +5097,7 @@ def test_thin_scrape_warning_reaches_the_result_message(tmp_path: Path) -> None:
     response = json.dumps(
         {
             "keywords": ["Python"],
-            "ranking": [_entry_id("goopter"), _entry_id("markham")],
+            "ranking": [_entry_id("goopter"), _entry_id(EXPERIENCE_FRAGMENT)],
             "bullets": {},
         }
     )
@@ -5003,7 +5128,7 @@ def test_no_thin_scrape_warning_on_a_real_posting(tmp_path: Path) -> None:
     response = json.dumps(
         {
             "keywords": ["Python"],
-            "ranking": [_entry_id("goopter"), _entry_id("markham")],
+            "ranking": [_entry_id("goopter"), _entry_id(EXPERIENCE_FRAGMENT)],
             "bullets": {},
         }
     )
@@ -5097,7 +5222,7 @@ def test_substance_floor_is_disabled_by_config() -> None:
 def test_prompt_requires_every_bullet_to_name_its_outcome() -> None:
     assert CATALOG is not None
     prompt = build_structured_prompt("Engineer", "Job description", [], CATALOG)
-    assert "EVERY BULLET NAMES ITS POINT" in prompt
+    assert "WRITE EVERY BULLET AS STAR" in prompt
     assert "metrics on offer" in prompt
     # The empty gesture must be named as banned, not just "add an outcome".
     assert "supporting business objectives" in prompt
@@ -5175,6 +5300,23 @@ def test_filler_strip_never_leaves_a_dangling_stub_clause() -> None:
     assert reason is None
     assert text is not None and text.endswith("non-technical terms.")
     assert "analogous" not in text
+
+
+def test_filler_strip_keeps_the_noun_of_an_adjective_list() -> None:
+    """"into clear, actionable reports to ensure ..." rendered as "into clear."
+    (2026-09-15): a two-word remainder ending in a noun is not a stub."""
+    from services.resumes.structured import RenderConfig
+
+    canonical = "Documented students' progress for parents during scheduled sessions."
+    text, reason = validate_tailored_bullet(
+        "Documented student progress for parents, translating technical milestones into clear, "
+        "actionable reports to ensure communication efficiency.",
+        canonical,
+        config=RenderConfig(min_rewrite_chars=0),
+        entry_context=canonical,
+    )
+    assert reason is None, reason
+    assert text is not None and text.endswith("into clear, actionable reports."), text
 
 
 def test_filler_strip_keeps_a_quantified_final_clause() -> None:
@@ -5332,25 +5474,37 @@ def test_bold_caps_compose_and_keep_every_keyword_as_text() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Cross-profile truncation safety (2026-08-25) — only xboxsignout._ uses the
-# structured pipeline; the other seven profiles take the legacy free-form path.
-# _truncate_prompt_for_provider is the one change shared with them, so it is
-# checked against every real profile rather than a synthetic fixture.
+# Cross-profile truncation safety (2026-08-25) — profiles take either the
+# structured or the legacy free-form path, and which one a profile takes is now
+# decided by its own template rather than by hand (see
+# test_profile_structured_migration.py). _truncate_prompt_for_provider is the
+# one change shared with both, so it is checked against every real profile
+# rather than a synthetic fixture.
 # ---------------------------------------------------------------------------
 
-RESUMES_CACHE = PROFILE_DIR.parent
+RESUMES_CACHE = Path(__file__).resolve().parents[1] / "src" / "services" / "resumes" / "resumes_cache"
 
 
-def _every_profile_dir() -> list[Path]:
-    return [
-        directory
-        for directory in sorted(RESUMES_CACHE.iterdir())
-        if (directory / "template.tex").exists()
-        and (directory / "baseinfo.txt").exists()
-    ]
+def _every_profile_dir(tmp_path: Path) -> list[Path]:
+    """Copies of the real profiles, never the profiles themselves.
+
+    Loading a profile can write to its folder — the structured loader tags an
+    untagged template in place — and a test suite has no business editing
+    someone's resume.
+    """
+    copies: list[Path] = []
+    for directory in sorted(RESUMES_CACHE.iterdir()):
+        if not (directory / "template.tex").exists():
+            continue
+        if not (directory / "baseinfo.txt").exists():
+            continue
+        copy = tmp_path / directory.name
+        shutil.copytree(directory, copy)
+        copies.append(copy)
+    return copies
 
 
-def test_every_profile_keeps_its_output_contract_under_the_groq_ceiling() -> None:
+def test_every_profile_keeps_its_output_contract_under_the_groq_ceiling(tmp_path: Path) -> None:
     """Whichever prompt path a profile takes, trimming to the smallest
     provider ceiling must never remove the block the response is parsed
     against."""
@@ -5372,7 +5526,7 @@ def test_every_profile_keeps_its_output_contract_under_the_groq_ceiling() -> Non
         "Description:\n" + ("We need Python, SQL, Docker and REST APIs. " * 220)
     )
 
-    profiles = _every_profile_dir()
+    profiles = _every_profile_dir(tmp_path)
     assert profiles, "expected at least the local profile to be present"
 
     for directory in profiles:
@@ -5719,7 +5873,7 @@ def test_aggressive_scales_the_clause_cap_with_the_bullet_cap() -> None:
 
     base = RenderConfig(max_bold_per_bullet=4, max_bold_per_clause=2)
     scaled = _effective_render_config(replace(base, aggressive=True))
-    assert scaled.max_bold_per_bullet == 6
+    assert scaled.max_bold_per_bullet == 5
     assert scaled.max_bold_per_clause == 3
 
 
@@ -6134,3 +6288,1551 @@ def test_phrase_keyword_containing_a_generic_word_still_matches() -> None:
     assert "Digital Systems" in kept
     assert "Microprocessor Systems" in kept
     assert "Operating Systems" not in kept
+
+
+# ---------------------------------------------------------------------------
+# STAR bullet contract and field-neutral tool extraction (2026-09-07)
+#
+# Rules 3b/11 and parts of 6/13 each gestured at one leg of STAR without ever
+# naming the shape, and the Situation leg was never asked for at all —
+# measured at 63.1% of rendered bullets against 97.8% for Action. These tests
+# pin the consolidated rule and the extractor that makes it work off software.
+# ---------------------------------------------------------------------------
+
+
+def test_prompt_states_the_full_star_contract() -> None:
+    """All three legs named, with Situation called out as the weak one."""
+    assert CATALOG is not None
+    prompt = build_structured_prompt("Engineer", "Job description", [], CATALOG)
+    assert "WRITE EVERY BULLET AS STAR" in prompt
+    for leg in ("SITUATION/TASK", "ACTION", "RESULT"):
+        assert leg in prompt, leg
+    assert "MOST OFTEN MISSING" in prompt
+    # The Situation examples must not all be software, or the model reads the
+    # rule as a software rule.
+    assert "clinics" in prompt and "Grade-7 students" in prompt
+    # Rules 6 and 13 must defer to 3b rather than restate it.
+    assert "Rule 3b's ACTION verb must be PAST-TENSE" in prompt
+    assert "rule 3b's SITUATION" in prompt
+
+
+def test_prompt_bold_guidance_is_not_software_only() -> None:
+    """Aggressive mode used to rank 'HARD TOOLS - languages, frameworks,
+    databases' first and soft skills last, which is simply wrong for a nurse
+    or a teacher. It must now name what counts field by field."""
+    from dataclasses import replace as dc_replace
+
+    assert CATALOG is not None
+    config = dc_replace(CATALOG.render_config, aggressive=True)
+    catalog = dc_replace(CATALOG, render_config=config)
+    prompt = build_structured_prompt("Nurse", "Charting in Epic", [], catalog)
+    assert "NAMED THINGS" in prompt
+    for name in ("Epic", "CATIA", "Westlaw", "QuickBooks", "PowerSchool"):
+        assert name in prompt, name
+    # The rule against vague competency language must survive, but no longer
+    # as a blanket demotion of people-work.
+    assert "unfalsifiable phrasing" in prompt
+    assert "6-nurse unit" in prompt
+    assert "Soft skills are LAST" not in prompt
+
+
+@pytest.mark.parametrize(
+    "description, expected",
+    [
+        ("Registered Nurse. Charting in Cerner EHR, PACS review. BLS and ACLS "
+         "certification required. Meditech an asset.",
+         {"Cerner", "EHR", "PACS", "Meditech"}),
+        ("Staff Accountant. QuickBooks and Xero. SAP FICO close under IFRS and "
+         "GAAP. CPA track preferred.",
+         {"QuickBooks", "Xero", "IFRS", "GAAP"}),
+        ("Litigation Paralegal. Westlaw and LexisNexis research, Relativity "
+         "document review. Clio matter management.",
+         {"Westlaw", "LexisNexis", "Relativity", "Clio"}),
+        ("Mechanical Designer. ANSYS and Abaqus FEA, CATIA and Creo modelling, "
+         "GD&T per ASME Y14.5. AS9100 quality system.",
+         {"ANSYS", "Abaqus", "CATIA", "Creo", "GD&T", "AS9100"}),
+        ("Grade 7 Teacher. Google Classroom and PowerSchool, IEP support, "
+         "Blackboard assessments.",
+         {"Google Classroom", "PowerSchool", "IEP", "Blackboard"}),
+    ],
+)
+def test_extract_jd_tools_works_off_software(description, expected) -> None:
+    """Before this change every one of these returned [] or near it, so
+    aggressive and strong-aggressive lost keyword injection entirely outside
+    software. Case-insensitive: pass 1 returns the listing's own casing."""
+    found = {t.lower() for t in _extract_jd_tools(description, ())}
+    missing = {e for e in expected if e.lower() not in found}
+    assert not missing, f"missed {missing} in {found}"
+
+
+def test_extract_jd_tools_keeps_software_behaviour() -> None:
+    """The curated pass still runs first and unchanged — a software posting
+    must not lose a term or have one reordered behind a shape match."""
+    tools = _extract_jd_tools(
+        "Backend Engineer. Python, Docker, Kubernetes on AWS. Redis, "
+        "CI/CD with Jenkins. React front end.",
+        (),
+    )
+    for term in ("Kubernetes", "Jenkins", "CI/CD", "Redis", "AWS"):
+        assert term in tools, term
+
+
+def test_extract_jd_tools_rejects_posting_noise() -> None:
+    """Shape alone would offer back the employer, the city, seniority tags and
+    ordinary capitalised prose as claimable skills."""
+    tools = {t.lower() for t in _extract_jd_tools(
+        "Company: Northwind Health\n"
+        "Location: Toronto, Ontario\n"
+        "Description: Mechanical Engineer III. Responsibilities include "
+        "Bachelor degree work on Level IV assemblies using Creo.",
+        (),
+    )}
+    assert "creo" in tools
+    for noise in ("toronto", "ontario", "northwind", "responsibilities",
+                  "bachelor", "iii", "iv"):
+        assert noise not in tools, noise
+
+
+# ---------------------------------------------------------------------------
+# ECE coverage (2026-09-07). Electrical/computer engineering is this profile's
+# own field and the one the shape pass helps least: half of ECE tooling is a
+# plain capitalised word with no interior capital, digit or dot (Altium,
+# Vivado, Quartus, Keil, Xilinx, Arduino), so shape alone returned nothing for
+# a whole posting and the curated block is what carries it.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "description, expected",
+    [
+        ("Embedded Firmware Intern. Firmware in C for STM32 and ARM Cortex-M. "
+         "I2C, SPI, UART and CAN bus. Debug with JTAG. FreeRTOS an asset. "
+         "MISRA C compliance. Keil and STM32CubeIDE toolchains.",
+         {"STM32", "Cortex-M", "I2C", "SPI", "UART", "CAN bus", "JTAG",
+          "FreeRTOS", "MISRA C", "Keil", "STM32CubeIDE"}),
+        ("Digital Design Co-op. RTL in Verilog and VHDL for FPGA. Timing "
+         "closure in Vivado and Quartus Prime. Simulation in ModelSim. "
+         "Xilinx Zynq SoC, AXI interconnect. UVM testbenches.",
+         {"RTL", "Verilog", "VHDL", "FPGA", "Vivado", "Quartus", "ModelSim",
+          "Xilinx", "Zynq", "UVM"}),
+        ("Hardware Design Intern. PCB layout in Altium Designer and KiCad. "
+         "Simulation in LTspice and Multisim. EMC/EMI, IPC-A-610 workmanship.",
+         {"PCB", "Altium", "KiCad", "LTspice", "Multisim", "EMC", "EMI",
+          "IPC-A-610"}),
+        ("EE Co-op, power systems. Load flow in ETAP and PSCAD. PLC "
+         "programming (Allen-Bradley, Siemens TIA Portal), SCADA/HMI.",
+         {"ETAP", "PSCAD", "PLC", "Allen-Bradley", "Siemens TIA", "SCADA",
+          "HMI"}),
+    ],
+)
+def test_extract_jd_tools_covers_ece(description, expected) -> None:
+    found = {t.lower() for t in _extract_jd_tools(description, ())}
+    missing = {e for e in expected if e.lower() not in found}
+    assert not missing, f"missed {missing} in {found}"
+
+
+def test_extract_jd_tools_splits_slash_pairs() -> None:
+    """A posting that only ever writes the pair still yields both names.
+    Rejecting the compound outright lost both halves of EMC/EMI."""
+    tools = {t.lower() for t in _extract_jd_tools(
+        "Hardware role. EMC/EMI considerations and SCADA/HMI integration.", ()
+    )}
+    assert {"emc", "emi", "scada", "hmi"} <= tools
+    assert "emc/emi" not in tools
+
+
+def test_extract_jd_tools_skips_two_letter_acronyms() -> None:
+    """'EE Co-op' must not offer \textbf{EE} back as a claimable skill;
+    three-letter acronyms (PCB, RTL, PLC) must survive."""
+    tools = {t.lower() for t in _extract_jd_tools(
+        "EE Co-op in IT. PCB and RTL work with PLC systems. CS degree.", ()
+    )}
+    assert {"pcb", "rtl", "plc"} <= tools
+    for noise in ("ee", "it", "cs"):
+        assert noise not in tools, noise
+
+
+# ---------------------------------------------------------------------------
+# JD-extraction precision (2026-09-07). The shape pass was too permissive and
+# strong-aggressive MANDATED bolding everything it returned, so posting noise
+# was forced into sentences and into the Skills line. Observed in real builds:
+#   Skills -> "Tools: DNA, RNA, Ph.D, EIT, e.g, Generative Biology"
+#   bullet -> "uncovering critical \textbf{e.g.} patterns"
+#   bullet -> "supporting ECCO initiatives with data-driven insights"
+#   bullet -> "across the CHIEF LEGAL & ADMIN OFFICE GRP"
+# One data-science listing returned 16 terms of which 11 were noise.
+# ---------------------------------------------------------------------------
+
+
+def test_extract_jd_tools_rejects_abbreviations_and_degrees() -> None:
+    tools = {t.lower() for t in _extract_jd_tools(
+        "Scientist. Analyze sequencing data (e.g. variant calling). Ph.D or "
+        "equivalent, M.Sc considered. Python required.", ())}
+    for noise in ("e.g", "ph.d", "m.sc"):
+        assert noise not in tools, noise
+
+
+def test_extract_jd_tools_rejects_hyphenated_adjectives() -> None:
+    """The posting describing the work, not naming a product."""
+    tools = {t.lower() for t in _extract_jd_tools(
+        "Detail-Oriented engineer for NLP-based, Purpose-Driven and "
+        "Performance-Based AI-driven work using Kubernetes.", ())}
+    assert "kubernetes" in tools
+    for noise in ("detail-oriented", "nlp-based", "purpose-driven",
+                  "performance-based", "ai-driven"):
+        assert noise not in tools, noise
+
+
+def test_extract_jd_tools_rejects_shouted_headings() -> None:
+    """A run of 3+ space- or ampersand-joined all-caps words is a heading."""
+    tools = {t.lower() for t in _extract_jd_tools(
+        "Reports into the CHIEF LEGAL & ADMIN OFFICE GRP at ROYAL BANK PLAZA. "
+        "Uses Kubernetes daily.", ())}
+    assert "kubernetes" in tools
+    for noise in ("chief", "legal", "admin", "office", "grp",
+                  "royal", "bank", "plaza"):
+        assert noise not in tools, noise
+
+
+def test_extract_jd_tools_keeps_acronym_lists() -> None:
+    """A comma/slash/ampersand-joined list of acronyms is real tools, not a
+    heading. An adjacency-only rule ate HTML, CSS, LAN, WAN, RDS, SQS, GIS
+    and ESRI; the gap and the run length are what separate the two cases."""
+    tools = {t.lower() for t in _extract_jd_tools(
+        "Web role. HTML & CSS and JavaScript. AWS RDS / SQS. LAN and WAN "
+        "basics. ESRI GIS an asset.", ())}
+    for real in ("html", "css", "javascript", "rds", "sqs", "lan", "wan",
+                 "esri", "gis"):
+        assert real in tools, real
+
+
+def test_extract_jd_tools_suppresses_the_listing_title() -> None:
+    """The title is employer + role; any tool it names is also in the body."""
+    tools = {t.lower() for t in _extract_jd_tools(
+        "Title: 2027 Winter - ECCO, Data Scientist Intern\n"
+        "Description: Build pipelines with Kubernetes and SQL.", ())}
+    assert {"kubernetes", "sql"} <= tools
+    assert "ecco" not in tools
+
+
+def test_strong_aggressive_allows_dropping_extraction_noise() -> None:
+    """The mandate stays — this mode exists for keyword saturation, and
+    softening it to "place as many as you can" cost 4.3 points of STAR and 6.0
+    of Situation across 20 paired listings while doing nothing for the writing
+    census (nogoal 6.8% -> 9.7%). What it needs is a NARROW exception for
+    tokens the extractor should not have produced, not a weaker instruction."""
+    from dataclasses import replace as dc_replace
+
+    assert CATALOG is not None
+    config = dc_replace(CATALOG.render_config, strong_aggressive=True)
+    catalog = dc_replace(CATALOG, render_config=config)
+    prompt = build_structured_prompt(
+        "Engineer", "Build pipelines with Kubernetes and Redis on AWS.",
+        [], catalog)
+    assert "ALL of these JD tools MUST appear" in prompt
+    assert "ONE exception" in prompt
+    assert "not a tool, system, standard or credential" in prompt
+
+
+def test_ambiguity_guard_does_not_touch_the_skills_path() -> None:
+    """_DOMAIN_AMBIGUOUS must gate JD INJECTION only.
+
+    _SKIP_JD_INJECT is also read by `_named_in_jd`, which ranks the
+    candidate's OWN skills against the posting. The two ask different
+    questions: injection asks "may I claim this tool?" (ambiguity should
+    block it), skills ranking asks "the candidate HAS this, does the posting
+    want it?" (the item is already known real). Merging them demoted NX,
+    Inventor, Canva and ERP out of the top skills tier for every profile that
+    genuinely lists them — a regression against HEAD, caught by audit rather
+    than by any metric."""
+    assert not (_DOMAIN_AMBIGUOUS - {"pmp"}) & _SKIP_JD_INJECT, (
+        "ambiguous domain terms leaked into the skills-ranking table"
+    )
+    # ...while injection still refuses them, and unambiguous siblings survive.
+    tools = {t.lower() for t in _extract_jd_tools(
+        "Design role using NX and Creo modelling with Inventor.", ())}
+    assert "creo" in tools
+    for ambiguous in ("nx", "inventor"):
+        assert ambiguous not in tools, ambiguous
+
+
+def test_extract_jd_tools_rejects_benefits_and_prose_compounds() -> None:
+    """Found by reading a rendered PDF, not by any metric.
+
+    An IT listing's BENEFITS section put "Work-Life", "Well-Being", "RRSP" and
+    "EFAP" on the candidate's Skills line as tools they claim to have, and the
+    extra items pushed the resume onto a second page. Neither star_metrics nor
+    sa_metrics can see either failure.
+    """
+    tools = {t.lower() for t in _extract_jd_tools(
+        "Information Systems Technician. Manage Active Directory, Group Policy "
+        "and Windows Server. Provide End-User support with Multi-Factor auth. "
+        "We offer RRSP matching, EFAP, Well-Being days and Work-Life balance.",
+        (),
+    )}
+    for real in ("active directory", "group policy", "windows server"):
+        assert real in tools, real
+    for junk in ("end-user", "multi-factor", "rrsp", "efap",
+                 "well-being", "work-life"):
+        assert junk not in tools, junk
+
+
+def test_curated_hyphenated_products_survive_the_compound_guard() -> None:
+    """The Title-Case-hyphenated guard must not eat real product names.
+
+    Shape alone cannot tell "Allen-Bradley" from "Work-Life", which is exactly
+    why pass 1 (curated) runs before pass 2 (shape) and why the guard lives
+    only in pass 2.
+    """
+    tools = {t.lower() for t in _extract_jd_tools(
+        "Controls role: Allen-Bradley PLCs, Siemens TIA Portal, IPC-A-610 "
+        "workmanship, GC-MS sample prep.", ())}
+    for real in ("allen-bradley", "siemens tia", "ipc-a-610"):
+        assert real in tools, real
+
+
+# ---------------------------------------------------------------------------
+# Section order follows the ranking (2026-09-08)
+# ---------------------------------------------------------------------------
+
+
+def _section_sequence(latex: str) -> list[str]:
+    import re as _re
+    return _re.findall(r"\\section\*?\{([^}]*)\}", latex)
+
+
+def test_projects_can_lead_when_the_ranking_puts_one_first() -> None:
+    """A student's strongest answer to a listing is often a project, and the
+    template pinned Projects below Experience unconditionally."""
+    assert CATALOG is not None
+    projects = [e for e in CATALOG.entries if "project" in e.section.lower()]
+    experience = [e for e in CATALOG.entries if "experience" in e.section.lower()]
+    assert projects and experience, "fixture needs both sections"
+
+    ranking = [projects[0].entry_id] + [
+        e.entry_id for e in CATALOG.entries if e.entry_id != projects[0].entry_id
+    ]
+    latex, _ = render_structured_resume(
+        CATALOG, StructuredSelection(ranking=ranking)
+    )
+    order = [s for s in _section_sequence(latex)
+             if "project" in s.lower() or "experience" in s.lower()]
+    assert order and "project" in order[0].lower(), order
+
+
+def test_experience_still_leads_when_the_ranking_puts_it_first() -> None:
+    """The reorder is ranking-driven, not a blanket flip: the common case must
+    render exactly as it always did."""
+    assert CATALOG is not None
+    experience = [e for e in CATALOG.entries if "experience" in e.section.lower()]
+    assert experience
+
+    ranking = [experience[0].entry_id] + [
+        e.entry_id for e in CATALOG.entries if e.entry_id != experience[0].entry_id
+    ]
+    latex, _ = render_structured_resume(
+        CATALOG, StructuredSelection(ranking=ranking)
+    )
+    order = [s for s in _section_sequence(latex)
+             if "project" in s.lower() or "experience" in s.lower()]
+    assert order and "experience" in order[0].lower(), order
+
+
+def test_unranked_response_keeps_template_section_order() -> None:
+    """An empty or failed model response must not reshuffle the page."""
+    assert CATALOG is not None
+    latex, _ = render_structured_resume(CATALOG, StructuredSelection())
+    rendered = [s for s in _section_sequence(latex) if s in CATALOG.entry_sections]
+    template = [s for s in CATALOG.entry_sections if s in rendered]
+    assert rendered == template, (rendered, template)
+
+
+def test_extract_jd_tools_stays_quiet_when_a_listing_names_no_tools() -> None:
+    """Extracting nothing is the correct answer sometimes, and adding one
+    generic acronym is worse than adding none.
+
+    A real Electrical Engineering listing named no tools at all ("circuit
+    design, firmware, audio capture, Wi-Fi connectivity, integration with a
+    live backend API"). HEAD returned []; the shape pass returned ["API"], and
+    injecting that single concept pushed the rendered Skills line to
+    "API, FastAPI" in place of the candidate's own Altium and KiCad. On that
+    listing HEAD produced the better resume precisely because it stayed quiet.
+    """
+    tools = _extract_jd_tools(
+        "Electrical Engineering Intern. Build a device involving audio "
+        "capture, Wi-Fi connectivity, and integration with a live backend "
+        "API. Own the hardware side: circuit design, firmware, bring-up.",
+        (),
+    )
+    assert tools == [], tools
+
+
+def test_generic_concept_acronyms_are_never_injected() -> None:
+    """API/SDK/UI/KPI are architecture concepts, not tools anyone has. The
+    original author had already skipped "rest" for the same reason."""
+    tools = {t.lower() for t in _extract_jd_tools(
+        "Role covers API and SDK design, UI/UX work, KPI reporting and SLA "
+        "targets, using PostgreSQL and Kubernetes.", ())}
+    for real in ("postgresql", "kubernetes"):
+        assert real in tools, real
+    for concept in ("api", "sdk", "ui", "ux", "kpi", "sla"):
+        assert concept not in tools, concept
+
+
+# ---------------------------------------------------------------------------
+# Mode contract (2026-09-08): aggressive fabricates LIGHTLY, strong fabricates
+# fully, and BOTH must stay realistic and coherent.
+# ---------------------------------------------------------------------------
+
+
+def _prompt_for(mode: str) -> str:
+    from dataclasses import replace as dc_replace
+
+    assert CATALOG is not None
+    cfg = dc_replace(CATALOG.render_config,
+                     aggressive=(mode == "aggressive"),
+                     strong_aggressive=(mode == "strong"))
+    return build_structured_prompt(
+        "Backend Intern",
+        "Backend Intern. Python, Docker and PostgreSQL. REST services on AWS.",
+        [], dc_replace(CATALOG, render_config=cfg))
+
+
+def test_aggressive_fabricates_only_lightly() -> None:
+    """Aggressive edits the candidate's REAL work: canonical bullets, verified
+    background and real metrics are all in front of the model, and the only
+    invention permitted is naming a plausible JD tool. None of
+    strong-aggressive's licences may leak in."""
+    prompt = _prompt_for("aggressive")
+    for kept in ("canonical bullets:", "verified background (TRUE facts",
+                 "metrics on offer", "ONLY where it is PLAUSIBLE",
+                 "COHERENCE IS MANDATORY"):
+        assert kept in prompt, kept
+    for licence in ("Ignore canonical content",
+                    "FULL FABRICATION FROM JOB DESCRIPTION",
+                    "as if the candidate performed",
+                    "Fabricate plausible metrics"):
+        assert licence not in prompt, licence
+
+
+def test_strong_aggressive_fabricates_but_must_stay_coherent() -> None:
+    """Strong may invent the WORK. It may not invent a different person or a
+    different project: "Configured VPN tunnels ... during rocket test
+    campaigns" and a mobile robot tested on Hyper-V both reached rendered PDFs
+    while this mode had no coherence requirement at all."""
+    prompt = _prompt_for("strong")
+    for licence in ("Ignore canonical content",
+                    "FULL FABRICATION FROM JOB DESCRIPTION"):
+        assert licence in prompt, licence
+    assert "COHERENCE IS MANDATORY" in prompt
+    assert "fabrication is not licence to be absurd" in prompt
+    assert "The entry stays what it is" in prompt
+    assert "student/intern-sized" in prompt
+
+
+
+def test_credentials_are_recognised_but_never_injected() -> None:
+    """A tool can be claimed plausibly; a credential cannot.
+
+    Naming Docker in a deployment bullet is a stretch a reader forgives.
+    Writing RPN, IEN or CNO onto a computer-engineering student's resume
+    claims a nursing licence, and EIT claims a professional designation.
+    A technical-interviewer review of rendered PDFs found exactly that.
+
+    These terms stay in _KNOWN_DOMAIN_TERMS so a candidate who genuinely holds
+    one still ranks for it — only the injection path is blocked.
+    """
+    tools = {t.lower() for t in _extract_jd_tools(
+        "Registered Nurse. RPN or RN required, IEN welcome, CNO registration. "
+        "BLS and ACLS. Charting in Cerner and Meditech.", ())}
+    assert {"cerner", "meditech"} <= tools
+    for credential in ("rpn", "rn", "ien", "cno", "bls", "acls"):
+        assert credential not in tools, credential
+
+    engineering = {t.lower() for t in _extract_jd_tools(
+        "Engineering Intern. EIT eligible, P.Eng path, PMP an asset. "
+        "Uses SolidWorks and ANSYS.", ())}
+    assert {"solidworks", "ansys"} <= engineering
+    for credential in ("eit", "p.eng", "pmp"):
+        assert credential not in engineering, credential
+
+
+def test_scrape_artifacts_are_not_treated_as_tool_names() -> None:
+    """A live posting contained "pursuing a long-term" fused with the next
+    line's "Interest" as "long-terInterest", and "terInterest" was rendered
+    into the Skills line as a tool. Real interior-capital product names START
+    with a capital; lowercase-initial ones are almost always fused words."""
+    tools = {t.lower() for t in _extract_jd_tools(
+        "Role covers testing and measurement. Proficiency in long-terInterest "
+        "and andSupport. Uses SolidWorks and KiCad.", ())}
+    assert {"solidworks", "kicad"} <= tools
+    for artifact in ("terinterest", "andsupport"):
+        assert artifact not in tools, artifact
+
+
+from services.resumes.structured import (  # noqa: E402
+    _dedupe_skills_items,
+    _skill_identity,
+)
+
+SKILLS_FIXTURE = "\n".join([
+    "\\section*{Skills}",
+    "\\textbf{Languages:} Python, C, C++, C\\#, JavaScript \\\\",
+    "\\textbf{Frameworks/Libraries:} .NET, React \\\\",
+    "\\textbf{Tools:} Linux, TCP, TCP/IP, API, APIs, Adobe Illustrator, "
+    "Illustrator, AWS, CMS, NET \\\\",
+    "\\textbf{Platforms:} Linux \\\\",
+    "\\textbf{Relevant Courses:} Digital Systems, Digital Systems Engineering, "
+    "Computer Networks",
+])
+
+
+def _skills_map(tail: str) -> dict[str, list[str]]:
+    """Label -> items, for asserting on the section the pass produced."""
+    out: dict[str, list[str]] = {}
+    for line in tail.splitlines():
+        core = line.rstrip()
+        core = core[:-2].rstrip() if core.endswith("\\\\") else core
+        match = re.match(r"^\\textbf\{([^}]*)\}\s*(.+)$", core)
+        if match:
+            out[match.group(1).rstrip(":")] = [
+                i.strip() for i in match.group(2).split(",") if i.strip()
+            ]
+    return out
+
+
+def test_a_skill_is_printed_once_across_the_whole_section() -> None:
+    """Three paths write this section and none can see the others' output.
+
+    The model's per-label rewrite is asked which items are relevant one label
+    at a time, so answering "Linux" for both Tools and Platforms printed Linux
+    twice with nothing downstream looking. Measured over the 32 newest
+    strong-aggressive builds before this pass existed: 24 cross-line exact
+    repeats.
+    """
+    lines = _skills_map(_dedupe_skills_items(SKILLS_FIXTURE))
+    printed = [item for items in lines.values() for item in items]
+    identities = [_skill_identity(item) for item in printed]
+    assert len(identities) == len(set(identities)), printed
+    assert "Linux" in lines["Tools"]
+
+
+def test_a_line_holding_nothing_but_duplicates_is_removed_entirely() -> None:
+    """Platforms carried only Linux, which Tools already printed.
+
+    Keeping one item back so the label was not left dangling produced a whole
+    line whose only reason to exist was the duplicate it was there to hold --
+    seen live as "Platforms: SaaS" under a Tools line already carrying SaaS.
+    The line goes instead.
+    """
+    tail = _dedupe_skills_items(SKILLS_FIXTURE)
+    assert "Platforms" not in _skills_map(tail)
+    assert "\\textbf{Platforms" not in tail
+
+
+def test_spelling_variants_of_one_skill_collapse() -> None:
+    """API/APIs and .NET/NET are one skill written two ways."""
+    lines = _skills_map(_dedupe_skills_items(SKILLS_FIXTURE))
+    tools = [i.lower() for i in lines["Tools"]]
+    assert tools.count("api") + tools.count("apis") == 1
+    # .NET is on Frameworks and reached first, so the bare NET is the copy.
+    assert ".NET" in lines["Frameworks/Libraries"]
+    assert "NET" not in lines["Tools"]
+
+
+def test_plus_and_hash_are_not_separators() -> None:
+    """C, C++ and C# are three languages, not one written three ways.
+
+    Folding punctuation is how Node.js and NodeJS collapse; doing it blindly
+    would delete two languages from the Languages line.
+    """
+    languages = _skills_map(_dedupe_skills_items(SKILLS_FIXTURE))["Languages"]
+    assert "C" in languages
+    assert "C++" in languages
+    assert "C\\#" in languages
+
+
+def test_an_acronym_ending_in_s_keeps_its_last_letter() -> None:
+    """AWS is not a plural of AW, and CMS is not a plural of CM."""
+    tools = _skills_map(_dedupe_skills_items(SKILLS_FIXTURE))["Tools"]
+    assert "AWS" in tools
+    assert "CMS" in tools
+    assert _skill_identity("APIs") == _skill_identity("API")
+    assert _skill_identity("AWS") != _skill_identity("AW")
+
+
+def test_a_contained_item_collapses_into_the_specific_one() -> None:
+    """"TCP, TCP/IP" and "Adobe Illustrator, Illustrator" name one skill each.
+
+    The longer item is kept and still carries every word the shorter one
+    offered a keyword scan, so nothing becomes unfindable.
+    """
+    tools = _skills_map(_dedupe_skills_items(SKILLS_FIXTURE))["Tools"]
+    assert "TCP/IP" in tools
+    assert "TCP" not in tools
+    assert "Adobe Illustrator" in tools
+    assert "Illustrator" not in tools
+
+
+def test_nested_course_names_both_survive() -> None:
+    """Digital Systems and Digital Systems Engineering are two real classes.
+
+    Nesting is how course catalogues are written, not a redundancy, and this
+    profile is a computer engineering student's -- collapsing them deletes a
+    course the candidate actually sat. It is the same standing the model is
+    already refused over coursework lines in apply_llm_skills_rewrite.
+    """
+    courses = _skills_map(_dedupe_skills_items(SKILLS_FIXTURE))["Relevant Courses"]
+    assert "Digital Systems" in courses
+    assert "Digital Systems Engineering" in courses
+
+
+def test_removing_the_last_line_does_not_strand_a_trailing_break() -> None:
+    """The break the section ended on belongs to whichever line ends it now.
+
+    Every skills line but the last carries "\\\\". Dropping the last one has to
+    move that boundary, or the section ends on a break with no line after it.
+    """
+    fixture = "\n".join([
+        "\\section*{Skills}",
+        "\\textbf{Tools:} Docker, Linux \\\\",
+        "\\textbf{Platforms:} Linux",
+    ])
+    out = _dedupe_skills_items(fixture)
+    assert "Platforms" not in out
+    assert out.rstrip().endswith("Docker, Linux"), out
+
+
+def test_a_rendered_resume_never_prints_a_skill_twice() -> None:
+    """End to end, through the real profile and the real render path."""
+    ranking = [entry.entry_id for entry in CATALOG.entries][:4]
+    selection = StructuredSelection(
+        ranking=ranking,
+        keywords=["python", "linux", "docker", "api"],
+    )
+    latex, _ = render_structured_resume(
+        CATALOG, selection, jd_inject_tools=("Linux", "Docker", "APIs"),
+    )
+    tail = latex[latex.lower().index("\\section*{skills"):]
+    printed = [
+        item for label, items in _skills_map(tail).items()
+        if "course" not in label.lower()
+        for item in items
+    ]
+    identities = [_skill_identity(i) for i in printed if _skill_identity(i)]
+    assert len(identities) == len(set(identities)), printed
+
+
+from services.resumes.structured import (  # noqa: E402
+    MAX_BOLD_TERM_BULLETS,
+    enforce_cross_bullet_consistency,
+)
+
+
+# Set the four neighbouring thresholds out of reach, so a revert in these
+# tests can only have come from the bold cap. Without this the phrase check
+# fires first on any shared wording and the test passes for the wrong reason.
+ONLY_THE_BOLD_CAP = {
+    "near_duplicate_jaccard": 1.1,
+    "opening_overlap_jaccard": 1.1,
+    "max_phrase_bullets": 99,
+    "max_stem_bullets": 99,
+}
+
+SATURATION_BULLETS = [
+    "Engineered a telemetry path through {bold}, trimming latency 11%.",
+    "Audited supplier tolerances against {bold}, catching 12 defects.",
+    "Facilitated a quarterly review covering {bold}, briefing 13 leads.",
+    "Prototyped jigs validating {bold}, raising first-pass yield 14 points.",
+    "Reconciled variances inside {bold}, closing 15 outstanding items.",
+    "Chaired safety walkthroughs reporting {bold}, logging 16 findings.",
+    "Migrated archived records into {bold}, retiring 17 legacy shares.",
+]
+
+SATURATION_CANONICALS = [
+    "Engineered a telemetry path for the bench rig.",
+    "Audited supplier tolerances by hand each quarter.",
+    "Facilitated a quarterly review for the design team.",
+    "Prototyped jigs on the shop floor.",
+    "Reconciled variances against the paper ledger.",
+    "Chaired safety walkthroughs for the night shift.",
+    "Migrated archived records onto the new array.",
+]
+
+
+def _saturated_case(term: str, count: int):
+    """`count` distinct tailored bullets that all bold `term`.
+
+    The prose is deliberately unalike -- no two bullets share a two-word phrase
+    of long words -- so nothing but the bold cap has grounds to revert them.
+    """
+    keys = [("entry-a", i) for i in range(count)]
+    resolved = {
+        key: SATURATION_BULLETS[i].format(bold=f"\\textbf{{{term}}}")
+        for i, key in enumerate(keys)
+    }
+    canonicals = {key: SATURATION_CANONICALS[i] for i, key in enumerate(keys)}
+    tailored = {key: True for key in keys}
+    return keys, canonicals, resolved, tailored
+
+
+def test_a_term_bolded_in_too_many_bullets_loses_the_excess() -> None:
+    """One term in every bullet reads as a template with a word swapped in.
+
+    A live strong-aggressive page named the employer's own robot in 13 of 14
+    bullets -- across three employers and two personal projects. Neither
+    existing cross-bullet guard could see it: the phrase check needs two
+    adjacent words of 4+ characters and a bare tool name is one word, and the
+    stem check needs a word of 10+ characters while tool names are short.
+    """
+    over = MAX_BOLD_TERM_BULLETS + 2
+    keys, canonicals, resolved, tailored = _saturated_case("LeLamp", over)
+    reasons = enforce_cross_bullet_consistency(
+        keys, canonicals, resolved, tailored, **ONLY_THE_BOLD_CAP
+    )
+
+    still_bold = [k for k in keys if "\\textbf{LeLamp}" in resolved[k]]
+    assert len(still_bold) == MAX_BOLD_TERM_BULLETS, still_bold
+    assert still_bold == keys[:MAX_BOLD_TERM_BULLETS], "the EXCESS should go, not the first"
+
+    # The surplus loses the EMPHASIS, not the sentence. Reverting was the first
+    # implementation, and measured over 77 paired listings it cost 13 points of
+    # `tailored_pct` — a reverted bullet drops every other keyword it carried,
+    # which is why "no JD keywords bolded" nearly tripled alongside it.
+    for key in keys[MAX_BOLD_TERM_BULLETS:]:
+        assert tailored[key], "the bullet stays tailored"
+        assert resolved[key] != canonicals[key], "it must NOT fall back to canonical"
+        assert "LeLamp" in resolved[key], "the word itself stays"
+        assert "\\textbf{LeLamp}" not in resolved[key], "only the bold goes"
+
+    # An unbold is not a fallback, and must not be reported as one: the caller
+    # counts these reasons as canonical fallbacks, which is the rule-4 metric.
+    assert not any("lelamp" in reason.lower() for reason in reasons), reasons
+
+
+def test_a_term_at_the_cap_is_left_alone() -> None:
+    """The cap is a ceiling, not a target -- four is allowed."""
+    keys, canonicals, resolved, tailored = _saturated_case(
+        "SolidWorks", MAX_BOLD_TERM_BULLETS
+    )
+    before = dict(resolved)
+    enforce_cross_bullet_consistency(
+        keys, canonicals, resolved, tailored, **ONLY_THE_BOLD_CAP
+    )
+    assert resolved == before
+    assert all(tailored.values())
+
+
+def test_canonical_bullets_do_not_count_toward_the_cap() -> None:
+    """A repeat the candidate's own text already carried is the profile's own
+    truth, not the model leaning on one word. Only tailored bullets are
+    counted, and only tailored bullets are ever reverted."""
+    over = MAX_BOLD_TERM_BULLETS + 2
+    keys, canonicals, resolved, tailored = _saturated_case("Python", over)
+    for key in keys[:3]:
+        tailored[key] = False
+    enforce_cross_bullet_consistency(
+        keys, canonicals, resolved, tailored, **ONLY_THE_BOLD_CAP
+    )
+
+    # The three canonical bullets keep their text untouched, and the four
+    # tailored ones that remain are within the cap the model is held to.
+    assert all("Python" in resolved[key] for key in keys[:3])
+    assert all(not tailored[key] for key in keys[:3])
+    assert sum(1 for key in keys[3:] if tailored[key]) == min(
+        MAX_BOLD_TERM_BULLETS, over - 3
+    )
+
+
+def test_the_cap_is_not_loosened_for_strong_aggressive() -> None:
+    """The other cross-bullet thresholds are relaxed in that mode because a
+    mode writing bullets from the JD legitimately reuses the JD's vocabulary.
+    This one is the guard against that licence collapsing into a single word
+    repeated down the page, which is the failure the mode actually produces --
+    saturation was measured worst precisely there.
+    """
+    source = inspect.getsource(render_structured_resume)
+    assert '"max_stem_bullets": 12' in source
+    assert source.count('"max_bold_bullets": MAX_BOLD_TERM_BULLETS') == 2
+
+
+from services.resumes.structured import (  # noqa: E402
+    _PROSE_BOLD_WORDS,
+    _is_boldworthy,
+    reorder_skills_for_keywords,
+)
+
+
+def test_an_ordinary_word_does_not_earn_bold_by_being_capitalised() -> None:
+    """`_word_names_a_tool` ends on "any capitalised word", which is how
+    "Consumer", "Product" and "Operational Excellence" reached the page in
+    bold. Measured over 351 rendered bolds, 59 depended on that fallback.
+    The bold policy is "names a tool, system, language or platform" -- a
+    stakeholder, a competency and an abstraction are none of those.
+    """
+    for phrase in (
+        "Consumer", "Product", "Client", "Privacy", "Regulatory",
+        "Stewardship", "Operational Excellence", "Best Practices",
+        "Product Lifecycle", "Campus Ownership", "Vulnerability Assessment",
+    ):
+        assert not _is_boldworthy(phrase, ()), phrase
+
+
+def test_real_tools_that_are_plain_capitalised_words_keep_their_bold() -> None:
+    """The fallback cannot simply be deleted -- these depend on it.
+
+    Excel accounted for 6 of the 59 fallback-dependent bolds by itself, and it
+    is not in the curated sets. A rule that cleaned up the prose by silently
+    un-bolding Excel, Shopify and Relativity would be a worse page, not a
+    better one.
+    """
+    for phrase in ("Excel", "Shopify", "Relativity", "Polars", "Ethernet"):
+        assert _is_boldworthy(phrase, ()), phrase
+
+
+def test_a_declared_skill_still_bolds_even_when_it_reads_as_prose() -> None:
+    """An anchor is a skill the profile owner declared. None of the added
+    words collided with this profile's anchors, but the guarantee is the
+    architecture's, not this profile's."""
+    assert _is_boldworthy("power distribution", ("power distribution",))
+
+
+def test_prose_bold_words_never_gate_skills_ranking() -> None:
+    """The reason this set exists apart from _GENERIC_BOLD_WORDS.
+
+    That set also gates ranking (`reorder_skills_for_keywords`), where these
+    words are exactly the signal identifying a listing's field. Putting
+    "geological" there would stop a geology co-op ranking its geology
+    coursework, and "clinical" would do it to nursing -- the non-software
+    disciplines this work exists to serve. A word can name a field and still
+    not be a product name.
+    """
+    assert "geological" in _PROSE_BOLD_WORDS
+    assert "clinical" in _PROSE_BOLD_WORDS
+
+    tail = "\n".join([
+        "\\section*{Skills}",
+        "\\textbf{Relevant Courses:} Data Structures, Geological Mapping, "
+        "Operating Systems, Clinical Practice",
+    ])
+    for keyword, expected in (("geological", "Geological Mapping"),
+                              ("clinical", "Clinical Practice")):
+        out = reorder_skills_for_keywords(tail, [keyword], jd_text=keyword)
+        items = out.split("}", 1)[1] if "}" in out else out
+        courses = [
+            i.strip() for i in
+            out.splitlines()[-1].split("}")[-1].split(",") if i.strip()
+        ]
+        assert courses[0] == expected, (keyword, courses)
+
+
+from services.resumes.structured import _entry_date_span  # noqa: E402
+
+
+def _section_entry_spans(latex: str, section: str) -> list:
+    """Date spans of the entry headers inside one rendered section.
+
+    Scoped to the section on purpose: Education sits outside Experience and
+    carries "Expected 2028", so a whole-document scan reads it as an entry and
+    reports a violation that is not there.
+    """
+    spans, inside = [], False
+    for line in latex.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("\\section*"):
+            inside = section.lower() in stripped.lower()
+            continue
+        if not inside or not stripped.startswith("\\textbf{"):
+            continue
+        span = _entry_date_span(stripped)
+        if span is not None:
+            spans.append(span)
+    return spans
+
+
+def test_dated_entries_render_newest_first_whatever_the_ranking_says() -> None:
+    """Relevance decides which entries appear, which section leads and what
+    every bullet says. It should not also scramble the dates: a page running
+    July 2022 -> January 2026 -> September 2025 reads as a mistake however
+    well targeted it is. Measured over 28 builds of HEAD, 89% rendered
+    Experience out of order, and both PDF reviews reached it independently.
+    """
+    experience = [e for e in CATALOG.entries if e.section == "Experience"]
+    assert len(experience) > 2, "fixture profile needs several dated entries"
+
+    # Rank oldest-first -- the exact opposite of what must render.
+    ranking = [
+        e.entry_id for e in sorted(experience, key=lambda e: _entry_date_span(e.header))
+    ]
+    latex, _ = render_structured_resume(CATALOG, StructuredSelection(ranking=ranking))
+    spans = _section_entry_spans(latex, "Experience")
+    assert len(spans) > 2, spans
+    assert spans == sorted(spans, reverse=True), spans
+
+
+def test_two_ongoing_roles_order_by_which_started_more_recently() -> None:
+    """Both end in the same sentinel, so the start date is the tie-break."""
+    ongoing = [
+        e for e in CATALOG.entries
+        if e.section == "Experience" and (_entry_date_span(e.header) or (None,))[0]
+        == (9999, 12)
+    ]
+    assert len(ongoing) >= 2, "fixture profile needs two current roles"
+    latex, _ = render_structured_resume(
+        CATALOG, StructuredSelection(ranking=[e.entry_id for e in CATALOG.entries]),
+    )
+    spans = _section_entry_spans(latex, "Experience")
+    current = [s for s in spans if s[0] == (9999, 12)]
+    assert current == sorted(current, reverse=True), current
+
+
+def test_undated_entries_keep_their_relevance_order() -> None:
+    """Projects have no chronology to respect, so ranking still decides -- and
+    it must, because a project pushed ahead of experience is a deliberate
+    feature of this renderer. The rule keys off whether entries carry dates,
+    never off a section's name, so a template calling its section "Work
+    History" or "Research" behaves the same way.
+    """
+    projects = [e for e in CATALOG.entries if e.section == "Projects"]
+    assert projects, "fixture profile needs projects"
+    assert all(_entry_date_span(e.header) is None for e in projects)
+
+    wanted = [projects[-1].entry_id, projects[0].entry_id]
+    latex, _ = render_structured_resume(CATALOG, StructuredSelection(ranking=wanted))
+    positions = [latex.index(e.title) for e in (projects[-1], projects[0])
+                 if e.title in latex]
+    assert positions == sorted(positions), "ranking no longer orders projects"
+
+
+def test_a_section_with_one_unreadable_date_falls_back_to_relevance() -> None:
+    """All-or-nothing per section: a half-sorted section is worse than either
+    order applied consistently."""
+    assert _entry_date_span("\\textbf{Role,} {Place} \\hfill no dates here") is None
+    assert _entry_date_span("\\textbf{Role,} {Place} \\hfill March 2024 -- Present") == (
+        (9999, 12), (2024, 3),
+    )
+
+
+def test_a_repository_url_is_not_read_as_a_date() -> None:
+    """Projects headers are full of bare numbers inside hrefs, and one parsed
+    as a year would silently give an undated section a chronology."""
+    header = (
+        "\\textbf{Terrain Visualizer} | \\textit{JavaScript} "
+        "\\hfill \\href{https://github.com/x/proj-2024-demo}{github.com/x}"
+    )
+    assert _entry_date_span(header) is None
+
+
+def test_a_bare_year_sorts_between_the_months_of_that_year() -> None:
+    """"2024" alone should not outrank December 2024 or lose to January."""
+    bare = _entry_date_span("\\textbf{Role} \\hfill 2024")
+    assert bare is not None
+    assert (2024, 1) < bare[0] < (2024, 12)
+
+
+from dataclasses import replace as _dc_replace  # noqa: E402
+
+
+def _strong_catalog():
+    return _dc_replace(
+        CATALOG,
+        render_config=_dc_replace(CATALOG.render_config, strong_aggressive=True),
+    )
+
+
+def _rendered_courses(latex: str) -> list[str]:
+    in_skills = False
+    for line in latex.splitlines():
+        if line.strip().startswith("\\section*"):
+            in_skills = "skills" in line.lower()
+            continue
+        if not in_skills:
+            continue
+        core = line.rstrip()
+        core = core[:-2].rstrip() if core.endswith("\\\\") else core
+        match = re.match(r"^\\textbf\{([^}]*)\}\s*(.+)$", core.strip())
+        if match and "course" in match.group(1).lower():
+            return [i.strip() for i in match.group(2).split(",") if i.strip()]
+    return []
+
+
+def _render_strong(keywords: list[str], jd_text: str) -> str:
+    catalog = _strong_catalog()
+    latex, _ = render_structured_resume(
+        catalog,
+        StructuredSelection(
+            ranking=[e.entry_id for e in catalog.entries], keywords=keywords
+        ),
+        jd_text=jd_text,
+    )
+    return latex
+
+
+def test_strong_aggressive_coursework_answers_the_listing() -> None:
+    """`reorder_skills_for_keywords` had ONE call site, in the non-strong arm,
+    so strong-aggressive never reached the four-tier item ranking or
+    `course_item_bounds` -- even though two docstrings state that it does.
+
+    Coursework is where it showed, because the model is forbidden to revise
+    that line and nothing else was ordering it: 89% of 28 builds rendered the
+    same eleven courses in the same order, led by whichever course the template
+    lists first, including on an IT posting whose own keywords rank Operating
+    Systems top.
+    """
+    it_text = "Information Systems Technician. Support operating systems, "
+    it_text += "networks and enterprise applications. SQL and ERP security."
+    embedded_text = ("Electrical Engineering Intern. Embedded firmware on "
+                     "microcontrollers, circuit design and signal processing.")
+
+    it_courses = _rendered_courses(
+        _render_strong(["operating system", "systems", "sql", "security"], it_text))
+    embedded_courses = _rendered_courses(
+        _render_strong(["embedded", "circuits", "signals", "microprocessor"],
+                       embedded_text))
+
+    assert it_courses, "coursework line vanished"
+    assert embedded_courses, "coursework line vanished"
+    assert it_courses != embedded_courses, (it_courses, embedded_courses)
+    assert "Operating Systems" in it_courses[:2], it_courses
+    assert any("Embedded" in c or "Circuits" in c or "Signals" in c
+               for c in embedded_courses), embedded_courses
+
+
+def test_strong_aggressive_coursework_respects_the_profiles_bounds() -> None:
+    """`course_item_bounds` is (3, 6) for this profile, and the strong path
+    rendered eleven -- its own configured ceiling was never applied."""
+    low, high = CATALOG.render_config.course_item_bounds
+    courses = _rendered_courses(
+        _render_strong(["operating system", "networks"],
+                       "Systems Technician supporting operating systems."))
+    assert low <= len(courses) <= high, (len(courses), (low, high))
+
+
+def test_coursework_is_sized_once_not_trimmed_twice() -> None:
+    """`_course_line_length` sizes this line against the profile's floor, and
+    the generic per-line item cap must not then size it again -- together they
+    cut a 3-course line to 2, under a floor that exists precisely because a
+    "Relevant Courses" heading over two items does not read as a resume.
+    """
+    low, _high = CATALOG.render_config.course_item_bounds
+    for keywords, text in (
+        (["operating system"], "Technician supporting operating systems."),
+        (["react", "javascript"], "Frontend intern building React interfaces."),
+        (["circuits"], "Hardware intern working on analog circuits."),
+    ):
+        courses = _rendered_courses(_render_strong(keywords, text))
+        assert len(courses) >= low, (keywords, courses)
+
+
+from services.resumes.structured import _entry_scope_menu  # noqa: E402
+
+
+def _entry_background(entry) -> str:
+    return "\n".join(dict.fromkeys(
+        CATALOG.baseinfo_blocks[tag]
+        for tag in entry.categories
+        if tag in CATALOG.baseinfo_blocks
+    ))
+
+
+def test_scope_facts_reach_the_prompt_as_their_own_menu() -> None:
+    """Result had a dedicated menu and scored 86%; Situation had none and
+    scored 69%. The material was already in baseinfo and already labelled --
+    this profile carries seven `Scope:` lines and five `Scale:` lines -- but
+    `_entry_metric_menu` extracts NUMBERS, and a scope fact is usually
+    qualitative ("electrical subteam of a student rocketry design team"), so
+    none of it ever reached the model as scope.
+    """
+    offered = {
+        entry.title: _entry_scope_menu(entry, _entry_background(entry))
+        for entry in CATALOG.entries
+    }
+    assert sum(1 for menu in offered.values() if menu) >= 8, offered
+    for title, menu in offered.items():
+        assert len(menu) <= 3, (title, menu)
+
+
+def test_the_scope_menu_reads_labels_not_phrasing() -> None:
+    """Keyed on the documented category labels, so a profile in any field gets
+    the same treatment for writing `Scope:` or `Scale:` -- and other labels,
+    which describe outcomes rather than scale, stay out of it."""
+    background = "\n".join([
+        "Scope: 30 Grade-7 students per cohort across 4 schools.",
+        "Scale: 200-seat district rollout.",
+        "Reliability: cut incident rate by 20%.",
+        "Cost: saved $4,000 per term.",
+        "Ownership: sole maintainer.",
+        "Just a plain background line with no label at all.",
+    ])
+    menu = _entry_scope_menu(CATALOG.entries[0], background)
+    assert menu == [
+        "30 Grade-7 students per cohort across 4 schools.",
+        "200-seat district rollout.",
+    ], menu
+
+
+def test_a_paragraph_is_not_a_scope_fact() -> None:
+    """A menu the model has to summarise is one it paraphrases loosely."""
+    long_line = "Scope: " + ("a very long description of the work " * 8)
+    assert _entry_scope_menu(CATALOG.entries[0], long_line) == []
+
+
+def test_the_prompt_offers_scope_under_situation() -> None:
+    """The block has to name the STAR part it feeds, or it is just more facts."""
+    prompt = build_structured_prompt(
+        "Systems Technician",
+        "Systems Technician supporting operating systems across four sites.",
+        [],
+        CATALOG,
+    )
+    assert "scope on offer" in prompt
+    assert "SITUATION" in prompt
+
+
+def test_unreachable_posting_still_builds_from_the_listing_message(tmp_path: Path) -> None:
+    """A blocked or expired posting used to end .resumebuild with no resume.
+    The Discord listing still names the role; build from it and say so."""
+    profile = _jane_profile(tmp_path)
+    job = extract_job_context_from_message(
+        "[ZipRecruiter] Backend Developer (Contoso, Toronto)\nhttps://example.com/job"
+    )
+    assert job is not None
+    response = json.dumps({"ranking": ["software-engineer-contoso", "data-analyst-fabrikam"], "bullets": {}})
+
+    def _blocked(_url: str):
+        raise requests.HTTPError("403 Client Error: Forbidden")
+
+    result = generate_resume_rewrite(
+        settings=GeminiSettings(api_key="test-key", model="gemini-2.5-pro"),
+        job=job,
+        cache_name=None,
+        baseinfo_paths=[profile / "baseinfo.txt"],
+        support_paths=[profile / "instructions.txt"],
+        template_path=profile / "template.tex",
+        scraper=_blocked,
+        client_factory=lambda _: _FakeGeminiClient(_FakeModelsApi(response)),
+    )
+
+    assert result.status == "ok", result.message
+    assert result.latex_document and "Contoso" in result.latex_document
+    assert "title alone" in (result.message or "")
+    assert result.scraped_job is not None and "Backend Developer" in result.scraped_job.description
+    assert "https://" not in result.scraped_job.description
+
+
+def test_an_empty_page_scrape_is_topped_up_from_the_listing_message(tmp_path: Path) -> None:
+    """An Oracle HCM JS shell "scraped" fine with no description (2026-09-14),
+    so the build tailored on the title alone while the listing held a preview."""
+    profile = _jane_profile(tmp_path)
+    preview = "Join the Test Automation team building AI tooling in Python and SQL. " * 4
+    job = extract_job_context_from_message(f"[Oracle] Data Science Co-op\nhttps://example.com/job\n{preview}")
+    response = json.dumps({"ranking": ["software-engineer-contoso", "data-analyst-fabrikam"], "bullets": {}})
+
+    result = generate_resume_rewrite(
+        settings=GeminiSettings(api_key="test-key", model="gemini-2.5-pro"),
+        job=job,
+        cache_name=None,
+        baseinfo_paths=[profile / "baseinfo.txt"],
+        support_paths=[profile / "instructions.txt"],
+        template_path=profile / "template.tex",
+        scraper=lambda _: _scraped("Posting URL: https://example.com/job\nTitle: Nokia"),
+        client_factory=lambda _: _FakeGeminiClient(_FakeModelsApi(response)),
+    )
+
+    assert result.status == "ok", result.message
+    assert "Test Automation team" in result.scraped_job.description
+    assert "[Oracle]" not in result.scraped_job.description
+
+
+def test_the_prompt_excerpt_drops_urls_and_scraper_plumbing() -> None:
+    from services.resumes.structured import _extract_jd_tools, excerpt_job_description
+
+    text = ("Source site: oracle\nPosting URL: https://x.oraclecloud.com/hcmUI/CandidateExperience/job/1\n"
+            "Title: Analyst\nApply at https://x.com/CandidateExperience now. Uses QuickBooks.")
+    assert _extract_jd_tools(text, ()) == ["QuickBooks"]
+    # An employer with no Company field still names itself in its EEO line,
+    # and diversity statements are boilerplate ("part of our DNA").
+    assert _extract_jd_tools(
+        "LDC Industrial Interns use SCADA daily. Diversity & Inclusion is part of our DNA. "
+        "LDC is an equal opportunity employer.", ()) == ["SCADA"]
+    # A flattened perks run is not where tools are named.
+    assert _extract_jd_tools(
+        "Test soils with ASTM methods. Benefits Hybrid Work Schedules and Cell Phone Stipends "
+        "GEI University (GEIU) with Continuing Education Assistance", ()) == ["ASTM"]
+    # A shouted heading with a hyphenated word is still a heading.
+    assert _extract_jd_tools("YOUR NEXT CO-OP PLACEMENT. Use SQL daily.", ()) == ["SQL"]
+    # Contact footers are not tools; I2C is.
+    assert _extract_jd_tools("Write I2C drivers. Mississauga, ON L5L 0B9 hello@stemstein.com", ()) == ["I2C"]
+    # A participle compound describes the work; a capitalised tail is a name.
+    assert _extract_jd_tools("Build AI-powered tools on Node-RED.", ()) == ["Node-RED"]
+    # Statutes in compliance boilerplate are not tools; a flattened skills run
+    # that merely ends in an EEO line keeps its tools.
+    assert _extract_jd_tools(
+        "Use Cadence EDA daily. Access is subject to export control laws, including the "
+        "Export Administration Regulations (EAR). Protected individuals under 8 U.S.C. apply.", ()
+    ) == ["EDA"]
+    assert "FreeRTOS" in _extract_jd_tools(
+        "RTOSes like FreeRTOS Hardware hands-on debugging experience such as SI and EMC validation "
+        "Open source projects Applicants : Qualcomm is an equal opportunity employer.", ())
+    excerpt = excerpt_job_description(text)
+    assert "CandidateExperience" not in excerpt and "Source site" not in excerpt
+    assert "Title: Analyst" in excerpt
+
+
+def test_skills_reorder_keeps_parenthesised_groups_whole() -> None:
+    """A real render printed "Python (NumPy, Java, Matplotlib)"."""
+    from services.resumes.structured import reorder_skills_for_keywords
+
+    tail = "\\section*{Skills}\n\\textbf{Programming:} Java, Python (NumPy, Matplotlib), C++, MATLAB \\\\\n"
+    out = reorder_skills_for_keywords(tail, ["MATLAB", "Python"])
+    assert "Python (NumPy, Matplotlib)" in out and out.count("Java") == 1
+
+
+def test_oracle_hcm_postings_use_the_requisition_api(monkeypatch) -> None:
+    import services.resumes.listing as listing_module
+
+    requested: list[str] = []
+
+    class _Response:
+        def raise_for_status(self) -> None:
+            pass
+
+        def json(self):
+            return {"items": [{
+                "Title": "Data Science Co-op/Intern",
+                "PrimaryLocation": "Canada",
+                "ShortDescriptionStr": "Join the TAE team.",
+                "ExternalQualificationsStr": "<ul><li>Strong Python experience</li></ul>",
+            }]}
+
+    monkeypatch.setattr(listing_module, "_get_with_retry", lambda url, **_: requested.append(url) or _Response())
+    posting = listing_module.scrape_job_posting(
+        "https://fa-x.fa.ocs.oraclecloud.com/hcmUI/CandidateExperience/en/sites/CX_1/job/39965")
+
+    assert 'finder=ById;Id="39965",siteNumber=CX_1' in requested[0]
+    assert posting.title == "Data Science Co-op/Intern"
+    assert "Strong Python experience" in posting.description
+
+
+def test_optional_llm_passes_are_skipped_once_the_build_is_over_its_time_budget(tmp_path: Path, monkeypatch) -> None:
+    """A build on slow fallback providers took 31 minutes (2026-09-14). Past the
+    budget only the tailoring call and the grounding audit may still run."""
+    import services.resumes.listing as listing_module
+
+    monkeypatch.setattr(listing_module, "OPTIONAL_PASS_TIME_BUDGET_SECONDS", 0)
+    profile = _jane_profile(tmp_path)
+    job = extract_job_context_from_message("[LinkedIn] Backend Developer\nhttps://example.com/job")
+    response = json.dumps({
+        "ranking": ["software-engineer-contoso", "data-analyst-fabrikam"],
+        "bullets": {"software-engineer-contoso": ["Engineered C\\# microservices on .NET processing 2M requests daily.", ""]},
+    })
+    models = _FakeModelsApi(response)
+
+    result = generate_resume_rewrite(
+        settings=GeminiSettings(api_key="test-key", model="gemini-2.5-pro"),
+        job=job,
+        cache_name=None,
+        baseinfo_paths=[profile / "baseinfo.txt"],
+        support_paths=[profile / "instructions.txt"],
+        template_path=profile / "template.tex",
+        scraper=lambda _: _scraped("Backend microservices with .NET and APIs", title="Backend Developer"),
+        client_factory=lambda _: _FakeGeminiClient(models),
+    )
+
+    assert result.status == "ok", result.message
+    summary = json.loads(result.rewritten_resume)
+    assert summary["domain_fit_audit"] == summary["metric_injection"] == "disabled"
+    # The grounding audit is a safety check, not polish: it still runs.
+    assert summary["grounding_audit"] != "disabled"
+    assert all("auditing rewritten resume bullets" in str(call["contents"]) for call in models.calls[1:])
+
+
+def test_an_empty_json_skeleton_is_not_used_or_cached(tmp_path: Path, monkeypatch) -> None:
+    """Groq, sent a prompt truncated past its entries, answered with the bare
+    schema; that must fall through as a failed reply, never be cached."""
+    import services.resumes.listing as listing_module
+
+    monkeypatch.setattr(listing_module, "STRUCTURED_SELECTION_CACHE_DIR", tmp_path / "selections")
+    profile = _profile_copy(tmp_path)
+    job = extract_job_context_from_message("[LinkedIn] Machine Learning Engineer\nhttps://example.com/job")
+    skeleton = json.dumps({"keywords": [], "core_work": {}, "ranking": [], "exclude": [],
+                           "weak_bullets": {}, "bullet_order": {}, "header_tech": {}, "bullets": {}})
+
+    result = generate_resume_rewrite(
+        settings=GeminiSettings(api_key="test-key", model="gemini-2.5-pro"),
+        job=job,
+        cache_name=None,
+        baseinfo_paths=[profile / "baseinfo.txt"],
+        support_paths=[profile / "instructions.txt"],
+        template_path=profile / "template.tex",
+        scraper=lambda _: _scraped("Machine learning model training pipelines with Python"),
+        client_factory=lambda _: _FakeGeminiClient(_FakeModelsApi(skeleton)),
+    )
+
+    summary = json.loads(result.rewritten_resume or "{}")
+    assert result.used_provider != "gemini"
+    assert summary["deterministic_fallback"] is True
+    assert any("no valid JSON decisions" in error for error in summary["provider_errors"])
+    assert not list((tmp_path / "selections").glob("*.json"))
+
+
+def test_retarget_header_tech_rejects_practices_but_keeps_listed_lowercase_tools() -> None:
+    from services.resumes.structured import retarget_header_tech
+
+    header = r"\textbf{PCB Sensor} | \textit{PCB Design} \\"
+    grounding = "Validated firmware and hardware integration with oscilloscopes and pytest on the PCB."
+    new_header, reason = retarget_header_tech(header, ["Firmware", "Hardware Integration"], grounding, ("pcb",))
+    assert new_header is None and reason == "not a tool name 'firmware'"
+    new_header, reason = retarget_header_tech(header, ["PCB", "Oscilloscopes", "pytest"], grounding,
+                                              ("pcb", "oscilloscope", "pytest"))
+    assert reason is None
+    assert r"\textit{PCB, oscilloscopes, pytest}" in new_header
+
+
+def test_a_filler_strip_that_leaves_a_stub_falls_back_to_canonical() -> None:
+    from services.resumes.structured import validate_tailored_bullet
+
+    canonical = "Led cross-functional workflows, managing team communications and professional email outreach."
+    text = "Coordinated cross-functional workflows to streamline team reviews and professional outreach."
+    sanitised, reason = validate_tailored_bullet(text, canonical)
+    assert sanitised is None
+    assert reason.startswith("appended filler clause")
+
+
+def test_jd_tool_extraction_skips_reference_labels_and_dotted_duplicates() -> None:
+    """"Ref# 43747" reached Skills as a tool and its bare # broke the PDF compile."""
+    from services.resumes.structured import _extract_jd_tools
+
+    tools = _extract_jd_tools("Description:\nTest Technician Co-op Ref# 43747. Experience with .NET and Azure DevOps.", ())
+    assert "Ref#" not in tools and not any("#" in tool for tool in tools)
+    assert ".NET" in tools and "NET" not in tools
+    assert "Azure" in tools
+
+
+# --- _filter_keywordless_bullets ---------------------------------------------
+# The strong-aggressive "no keywords -> scrapped" contract, which had no direct
+# coverage at all: reverting its per-entry floor to 1 left the whole suite green
+# while every listing on the page collapsed to a single bullet.
+
+def _keywordless_case(n_bullets: int, entry_id: str = "e1", tailored: bool = True):
+    from services.resumes.structured import _filter_keywordless_bullets
+
+    keys = [(entry_id, i) for i in range(n_bullets)]
+    resolved = {k: f"Did something useful number {k[1]} with no bolded terms." for k in keys}
+    kept = {entry_id: list(range(n_bullets))}
+    flags = {k: tailored for k in keys}
+    reasons = _filter_keywordless_bullets(
+        list(keys), resolved, kept, ["python"], ("docker",), flags, min_visible=0
+    )
+    return kept[entry_id], reasons
+
+
+def test_keywordless_scrapping_stops_at_min_entry_depth_not_at_one() -> None:
+    """Four unbolded tailored bullets must leave MIN_ENTRY_DEPTH, never a stub."""
+    from services.resumes.structured import MIN_ENTRY_DEPTH
+
+    kept, reasons = _keywordless_case(4)
+    assert len(kept) == MIN_ENTRY_DEPTH, kept
+    assert len(reasons) == 4 - MIN_ENTRY_DEPTH
+
+
+def test_keywordless_scrapping_boundary_at_three_bullets() -> None:
+    from services.resumes.structured import MIN_ENTRY_DEPTH
+
+    kept, _reasons = _keywordless_case(3)
+    assert len(kept) == MIN_ENTRY_DEPTH
+
+
+def test_keywordless_scrapping_leaves_an_entry_already_at_the_floor_alone() -> None:
+    kept, reasons = _keywordless_case(2)
+    assert len(kept) == 2
+    assert reasons == []
+
+
+def test_keywordless_scrapping_ignores_canonical_fallbacks() -> None:
+    """Untailored bullets are the candidate's own text and are never scrapped."""
+    kept, reasons = _keywordless_case(4, tailored=False)
+    assert len(kept) == 4
+    assert reasons == []
+
+
+def test_keywordless_scrapping_keeps_a_bullet_that_bolds_a_jd_keyword() -> None:
+    from services.resumes.structured import _filter_keywordless_bullets
+
+    keys = [("e1", i) for i in range(4)]
+    resolved = {k: f"Shipped item {k[1]} with no bolds." for k in keys}
+    resolved[("e1", 0)] = "Built services in \\textbf{Python} for the team."
+    resolved[("e1", 1)] = "Deployed with \\textbf{Docker} across environments."
+    kept = {"e1": list(range(4))}
+    flags = {k: True for k in keys}
+
+    _filter_keywordless_bullets(
+        list(keys), resolved, kept, ["python"], ("docker",), flags, min_visible=0
+    )
+
+    # The two keyword-bearing bullets are never candidates for removal.
+    assert 0 in kept["e1"] and 1 in kept["e1"]
+
+
+# Deterministic per-JD Skills tailoring (semantic-assisted reorder/filter +
+# owned-anchor augmentation). See structured._augment_skills_with_owned_anchors
+# and reorder_skills_for_keywords' semantic tier.
+# ---------------------------------------------------------------------------
+
+_HARDWARE_JD = (
+    "Electrical/Hardware Engineering Co-op at ABB Electronics. You will work "
+    "with PCB layout, Altium, embedded firmware, STM32 microcontrollers, "
+    "oscilloscopes, logic analyzers and power distribution systems."
+)
+_SOFTWARE_JD = (
+    "Software Engineer Co-op building web services. You will work with "
+    "React, TypeScript, Flask, FastAPI, and TensorFlow-based ML pipelines "
+    "on AWS."
+)
+
+
+def test_two_different_jds_over_the_same_profile_reorder_skills_differently() -> None:
+    """Same profile, two very different postings -> different Skills output.
+
+    This is the direct regression test for the "Skills block is byte-
+    identical across every job" defect: reorder_skills_for_keywords plus the
+    owned-anchor augmentation must actually respond to the listing, not just
+    to a fixed keyword list.
+    """
+    from services.resumes.structured import (
+        _augment_skills_with_owned_anchors,
+        reorder_skills_for_keywords,
+    )
+
+    def _render(jd_text: str) -> str:
+        augmented = _augment_skills_with_owned_anchors(
+            CATALOG.tail, CATALOG.skill_anchors, CATALOG.skill_anchor_display,
+            jd_text, [],
+        )
+        return reorder_skills_for_keywords(
+            augmented, [], max_items_per_line=8, jd_text=jd_text,
+            generosity=60, min_items_per_line=4,
+        )
+
+    hardware_out = _render(_HARDWARE_JD)
+    software_out = _render(_SOFTWARE_JD)
+
+    assert hardware_out != software_out
+
+    hw_tools = _skills_items(hardware_out, "Tools")
+    sw_frameworks = _skills_items(software_out, "Frameworks")
+
+    # The hardware posting surfaces an owned tool the template never listed.
+    assert any(item.lower() in ("altium", "pcb", "kicad") for item in hw_tools)
+    # The software posting keeps/leads with its own domain's tools.
+    assert any(item.lower() == "react" for item in sw_frameworks)
+
+
+def test_hardware_jd_surfaces_owned_anchors_the_template_never_listed() -> None:
+    """Altium/KiCad/STM32 are owned (baseinfo SKILL ANCHORS, "From MARS:")
+    but absent from every \textbf{...} Skills line in template.tex. A
+    hardware-focused posting must be able to surface them anyway."""
+    from services.resumes.structured import _augment_skills_with_owned_anchors
+
+    assert "altium" in CATALOG.skill_anchors
+    assert "altium" not in CATALOG.tail.lower()
+
+    out = _augment_skills_with_owned_anchors(
+        CATALOG.tail, CATALOG.skill_anchors, CATALOG.skill_anchor_display,
+        _HARDWARE_JD, [],
+    )
+    injected = _skills_items(out, "Tools") + _skills_items(out, "Platforms")
+    assert any(item.lower() in ("altium", "pcb", "kicad", "stm32") for item in injected)
+
+
+def test_augmentation_never_touches_the_courses_line() -> None:
+    """Coursework must stay excluded from this pass entirely, exactly like
+    apply_llm_skills_rewrite refuses the model's own proposed courses."""
+    from services.resumes.structured import _augment_skills_with_owned_anchors
+
+    before = _skills_items(CATALOG.tail, "Relevant Courses")
+    out = _augment_skills_with_owned_anchors(
+        CATALOG.tail, CATALOG.skill_anchors, CATALOG.skill_anchor_display,
+        _HARDWARE_JD, [],
+    )
+    after = _skills_items(out, "Relevant Courses")
+    assert before == after
+
+
+def test_augmented_and_reordered_skills_items_are_all_owned_or_original() -> None:
+    """No fabrication: every item ever emitted by the deterministic Skills
+    pass is either something the template already listed, or a member of
+    the candidate's own declared skill_anchors -- never invented."""
+    from services.resumes.structured import (
+        _augment_skills_with_owned_anchors,
+        reorder_skills_for_keywords,
+    )
+
+    original_items = {i.lower() for i in _skills_items(CATALOG.tail, "Tools")}
+    original_items |= {i.lower() for i in _skills_items(CATALOG.tail, "Platforms")}
+    original_items |= {i.lower() for i in _skills_items(CATALOG.tail, "Languages")}
+    original_items |= {i.lower() for i in _skills_items(CATALOG.tail, "Frameworks")}
+    owned = {a.lower() for a in CATALOG.skill_anchors}
+
+    for jd_text in (_HARDWARE_JD, _SOFTWARE_JD, ""):
+        augmented = _augment_skills_with_owned_anchors(
+            CATALOG.tail, CATALOG.skill_anchors, CATALOG.skill_anchor_display,
+            jd_text, [],
+        )
+        out = reorder_skills_for_keywords(
+            augmented, [], max_items_per_line=8, jd_text=jd_text,
+            generosity=60, min_items_per_line=4,
+        )
+        for label in ("Languages", "Frameworks", "Tools", "Platforms"):
+            for item in _skills_items(out, label):
+                il = item.lower()
+                assert il in original_items or il in owned, (
+                    f"emitted skill {item!r} is neither an original template "
+                    f"item nor a declared skill_anchor"
+                )
+
+
+def test_no_fabrication_over_all_real_profiles() -> None:
+    """Same ownership guarantee, but swept over every real profile in
+    resumes_cache/ rather than just xboxsignout._ -- the deterministic
+    Skills pass must never invent a tool for ANY candidate."""
+    from services.resumes.structured import (
+        _augment_skills_with_owned_anchors,
+        load_structured_profile,
+        reorder_skills_for_keywords,
+    )
+
+    cache_root = PROFILE_DIR.parent
+    tested_any = False
+    for profile_dir in sorted(cache_root.iterdir()):
+        template_path = profile_dir / "template.tex"
+        baseinfo_path = profile_dir / "baseinfo.txt"
+        if not template_path.exists() or not baseinfo_path.exists():
+            continue
+        catalog = load_structured_profile(template_path, baseinfo_path)
+        if catalog is None or not catalog.tail or not catalog.skill_anchors:
+            continue
+        tested_any = True
+
+        original_items: set[str] = set()
+        for label in ("Languages", "Frameworks", "Tools", "Platforms"):
+            original_items |= {i.lower() for i in _skills_items(catalog.tail, label)}
+        owned = {a.lower() for a in catalog.skill_anchors}
+
+        for jd_text in (_HARDWARE_JD, _SOFTWARE_JD):
+            augmented = _augment_skills_with_owned_anchors(
+                catalog.tail, catalog.skill_anchors, catalog.skill_anchor_display,
+                jd_text, [],
+            )
+            out = reorder_skills_for_keywords(
+                augmented, [], max_items_per_line=8, jd_text=jd_text,
+                generosity=60, min_items_per_line=4,
+            )
+            for label in ("Languages", "Frameworks", "Tools", "Platforms"):
+                for item in _skills_items(out, label):
+                    il = item.lower()
+                    assert il in original_items or il in owned, (
+                        f"{profile_dir.name}: emitted skill {item!r} is neither "
+                        f"an original template item nor a declared skill_anchor"
+                    )
+    assert tested_any, "no real profiles with skill_anchors found under resumes_cache/"

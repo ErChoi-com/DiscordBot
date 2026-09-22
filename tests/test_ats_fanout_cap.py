@@ -170,7 +170,8 @@ def one_worker(monkeypatch):
     """Pin the pool to one worker so the floor is a small, host-independent
     number: 480s / 30s per fetch, less one wave = 15 boards."""
     monkeypatch.setattr(ats_service, "fanout_workers", lambda platform, fleet_size: 1)
-    return ats_service.fanout_capacity(ATS_PLATFORM_FANOUT_BUDGET_S, 1)
+    monkeypatch.setattr(WatcherManager, "_ats_fanout_budget_seconds", lambda self: 480)
+    return ats_service.fanout_capacity(480, 1)
 
 
 def _fleet(monkeypatch, platform, slugs, preferred=()):
@@ -295,9 +296,9 @@ def test_the_cap_reads_the_pool_width_the_scrape_will_use(monkeypatch, tmp_path,
         return 2
 
     monkeypatch.setattr(ats_service, "fanout_workers", _width)
-    _fleet(monkeypatch, "lever", [f"c{i}" for i in range(100)])
+    _fleet(monkeypatch, "lever", [f"c{i}" for i in range(200)])
     asked = _manager(tmp_path)._ordered_slugs("lever")
-    assert seen == [("lever", 100)]
+    assert seen == [("lever", 200)]
     assert len(asked) == ats_service.fanout_capacity(ATS_PLATFORM_FANOUT_BUDGET_S, 2)
 
 

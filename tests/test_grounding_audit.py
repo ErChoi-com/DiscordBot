@@ -185,7 +185,7 @@ def test_audit_strips_flagged_bullet_via_fake_provider(catalog, monkeypatch) -> 
     selection = _selection(catalog)
     seen_prompts: list[str] = []
 
-    def fake_gemini(settings, prompt, cache_name, client_factory, model_override=None, json_response=False):
+    def fake_gemini(settings, prompt, cache_name, client_factory, model_override=None, json_response=False, **_kwargs):
         seen_prompts.append(prompt)
         return json.dumps(
             {"verdicts": [{"id": 0, "fabricated": True, "phrase": "industrial compliance"}]}
@@ -245,3 +245,75 @@ def test_audit_skipped_when_nothing_tailored(catalog) -> None:
     )
     assert status == "skipped"
     assert flagged == []
+
+
+def test_prompt_sends_each_grounding_once_without_markup() -> None:
+    """35 bullets from 6 entries used to repeat each entry's ~1.6k-character
+    grounding per bullet; the audit outgrew the tailoring prompt (2026-09-14)."""
+    shared = r"Built \textbf{Flask} services for a remote team. " * 20
+    items = [
+        {"id": i, "section": "Experience", "grounding": shared, "bullet": rf"claim {i} in \textbf{{Flask}}"}
+        for i in range(5)
+    ] + [{"id": 5, "section": "Projects", "grounding": "Other entry facts.", "bullet": "claim 5"}]
+
+    prompt = grounding_audit_prompt(items)
+
+    assert prompt.count("Built Flask services for a remote team.") == 20  # one copy of the text
+    assert r"\textbf" not in prompt.split("\nGroundings:\n", 1)[1]
+    assert '"grounding":"g0"' in prompt and '"grounding":"g1"' in prompt
+    assert '"g1":"Other entry facts."' in prompt
+    assert '"bullet":"claim 3 in Flask"' in prompt
+
+
+def test_verdict_quoting_words_the_bullet_lacks_is_ignored(catalog) -> None:
+    """A judge that misnumbers ids quotes another item's phrase; reverting the
+    bullet it points at would discard a sound rewrite."""
+    entry = catalog.entries[0]
+    selection = _selection(catalog)
+    _, id_map = build_grounding_audit_items(catalog, selection)
+    rewritten = selection.bullets[entry.entry_id][1]
+
+    flagged = apply_grounding_verdicts(
+        selection, id_map, [{"id": 0, "fabricated": True, "phrase": "clinical triage for 40 patients"}]
+    )
+
+    assert flagged == []
+    assert selection.bullets[entry.entry_id][1] == rewritten
+
+
+def test_the_audit_names_an_invented_audience_as_fabrication() -> None:
+    """Replayed on real plain-mode builds (2026-09-15), the judge passed "a
+    hobby PCB for 20 grade 9-12 students" until this category existed; with it,
+    22 invented audiences/settings were flagged against 7 flags on 3 clean pages."""
+    from services.resumes.structured import GROUNDING_AUDIT_PROMPT_HEADER
+
+    assert "INVENTED AUDIENCE OR SETTING" in GROUNDING_AUDIT_PROMPT_HEADER
+
+
+def test_a_flagged_final_clause_is_cut_and_the_rewrite_kept() -> None:
+    from services.resumes.structured import StructuredSelection, apply_grounding_verdicts
+
+    selection = StructuredSelection(bullets={"pcb": [
+        r"Designed a custom \textbf{PCB} integrating the \textbf{MAX30102} biosensor and display, serving as a hands-on example for STEM learners.",
+        r"Led \textbf{MUFG}-aligned planning with executive leadership across the robotics program this year.",
+    ]})
+    observed: list[str] = []
+    verdicts = [{"id": 1, "fabricated": True, "phrase": "serving as a hands-on example for STEM learners"},
+                {"id": 2, "fabricated": True, "phrase": "MUFG-aligned"}]
+    flagged = apply_grounding_verdicts(selection, {1: ("pcb", 0), 2: ("pcb", 1)}, verdicts, observed=observed)
+
+    assert selection.bullets["pcb"][0] == r"Designed a custom \textbf{PCB} integrating the \textbf{MAX30102} biosensor and display."
+    assert selection.bullets["pcb"][1] == ""  # mid-sentence claim still reverts
+    assert flagged == ["pcb[1]: ungrounded domain claim 'MUFG-aligned'"]
+    assert observed == ["pcb[0]: trimmed ungrounded clause 'serving as a hands-on example for STEM learners'"]
+
+
+def test_a_trim_never_backs_up_over_a_list_or_leaves_an_article() -> None:
+    from services.resumes.structured import _cut_flagged_final_clause
+
+    listed = "Designed a custom PCB integrating the MAX30102 biosensor, SSD1306 OLED display, and Arduino Nano into a single system for STEM learners."
+    assert _cut_flagged_final_clause(listed, "into a single system for STEM learners").endswith(", and Arduino Nano.")
+    grid = "Collaborated to design an innovative device for energy conversion, addressing the need for sustainable power in the Canadian energy grid."
+    assert _cut_flagged_final_clause(grid, "Canadian energy grid").endswith("sustainable power.")
+    parens = "Maintained qualification dashboards and project reports using Python, Excel, and Microsoft 365 (Teams, OneDrive, SharePoint for 40 users)."
+    assert _cut_flagged_final_clause(parens, "SharePoint for 40 users") is None

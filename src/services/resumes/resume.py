@@ -23,7 +23,25 @@ PROFILE_ALLOWED_FILE_NAMES = ("baseinfo.txt", "instructions.txt", "template.tex"
 # seeded from the example profile, and never purged.
 PROFILE_OPTIONAL_FILE_NAMES = ("structured_config.json",)
 EXAMPLE_PROFILE_KEY = "example"
-LLM_PROVIDER_SWITCH_ORDER = ("gemini", "gemini-flash", "openrouter", "groq")
+# "gemini" is a reference, not one model: it expands to GEMINI_MODEL_FAMILY
+# (configured model first), and each model gets its own rate-limit cooldown,
+# so a quota 429 on one model falls to the next Gemini model before the chain
+# leaves Google for OpenRouter/Groq.
+LLM_PROVIDER_SWITCH_ORDER = ("gemini", "openrouter", "groq")
+# Probed on the free-tier key 2026-09-17. The tested model leads; the newer
+# flashes are overflow capacity, then the older flash, then the lites.
+# gemini-2.5-flash-lite and gemini-2.5-pro now 404 for new users; the pro
+# models have no free quota (429 on the first call).
+GEMINI_MODEL_FAMILY = (
+	"gemini-3.5-flash",
+	"gemini-3.8-flash",
+	"gemini-3.6-flash",
+	"gemini-2.5-flash",
+	"gemini-3.5-flash-lite",
+	"gemini-3.1-flash-lite",
+)
+# Call sites that want the cheap model first sort on this slot name.
+GEMINI_LITE_SLOT = ("gemini-flash", "gemini-3.1-flash-lite")
 MAX_PROFILE_NAME_PART_LEN = 80
 MAX_PROFILE_ID_PART_LEN = 80
 
@@ -150,6 +168,9 @@ def resolve_provider_capabilities(
 		for prefix, capabilities in MODEL_CAPABILITY_OVERRIDES:
 			if model.startswith(prefix):
 				return capabilities
+	if provider_name.startswith("gemini:"):
+		# Family fallback slots: same limits as the uncached Gemini slot.
+		return PROVIDER_CAPABILITIES["gemini-flash"]
 	return PROVIDER_CAPABILITIES.get(provider_name)
 
 
@@ -1699,6 +1720,41 @@ def _strip_font_packages_for_failed_font(
 FONTENC_T1_PATTERN = re.compile(r"^[^%\n]*\\usepackage\s*\[[^\]]*\bT1\b[^\]]*\]\s*\{fontenc\}", re.MULTILINE)
 LMODERN_PATTERN = re.compile(r"^[^%\n]*\\usepackage(?:\s*\[[^\]]*\])?\s*\{lmodern\}", re.MULTILINE)
 
+INTERWORD_SPACE_PATTERN = re.compile(r"^[^%\n]*\\pdfinterwordspaceon", re.MULTILINE)
+BEGIN_DOCUMENT_LINE_PATTERN = re.compile(r"^[^%\n]*\\begin\s*\{document\}", re.MULTILINE)
+#: Guarded so the line is inert anywhere the primitive does not exist.  It is
+#: only ever inserted for pdflatex, but a template can be handed to another
+#: engine later by the family rule, and an undefined control sequence in the
+#: preamble is fatal.
+INTERWORD_SPACE_DIRECTIVE = "\\ifdefined\\pdfinterwordspaceon\\pdfinterwordspaceon\\fi\n"
+
+
+def _ensure_interword_spaces(latex_document: str) -> str:
+	"""Make pdfTeX write real spaces between words instead of kerning them.
+
+	By default pdfTeX positions the word after a font change with a kern rather
+	than a space character.  Nothing in the PDF then marks the boundary, and a
+	strict extractor (pypdf, PDFBox -- what a share of ATS parse with) reads
+	"\\textbf{Tools:} Git" back as "Tools:Git".  Lenient readers such as poppler
+	and pdfminer infer the break from the gap, which is why this is invisible
+	until something strict reads it.
+
+	Every lost boundary sits at a font change, which in a resume is exactly
+	where the labels are: skill categories, and the employer after a job title.
+	Measured across the stored profiles, one lost 10 of them in real content.
+
+	Applied here rather than in each template because it is a property of the
+	engine, not of anyone's typography: it changes no layout, and a template the
+	user wrote or the model rewrote would otherwise have to remember it.
+	"""
+	if INTERWORD_SPACE_PATTERN.search(latex_document):
+		return latex_document
+	match = BEGIN_DOCUMENT_LINE_PATTERN.search(latex_document)
+	if match is None:
+		return latex_document
+	line_start = latex_document.rfind("\n", 0, match.start()) + 1
+	return latex_document[:line_start] + INTERWORD_SPACE_DIRECTIVE + latex_document[line_start:]
+
 
 def _ensure_type1_fallback_font(latex_document: str) -> tuple[str, list[str]]:
 	"""Give a T1-encoded document a Type 1 font it can actually use.
@@ -2006,6 +2062,8 @@ def compile_latex_to_pdf(
 				break
 
 			engine_tex, removed_engine_tokens = _sanitize_engine_specific_latex(sanitized_tex, engine_name)
+			if engine_name == "pdflatex":
+				engine_tex = _ensure_interword_spaces(engine_tex)
 			if removed_engine_tokens:
 				removed_label = ", ".join(sorted(set(removed_engine_tokens)))
 				attempt_logs.append(

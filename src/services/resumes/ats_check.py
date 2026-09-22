@@ -16,12 +16,15 @@ Thresholds are calibrated against the seed template in ``resumes_cache/example``
 (see ``EXAMPLE_PROFILE_KEY``).  That template is copied byte-identically into
 every new profile, so it is the reference implementation: if the audit does not
 score the seed's own output as ``ok``, the audit is wrong, not the template.
-Notably the seed *does* emit a Type 3 font, and it is not decorative: it draws
-the three reference URLs the template carries in its own guidance comments
-(the r/EngineeringResumes checklist and friends), which is ~9% of the page's
-drawn characters.  None of it is resume content.  That is precisely why Type 3
-presence is measured as a share of rendered text rather than as a boolean -- a
-boolean check would reject the reference implementation.
+The seed used to emit a Type 3 font of its own: the three reference URLs in its
+guidance comments went through a URL macro, whose T1 typewriter face MiKTeX has no
+Type 1 for, so pdflatex drew them from an ``ectt`` bitmap and still exited 0.
+This audit is what caught it.  The seed now loads ``lmodern`` and scores 0.00.
+
+Type 3 is still measured as a share of rendered text rather than as a boolean,
+because a user's own template may legitimately draw an incidental glyph that
+way.  A large share means the body copy itself is unextractable; a small one
+means a stray mark outside the resume text.
 """
 
 from __future__ import annotations
@@ -33,9 +36,10 @@ from typing import Iterable, Literal
 AtsStatus = Literal["ok", "degraded", "unreadable", "unknown"]
 
 # Share of rendered characters drawn with Type 3 (bitmap) fonts.  The seed
-# template scores 0.09 here (three non-content reference URLs), so the
-# threshold must sit above that.  A large share means the body copy itself is
-# unextractable; a small one means incidental glyphs outside the resume text.
+# template scores 0.00 since it gained lmodern; the committed
+# font_pkg_stripped_ok fixture scores 0.0009 on a single stray glyph and must
+# still pass.  A large share means the body copy itself is unextractable; a
+# small one means incidental glyphs outside the resume text.
 TYPE3_DEGRADED_RATIO = 0.15
 TYPE3_UNREADABLE_RATIO = 0.50
 

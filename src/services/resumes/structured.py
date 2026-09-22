@@ -34,6 +34,8 @@ from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
+from services.resumes.posting_classifier import extract_posting_terms, retain_resume_relevant_text
+
 # Bullet-count window required by the profile instructions ("fill the page").
 # The ceiling is 16 rather than the instructions' historical 18: sample compiles
 # showed 17 bullets across 6 entries overflow to a second page. Profiles can
@@ -51,6 +53,13 @@ STRONG_DEPTH_LENGTH_RATIO = 1.0
 # Entry headers a page carries before strong-aggressive starts charging them
 # against the character budget (see _estimated_chars).
 STRONG_FREE_ENTRY_HEADERS = 6
+# Per-entry depth bounds (2026-09-14: 9 one-bullet entries on one build, 7
+# bullets under one role on another). The trim drops entries before thinning
+# below MIN; no entry shows more than MAX.
+MIN_ENTRY_DEPTH = 2
+MAX_ENTRY_DEPTH = 4
+# Least bullets a page keeps after exclusions/domain gating (capacity rollback).
+MIN_PAGE_BULLETS = MIN_VISIBLE_BULLETS
 # Page-fit model for strong-aggressive: visible characters that fit on one
 # rendered bullet line, and the number of bullet lines a single page holds.
 # Calibrated 2026-08-26 against 28 compiled builds (see _estimated_bullet_lines).
@@ -229,6 +238,9 @@ class RenderConfig:
 
     min_visible_bullets: int = MIN_VISIBLE_BULLETS
     max_visible_bullets: int = MAX_VISIBLE_BULLETS
+    # Floor the capacity rollback restores after exclusions and domain gating,
+    # independent of min_visible_bullets (see MIN_PAGE_BULLETS). 0 disables.
+    min_page_bullets: int = MIN_PAGE_BULLETS
     max_bullet_chars: int = MAX_BULLET_CHARS
     # Total characters across all rendered bullets; the one-page ceiling.
     # Canonical bullets average ~190 chars; 14-15 x 190 ≈ 2800.
@@ -355,6 +367,9 @@ class RenderConfig:
             value = payload.get(field_name)
             if isinstance(value, int) and value > 0:
                 setattr(config, field_name, value)
+        page_floor = payload.get("min_page_bullets")
+        if isinstance(page_floor, int) and page_floor >= 0:
+            config.min_page_bullets = page_floor
         # Clamped rather than accepted verbatim by the loop above: values over
         # 100 are meaningless (a line cannot keep more items than it has) and
         # 0 would empty the section, so it floors at 1 — "leanest" is one item
@@ -412,9 +427,9 @@ class RenderConfig:
 # "style" knob: live-trial evidence (2026-07-12, real Operations Development
 # listing) showed raising it let much longer bullets survive validation,
 # which silently broke the page-character-budget calibration and pushed a
-# real render from 1 page to 2 — the trim loop's char_trim_floor stops
-# shrinking bullet COUNT once min_visible_bullets-2 is reached regardless of
-# how long each surviving bullet is, so a systematic length increase defeats
+# real render from 1 page to 2 — the trim loop's structural floor stops
+# shrinking bullet COUNT once every entry sits at MIN_ENTRY_DEPTH regardless
+# of how long each surviving bullet is, so a systematic length increase defeats
 # it. Bullet-count and page-character budgets stay untouched too — those are
 # physical page-fit limits, not tailoring conservatism, and loosening them
 # risks a second page rather than buying more content freedom.
@@ -426,7 +441,14 @@ def _effective_render_config(config: RenderConfig) -> RenderConfig:
             strong_aggressive=True,
             adjacent_tool_leeway=True,
             grounding_audit=False,
-            max_bold_per_bullet=config.max_bold_per_bullet + 4,
+            # +1, not +4. The old ceiling of 8 let a single sentence carry
+            # eight bolded names, which reads as a parts list on the rendered
+            # page no matter how true it is: "Administered Windows 10/11
+            # workstations and Windows Server 2012/2016 environments over
+            # TCP/IP and LAN" is five. Measured across 388 rendered bullets
+            # the mean is 0.93, so the ceiling was never the thing producing
+            # density — it only permitted the worst outliers.
+            max_bold_per_bullet=config.max_bold_per_bullet + 1,
             rewrite_scope="full",
             # Depth over breadth (per profile owner 2026-07-17): fewer,
             # heavier bullets are allowed — raise the per-bullet ceiling and
@@ -479,8 +501,22 @@ def _effective_render_config(config: RenderConfig) -> RenderConfig:
     return replace(
         config,
         adjacent_tool_leeway=True,
-        grounding_audit=False,
-        max_bold_per_bullet=config.max_bold_per_bullet + 2,
+        # ON, not off. The `aggressive` field's own docstring says this mode
+        # "forces adjacent_tool_leeway + grounding_audit on, so the LLM
+        # grounding judge is always the plausibility backstop when the
+        # tool-name guard steps back" — and the code did the exact opposite.
+        # Aggressive only LIGHTLY fabricates and is meant to stay mostly true,
+        # so switching off the truth judge at the same moment adjacent_tool_
+        # leeway relaxes the deterministic guard removes every check at once.
+        # That is what produced "Configured VPN tunnels ... during rocket test
+        # campaigns" on a student rocketry club. The judge fails open, so
+        # turning it on cannot break a build.
+        #
+        # INHERITED, not forced True: the field already defaults to True, so
+        # dropping the override gives default profiles the documented backstop
+        # while a profile that explicitly sets `grounding_audit: false` in its
+        # structured_config.json still keeps it off.
+        max_bold_per_bullet=config.max_bold_per_bullet + 1,
         # Scale the per-clause ceiling with the per-bullet one: leaving it
         # fixed would let this mode raise the bullet's budget and then throttle
         # it back at the clause, which is the density aggressive exists for.
@@ -637,6 +673,67 @@ def _extract_entry_title(header: str) -> str:
     return _clean_entry_title(header)
 
 
+def refit_render_config(config: RenderConfig, visible_bullets: int, fewer: int) -> RenderConfig:
+    """Budget to re-render a selection with `fewer` bullets (negative: more).
+    Growing retires the char estimate; the compile that follows judges fit.
+    """
+    target = max(1, visible_bullets - fewer)
+    if fewer >= 0:
+        return replace(
+            config,
+            max_visible_bullets=target,
+            min_visible_bullets=min(config.min_visible_bullets, target),
+        )
+    return replace(
+        config,
+        max_visible_bullets=target,
+        min_visible_bullets=target,
+        max_total_bullet_chars=10**6,
+    )
+
+
+def structured_refit(catalog: "TemplateCatalog", selection: "StructuredSelection", *args: Any, **kwargs: Any):
+    """Render once and return (latex, report, refit) for page fit.
+
+    refit(n) re-renders the same selection with n fewer bullets (negative:
+    more) and reports how many it actually removed. Growth never passes the
+    page's bullet ceiling: short bullets let one page grow to 19 one-liners
+    (2026-09-15). A growth step that would returns "nothing added", which
+    sends page fit on to its next, smaller step.
+    """
+    latex_document, report = render_structured_resume(catalog, selection, *args, **kwargs)
+    rendered = report.visible_bullet_count
+
+    def refit(fewer: int) -> tuple[str, int]:
+        config = refit_render_config(catalog.render_config, rendered, fewer)
+        latex, new = render_structured_resume(replace(catalog, render_config=config), selection, *args, **kwargs)
+        if fewer < 0 and new.visible_bullet_count > max(MAX_VISIBLE_BULLETS, rendered):
+            return latex_document, 0
+        return latex, rendered - new.visible_bullet_count
+
+    return latex_document, report, refit
+
+
+_LINE_BROKEN_HYPHEN = re.compile(r"(?<=[A-Za-z])-[ \t]*\r?\n\s*(?=[a-z])")
+
+
+def _join_line_broken_hyphens(text: str) -> str:
+    """Rejoin "cross-<newline>functional"; LaTeX printed it as "cross- functional"."""
+    return _LINE_BROKEN_HYPHEN.sub("-", text)
+
+
+def _live_section_matches(body: str) -> list[re.Match[str]]:
+    """Section commands not on a commented line. A commented heading used to
+    split the body and render live (phantom "Projects" over "Education").
+    """
+    live = []
+    for match in SECTION_PATTERN.finditer(body):
+        line_start = body.rfind("\n", 0, match.start()) + 1
+        if not re.search(r"(?<!\\)%", body[line_start : match.start()]):
+            live.append(match)
+    return live
+
+
 def parse_template_catalog(template_text: str) -> TemplateCatalog | None:
     """Parse a template that follows the `% [category]` entry convention.
 
@@ -653,7 +750,7 @@ def parse_template_catalog(template_text: str) -> TemplateCatalog | None:
     preamble = template_text[: begin_doc + len("\\begin{document}")]
     body = template_text[begin_doc + len("\\begin{document}") : end_doc]
 
-    sections = list(SECTION_PATTERN.finditer(body))
+    sections = _live_section_matches(body)
     if not sections:
         return None
 
@@ -812,14 +909,23 @@ def _parse_section_entries(
             header, header_smallskip = _clean_header_lines(match.group(2))
             if not header:
                 continue
+            list_begin = list_begin_pat.replace("\\\\", "\\").replace("\\{", "{").replace("\\}", "}")
             if item_style == "env":
+                # Text before the first \item is list preamble — e.g.
+                # [leftmargin=0.15in, label={...}] — never a bullet; it rendered
+                # as stray "in, label=" text (rickydisappoints, 2026-09-14).
+                preamble, *items = re.split(item_pat, match.group(3))
+                options = preamble.strip()
+                if options.startswith("["):
+                    list_begin += options
                 bullets = tuple(
-                    bullet.strip()
-                    for bullet in re.split(item_pat, match.group(3))
-                    if bullet.strip()
+                    _join_line_broken_hyphens(bullet.strip()) for bullet in items if bullet.strip()
                 )
             else:
-                bullets = tuple(_extract_braced_items(match.group(3), item_pat))
+                bullets = tuple(
+                    _join_line_broken_hyphens(bullet)
+                    for bullet in _extract_braced_items(match.group(3), item_pat)
+                )
             if not bullets:
                 continue
             title = _extract_entry_title(header)
@@ -833,7 +939,7 @@ def _parse_section_entries(
                     title=title,
                     smallskip=header_smallskip
                     or _preceded_by_smallskip(section_text, match.start()),
-                    list_begin=list_begin_pat.replace("\\\\", "\\").replace("\\{", "{").replace("\\}", "}"),
+                    list_begin=list_begin,
                     list_end=list_end_pat.replace("\\\\", "\\").replace("\\{", "{").replace("\\}", "}"),
                     item_command=item_pat.replace("\\\\", "\\").replace(r"\b", ""),
                     item_style=item_style,
@@ -878,6 +984,178 @@ def parse_baseinfo_blocks(baseinfo_text: str) -> tuple[dict[str, str], str]:
             if tag:
                 blocks[tag] = f"{blocks[tag]}\n{text}" if tag in blocks else text
     return blocks, profile
+
+
+#: Words that name a KIND of role or project rather than which one it is, so a
+#: shared one proves nothing about two headings describing the same entry.
+_GENERIC_HEADING_WORDS = frozenset(
+    "intern internship co-op coop student developer development engineer engineering "
+    "software hardware technical team member lead senior junior assistant analyst "
+    "specialist manager instructor project projects system systems app application "
+    "remote present and the for with of in at on to".split()
+)
+
+
+def _heading_identity(text: str) -> set[str]:
+    return {
+        word
+        for word in re.findall(r"[a-z0-9][a-z0-9+#-]{2,}", text.lower())
+        if word not in _GENERIC_HEADING_WORDS
+    }
+
+
+_MONTH_WORDS = frozenset(
+    "jan feb mar apr may jun jul aug sep sept oct nov dec january february march "
+    "april june july august september october november december".split()
+)
+
+#: The first "[tag] heading" line of each baseinfo block; same shape
+#: parse_baseinfo_blocks reads.
+_BASEINFO_LABEL_PATTERN = re.compile(r"^\[([a-z][a-z0-9_, ]*)\][ \t]*(.*)$", re.MULTILINE)
+
+
+def _heading_slug(heading: str, taken: set[str]) -> str:
+    """A tag naming the role a heading describes: "City of Markham" -> city_markham.
+
+    Dates and months are skipped so the tag names the role, not when it ran.
+    """
+    words = [
+        word
+        for word in re.findall(r"[a-z][a-z0-9]*", heading.lower().split("—")[0])
+        if word not in _GENERIC_HEADING_WORDS and word not in _MONTH_WORDS
+    ]
+    base = "_".join(words[:2]) or "retired"
+    slug, n = base, 2
+    while slug in taken:
+        slug, n = f"{base}{n}", n + 1
+    return slug
+
+
+def reconcile_baseinfo_blocks(
+    baseinfo_path: Path,
+    catalog: "TemplateCatalog",
+    baseinfo_text: str,
+    dry_run: bool = False,
+) -> tuple[str, list[str]]:
+    """Re-point baseinfo blocks the template has moved away from, on disk.
+
+    A block whose heading names none of the entries carrying its tag is either
+    tagged for a different entry (retag it to that entry) or describes a role
+    the template no longer has (give it its own tag, so its facts stay in the
+    file without attaching to the entry that replaced it). An entry left
+    without any block gets an empty stub to fill in. Ambiguous cases — the
+    heading names two entries equally — are left for drop_mismatched_baseinfo_blocks.
+    """
+    labels = list(_BASEINFO_LABEL_PATTERN.finditer(baseinfo_text))
+    if not labels:
+        return baseinfo_text, []
+
+    def owners(tags: set[str]) -> list[TemplateEntry]:
+        return [e for e in catalog.entries if tags & set(e.categories)]
+
+    def describes(entry: TemplateEntry, heading_words: set[str]) -> bool:
+        entry_words = _heading_identity(entry.title)
+        return not entry_words or not heading_words or bool(entry_words & heading_words)
+
+    parsed = []
+    for match in labels:
+        tags = {t.strip() for t in match.group(1).split(",") if t.strip()}
+        parsed.append((match, tags, _heading_identity(match.group(2))))
+
+    # Entries some block already describes correctly: never retag onto those.
+    described = {
+        entry.entry_id
+        for _, tags, words in parsed
+        for entry in owners(tags)
+        if describes(entry, words)
+    }
+    taken = {t for _, tags, _ in parsed for t in tags} | {
+        t for e in catalog.entries for t in e.categories
+    }
+
+    replacements: list[tuple[int, int, str]] = []
+    messages: list[str] = []
+    for match, tags, words in parsed:
+        tag_owners = owners(tags)
+        if not tag_owners or not words or any(describes(e, words) for e in tag_owners):
+            continue
+        scored = sorted(
+            ((len(_heading_identity(e.title) & words), e) for e in catalog.entries),
+            key=lambda pair: -pair[0],
+        )
+        best_score, best = scored[0] if scored else (0, None)
+        tied = len(scored) > 1 and scored[1][0] == best_score
+        heading = match.group(2).strip()[:60]
+        if best is not None and best_score > 0:
+            if tied or best.entry_id in described:
+                continue
+            new_label = ", ".join(best.categories)
+            described.add(best.entry_id)
+            messages.append(f"Retagged baseinfo [{match.group(1)}] {heading!r} as [{new_label}] to match the template")
+        else:
+            new_label = _heading_slug(heading, taken)
+            messages.append(
+                f"Baseinfo [{match.group(1)}] {heading!r} is no longer in the template; "
+                f"kept its facts under [{new_label}]"
+            )
+        taken.add(new_label)
+        replacements.append((match.start(1), match.end(1), new_label))
+
+    if not replacements:
+        return baseinfo_text, []
+
+    new_text = baseinfo_text
+    for start, end, label in sorted(replacements, reverse=True):
+        new_text = new_text[:start] + label + new_text[end:]
+
+    # Stub every entry left without a block at the end of its baseinfo section.
+    covered = set(parse_baseinfo_blocks(new_text)[0])
+    for entry in catalog.entries:
+        if covered & set(entry.categories):
+            continue
+        label = ", ".join(entry.categories)
+        stub = f"[{label}] {entry.title}\nNotes:\n\n"
+        section = _infer_baseinfo_section(entry.section)
+        header = re.search(rf"^==\s*{re.escape(section)}\s*==[ \t]*\n", new_text, re.MULTILINE | re.IGNORECASE)
+        if header:
+            nxt = re.search(r"^==\s", new_text[header.end():], re.MULTILINE)
+            pos = header.end() + nxt.start() if nxt else len(new_text)
+            new_text = new_text[:pos].rstrip() + "\n\n" + stub + new_text[pos:]
+        else:
+            new_text = new_text.rstrip() + f"\n\n== {section} ==\n\n" + stub
+        covered.update(entry.categories)
+        messages.append(f"Added baseinfo stub for [{label}] {entry.title}")
+
+    if not dry_run:
+        try:
+            baseinfo_path.write_text(new_text, encoding="utf-8")
+        except OSError as exc:
+            messages.append(f"could not write {baseinfo_path.name}: {exc}")
+    return new_text, messages
+
+
+def drop_mismatched_baseinfo_blocks(catalog: "TemplateCatalog") -> list[str]:
+    """Detach [tag] background blocks whose heading names a different entry.
+
+    A replaced template entry otherwise inherits the old role's "verified" facts
+    (2026-09-14: Markham metrics printed under Constellation). Kept when either
+    side has no distinctive words to compare.
+    """
+    messages: list[str] = []
+    for entry in catalog.entries:
+        entry_words = _heading_identity(entry.title)
+        for tag in entry.categories:
+            block = catalog.baseinfo_blocks.get(tag)
+            if not block or not entry_words:
+                continue
+            heading_words = _heading_identity(block.strip().splitlines()[0])
+            if heading_words and not (entry_words & heading_words):
+                del catalog.baseinfo_blocks[tag]
+                messages.append(
+                    f"{entry.entry_id}: ignoring baseinfo [{tag}] — it describes "
+                    f"{block.strip().splitlines()[0][:60]!r}, not this entry"
+                )
+    return messages
 
 
 def parse_skill_anchors(baseinfo_text: str) -> tuple[str, ...]:
@@ -965,10 +1243,9 @@ def usable_job_description_chars(description: str) -> int:
     cannot tell a thin scrape from a short posting.
     """
     body: list[str] = []
-    for line in (description or "").splitlines():
+    for line, header in _listing_lines(description or ""):
         if not line.strip():
             continue
-        header = LISTING_METADATA_LINE_PATTERN.match(line)
         if header:
             # Only the description label carries body text worth counting;
             # the title is what the thin-scrape case already has.
@@ -985,6 +1262,199 @@ _REQUIREMENT_SEGMENT_PATTERN = re.compile(
 )
 
 
+_EEO_EMPLOYER = re.compile(
+    r"\b([A-Z][\w&.-]*(?: [A-Z][\w&.-]*){0,3}) is (?:an? |proud to be an? )?equal (?:employment )?opportunity"
+)
+
+
+#: "Powered by JazzHR 474VKBnjZW" -- the ATS vendor's footer and its tracking
+#: id. Anchored on the vendor NAME, never on "powered by" alone: 25 of 1,302
+#: harvested descriptions match the bare phrase and they include real job text
+#: like "powered by our electricity", which must survive (2026-09-16).
+#: The vendor list is the scraper's own, not one hand-copied from the postings
+#: that happened to be looked at: data/dead_slugs/<vendor>.json is the
+#: authoritative set this bot already tracks. Hardcoding the handful of names
+#: seen during one investigation let "Powered by Oracle <trackingid>" through
+#: while JazzHR was caught, even though oracle.json sits in that directory.
+ATS_VENDOR_NAMES = (
+    "applicantpro", "ashby", "bamboohr", "breezy", "greenhouse", "icims",
+    "jazzhr", "jobvite", "lever", "oracle", "paylocity", "personio",
+    "recruitee", "rippling", "smartrecruiters", "teamtailor", "workable",
+    "workday", "taleo", "myworkdayjobs",
+)
+_ATS_FOOTER = re.compile(
+    r"(?i)powered by\s+(?:" + "|".join(ATS_VENDOR_NAMES) + r")\b\S*(?:\s+[A-Za-z0-9]{5,})?"
+)
+
+#: The job board's own metadata block, which the scrape flattens into the end of
+#: the description: "Seniority level Not Applicable Employment type Full-time
+#: Job function Quality Assurance Industries Appliances, Electrical, and
+#: Electronics Manufacturing". Present in 4.7% of 1,302 harvested descriptions.
+#: The Industries VALUE was bolded into a rendered bullet as a domain the
+#: candidate claimed expertise in ("...quality control metrics for
+#: \textbf{Appliances,} Electrical, and Electronics Manufacturing", 2026-09-16).
+#: Anchored to the trailing block so a posting that uses the words in real prose
+#: ("this is a senior level role") is untouched.
+_BOARD_META_FOOTER = re.compile(
+    r"(?i)\s*Seniority level\b.{0,500}$"
+)
+
+
+# Boilerplate families identified empirically (2026-09-16) by counting how
+# many DISTINCT COMPANIES repeat each sentence across 1,281 harvested Discord
+# postings. Counting companies rather than postings matters: one employer
+# posting 40 near-identical roles would otherwise look like boilerplate.
+#
+# These run BEFORE the MiniLM classifier, not instead of it. Scored against
+# the deployed posting_encoder, only the EEO family clears the 0.70
+# threshold (p=0.888); accommodation lands at 0.578, apply-anyway at 0.46-0.50,
+# "only those selected" is called COMPANY_CONTEXT at 0.380 and the AI-screening
+# disclosure SKILL_DUTY at 0.437. Dropping the rules for the model alone
+# therefore let four of the five families straight back into the prompt the
+# LLM reads and into _extract_jd_tools. The model still earns its keep on the
+# long tail no rule enumerates; the rules pin down the fixed-phrasing families
+# the model is soft on.
+#
+# Each cue must identify the family by wording no real requirement sentence
+# uses -- "do not meet all", "replace human judgment", "only those selected"
+# -- because a whole sentence is dropped on a match.
+_BOILERPLATE_FAMILY_CUES = tuple(re.compile(pattern, re.I) for pattern in (
+    # Perks and benefits runs. Scrapers flatten these into one long line with
+    # no sentence punctuation, so a company name inside one ("GEI University
+    # (GEIU) with Continuing Education Assistance") reads to the tool
+    # extractor exactly like a capitalised product name.
+    r"\b(?:cell\s+phone|clothing|wellness|fitness|commuter|tuition)\s+(?:stipend|allowance|reimbursement|subsid)",
+    r"\bcontinuing\s+education\s+assistance\b",
+    r"\b(?:tuition|education)\s+reimbursement\b",
+    r"\bhybrid\s+work\s+schedule",
+    r"\bpaid\s+(?:time\s+off|parental\s+leave|vacation|holidays)\b",
+    r"\b401\s?\(?k\)?|\brrsp\b|\bresp\b",
+    r"\b(?:health|medical|dental|vision)\s*(?:,|and|&|/)?\s*(?:dental|vision|medical|insurance|benefits)\b",
+    r"\bemployee\s+assistance\s+program\b",
+    # Export-control and statute recitals. These name laws, not tools, but
+    # "(EAR)" and "8 U.S.C." are shaped exactly like the acronyms the tool
+    # extractor is looking for.
+    r"\bexport\s+(?:control|administration\s+regulations)\b",
+    r"\b(?:itar|ear)\s+(?:regulations|controlled|restrictions)\b",
+    r"\b\d+\s*u\.?\s?s\.?\s?c\.?(?:\s|$)",
+    r"\bprotected\s+individuals?\b",
+    # Equal-opportunity / non-discrimination statements.
+    r"equal\s+(?:employment\s+)?opportunit(?:y|ies)\s+(?:employer|workplace|provider)",
+    r"without\s+regard\s+to\s+(?:age|race|gender|sex|ancestry|citizenship|colou?r|religion|national)",
+    r"\bcommitted\s+to\s+(?:building\s+|fostering\s+|creating\s+)?(?:an?\s+)?(?:diverse|inclusive|equitable)\b",
+    # The standalone diversity statement. Named as a noun phrase it is always
+    # a values blurb, never a duty, and "Diversity & Inclusion is part of our
+    # DNA." is what put DNA on a rendered resume as a claimed tool.
+    r"\bdiversity\s*(?:,\s*equity\s*)?(?:,|&|and)\s*inclusion\b",
+    r"\bwe\s+(?:celebrate|embrace|value|champion)\s+diversity\b",
+    # Accommodation notices.
+    r"accommodat\w*\b[^.!?]{0,140}\b(?:request|selection\s+process|recruitment\s+process|application\s+process|disabilit)",
+    r"\b(?:request|require|need)\w*\s+(?:an?\s+)?accommodation",
+    # "Apply even if you do not tick every box" encouragement.
+    r"\bdo\s*n[o’\']?t\s+meet\s+(?:all|every|100)",
+    r"\b\d{2,3}\s?%\s+of\s+the\s+(?:criteria|qualifications|requirements)",
+    r"\bstudies\s+have\s+shown\s+that\s+(?:many\s+)?(?:applicants|candidates|women|people)",
+    r"\bencourage\s+you\s+to\s+apply\s+(?:even\s+)?if\b",
+    # "Only those selected will be contacted" / thank-you closers.
+    r"\bonly\s+those\s+(?:candidates\s+|applicants\s+)?(?:selected|shortlisted|chosen)\b",
+    r"\bthank\s+all\s+(?:applicants|candidates)\s+for\b",
+    # AI-screening disclosures (new family, spreading since mid-2026).
+    r"\breplace\s+human\s+judg",
+    r"\bhiring\s+decisions\s+(?:are|remain)\b[^.!?]{0,60}\bhumans?\b",
+    r"\b(?:ai|artificial\s+intelligence)\b[^.!?]{0,80}\b(?:screen|assess|evaluat|review)\w*\s+(?:your\s+)?applicat",
+))
+
+
+# The negative lookbehind keeps a dotted acronym in one piece: without it
+# "Protected individuals under 8 U.S.C. apply." split after "U.S.C.", and
+# scrubbing the statute clause left a bare "apply." behind.
+_SENTENCE_BREAK = re.compile(r"(?<![A-Z]\.[A-Z]\.)(?<=[.!?])\s+")
+# Clause openers a boilerplate tail can hide behind inside a flattened run:
+# "... Open source projects Applicants : Qualcomm is an equal opportunity
+# employer."  Cutting from the colon keeps the requirements in front of it.
+_CLAUSE_BREAKS = ".;:\u2022"
+
+
+def _scrub_boilerplate_families(text: str) -> str:
+    """Cut known boilerplate families out, keeping the posting's own text.
+
+    Deletes a whole sentence when the cue is the sentence, and only the tail
+    when the cue sits behind a clause boundary -- the case scrapers create by
+    flattening a requirements list and its closing EEO line into one
+    sentence. A sentence no cue matches is never touched, so a description
+    carrying no boilerplate comes back byte-identical.
+    """
+    cuts: list[tuple[int, int]] = []
+    position = 0
+    breaks = [*_SENTENCE_BREAK.finditer(text), None]
+    for separator in breaks:
+        end = separator.start() if separator is not None else len(text)
+        sentence = text[position:end]
+        found = [
+            match.start()
+            for match in (cue.search(sentence) for cue in _BOILERPLATE_FAMILY_CUES)
+            if match
+        ]
+        if found:
+            first = min(found)
+            boundary = max(sentence.rfind(character, 0, first) for character in _CLAUSE_BREAKS)
+            if boundary < 0:
+                cuts.append((position, end))
+            else:
+                # Take the opener with the tail. A colon or bullet only
+                # introduced the boilerplate ("Applicants :"), so leaving it
+                # behind hangs punctuation off the end of real text; a full
+                # stop ends the clause in front and stays.
+                cut_from = boundary + 1 if sentence[boundary] == "." else boundary
+                while cut_from > 0 and sentence[cut_from - 1].isspace():
+                    cut_from -= 1
+                cuts.append((position + cut_from, end))
+        if separator is None:
+            break
+        position = separator.end()
+    if not cuts:
+        return text
+    kept: list[str] = []
+    cursor = 0
+    for cut_start, cut_end in cuts:
+        kept.append(text[cursor:cut_start])
+        cursor = cut_end
+    kept.append(text[cursor:])
+    # Only reached when something was removed: the separators on both sides
+    # of a deleted sentence would otherwise leave a double space behind.
+    return re.sub(r"[ \t]{2,}", " ", "".join(kept)).strip()
+
+def strip_listing_plumbing(text: str) -> str:
+    """Remove scrape artifacts, then let the fine-tuned MiniLM judge content."""
+    text = URL_IN_TEXT_PATTERN.sub(" ", "\n".join(
+        line for line in text.splitlines()
+        if not re.match(r"\s*(?:Source site|Posting URL|Apply URL)\s*:", line, re.I)
+    ))
+    text = _ATS_FOOTER.sub(" ", text)
+    text = _BOARD_META_FOOTER.sub(" ", text)
+    # Boilerplate removal used to live only in _extract_jd_tools, so it
+    # protected the TOOL LIST and nothing else: the prompt the model reads to
+    # write bullets still carried every EEO, perks and accommodation sentence.
+    # Doing it here covers both callers.
+    #
+    # It does NOT buy the excerpt more requirement text, which is the obvious
+    # thing to assume: measured over 200 postings, excerpts went 3457 -> 3405
+    # chars and requirement segments 4.92 -> 4.91, with 7 postings gaining and
+    # 7 losing. Most descriptions already fit under the excerpt budget, so
+    # freeing space adds nothing. The benefit is less noise in the prompt, not
+    # more signal (2026-09-16).
+    # Boilerplate removal used to live only in _extract_jd_tools, so it
+    # protected the TOOL LIST and nothing else: the prompt the model reads to
+    # write bullets still carried every EEO, perks and accommodation sentence,
+    # and those sentences also competed for the description excerpt's character
+    # budget against the requirement text the tailoring actually needs. Doing it
+    # here covers both callers.
+    # Contact footers: "ON L5L 0B9" put "L5L" on a resume as a tool.
+    text = re.sub(r"\b[A-Z]\d[A-Z] ?\d[A-Z]\d\b|\S+@\S+\.\w+", " ", text).strip()
+    text = _scrub_boilerplate_families(text)
+    return retain_resume_relevant_text(text)
+
+
 def excerpt_job_description(
     description: str, limit: int = JOB_DESCRIPTION_EXCERPT_CHARS
 ) -> str:
@@ -997,6 +1467,7 @@ def excerpt_job_description(
     same budget, spend ~55% on the head and the rest on requirement-shaped
     sentences salvaged from the truncated portion.
     """
+    description = strip_listing_plumbing(description)
     if len(description) <= limit:
         return description
 
@@ -1079,6 +1550,122 @@ _KNOWN_TECH_TERMS = frozenset({
 })
 
 
+# The counterpart to _KNOWN_TECH_TERMS for every field that is not software.
+# Same job, same matching rules, same reason it has to exist: a single
+# capitalised word ("Epic", "Westlaw", "Creo", "Xero", "Cerner") carries no
+# shape signal, so the extractor can only know it by name. Kept as a separate
+# set rather than merged into _KNOWN_TECH_TERMS so the existing set keeps
+# meaning "software/IT" for the emphasis paths that reference it, and so a
+# test asserting on either one stays readable.
+_KNOWN_DOMAIN_TERMS = frozenset({
+    # healthcare / nursing / allied health
+    "epic systems", "cerner", "meditech", "allscripts", "athenahealth",
+    "nextgen healthcare", "pointclickcare", "emr", "ehr", "pacs", "his",
+    "cpoe", "icd-10", "cpt", "snomed", "hl7", "fhir", "hipaa", "phipa",
+    "acls", "bls", "pals", "nrp", "cpr", "phlebotomy",
+    # accounting / finance / insurance
+    "quickbooks", "xero", "sage", "freshbooks", "myob", "great plains",
+    "yardi", "appfolio", "bloomberg terminal", "capital iq", "factset",
+    "morningstar direct", "gaap", "ifrs", "asc 606", "sox", "us gaap",
+    "cpa", "cfa", "cma", "cia", "series 7", "series 63", "frm",
+    # legal / compliance / policy
+    "westlaw", "lexisnexis", "relativity", "clio", "practicepanther", "ironclad", "docusign",
+    "gdpr", "ccpa", "pipeda", "foia",
+    # mechanical / civil / manufacturing / trades
+    "creo", "catia", "nx", "inventor", "fusion 360", "onshape", "abaqus",
+    "ansys", "comsol", "star-ccm+", "ls-dyna", "hypermesh", "nastran",
+    "revit", "civil 3d", "staad", "sap2000", "etabs", "bluebeam",
+    "primavera", "procore", "bim 360", "mastercam", "gd&t", "asme y14.5",
+    "iso 9001", "as9100", "iatf 16949", "nfpa", "asme", "astm", "cwb",
+    "gmp", "haccp", "osha", "whmis", "fmea", "spc",
+    "cnc", "plc", "scada", "hmi", "allen-bradley", "siemens tia",
+    # electrical / computer engineering
+    #
+    # The widest block on purpose: ECE is this profile's own field, and it is
+    # the one where the shape pass helps least. Half of ECE tooling is a plain
+    # capitalised word with no interior capital, no digit and no dot —
+    # Altium, Vivado, Quartus, Keil, Xilinx, Arduino — so shape alone returns
+    # nothing for a whole posting. Names that DO carry shape (STM32, KiCad,
+    # LTspice, ModelSim, IPC-A-610, I2C, FPGA) are deliberately left out; the
+    # shape pass already takes them and a duplicate entry earns nothing.
+    #
+    # "verilog" and "vhdl" also appear in _BOLDWORTHY_LOWERCASE_TOOLS. That is
+    # intentional, not a duplicate to clean up: the two sets answer different
+    # questions (may this be BOLDED vs may this be INJECTED), and the comment
+    # on that set says it must only ever decide emphasis.
+    "verilog", "vhdl", "systemverilog", "altium", "vivado", "quartus",
+    "multisim", "proteus", "allegro", "easyeda", "orcad", "xilinx",
+    "altera", "zynq", "synopsys", "questasim", "pspice", "hfss",
+    "keil", "segger", "platformio", "mbed", "arduino", "beaglebone",
+    "freertos", "zephyr", "threadx", "vxworks", "autosar", "yocto",
+    "buildroot", "codesys", "rockwell", "profibus", "ethercat", "modbus",
+    "zigbee", "lora", "etap", "pscad", "powerworld", "digsilent",
+    "can bus", "misra c", "iec 61508", "iso 26262", "do-178c", "ul 508a",
+    "ipc-a-610", "ipc-2221", "rohs", "fe exam",
+    "cst", "iar", "jetson", "mipi", "nucleo", "virtuoso",
+    # education / social services
+    "powerschool", "blackboard", "d2l", "brightspace", "moodle", "schoology",
+    "google classroom", "clever", "iep", "ipp",
+    # marketing / sales / creative
+    "hubspot", "marketo", "pardot", "mailchimp", "klaviyo", "hootsuite",
+    "sprout social", "google analytics", "ga4", "google ads", "meta ads",
+    "semrush", "ahrefs", "screaming frog", "shopify", "woocommerce",
+    "magento", "contentful", "wordpress", "webflow", "indesign",
+    "premiere pro", "final cut", "davinci resolve", "canva",
+    # HR / recruiting / operations
+    "greenhouse ats", "lever ats", "icims", "taleo", "successfactors",
+    "bamboo hr", "ceridian", "dayforce", "adp", "ukg", "kronos",
+    "shrm-cp", "shrm-scp", "cphr", "phr", "sphr", "cpp",
+    # supply chain / logistics / retail / hospitality
+    "wms", "tms", "erp", "mrp", "epicor", "infor", "jd edwards",
+    "manhattan associates", "blue yonder", "coupa", "ariba",
+    "opera pms", "micros", "toast pos", "square pos", "lightspeed",
+    "incoterms", "cdl", "iso 28000",
+    # science / lab / environmental
+    "lims", "elisa", "pcr", "qpcr", "hplc", "gc-ms", "lc-ms", "sem",
+    "xrd", "ftir", "glp", "iso 17025",
+    "spss", "stata", "sas", "prism", "graphpad",
+    # public sector / real estate / general credentials
+    "wcag", "aoda", "ada compliance", "pmp", "capm", "prince2 practitioner",
+    "p.eng", "eit", "leed", "rics", "mls", "cmhc",
+})
+
+
+# Entries above that are also ordinary English in posting prose, so a bare
+# match is not evidence the listing names the product. Same failure the
+# "Spring 2027" -> Spring-the-framework and "engineering backbone" ->
+# Backbone.js injections came from.
+#
+# Applied ONLY to JD injection, deliberately NOT merged into _SKIP_JD_INJECT:
+# that set is also consulted by `_named_in_jd`, which ranks the candidate's OWN
+# skills against the posting, and the two ask different questions. Injection
+# asks "may I claim this tool?" — ambiguity should block it. Skills ranking
+# asks "the candidate HAS this; does the posting want it?" — the item is
+# already known to be real, so ambiguity is far less dangerous. Merging the
+# two silently demoted NX, Inventor, Canva and ERP out of the top skills tier
+# for profiles that genuinely list them, which is a regression against HEAD
+# for every mechanical, design and operations profile.
+_DOMAIN_AMBIGUOUS = frozenset({
+    "nx", "sem", "his", "sage", "prism", "clever", "inventor", "triage",
+    "asme", "square pos", "canva", "erp", "cpt",
+    # Architecture concepts, not tools anyone "has". The original author had
+    # already put "rest" in _SKIP_JD_INJECT for exactly this reason; these are
+    # the same class and the shape pass reaches them because they are short
+    # all-caps tokens.
+    #
+    # Measured cost of leaving them in: an Electrical Engineering listing that
+    # names NO tools at all ("circuit design, firmware, audio capture, Wi-Fi
+    # connectivity, integration with a live backend API") yielded exactly one
+    # term — API — and injecting it pushed the Skills line to "API, FastAPI"
+    # in place of the candidate's real Altium and KiCad. HEAD extracted
+    # nothing there and was BETTER for it: on a listing with no tools, adding
+    # none is the correct answer.
+    "api", "apis", "sdk", "ide", "gui", "cli", "crud", "mvc", "oop",
+    "saas", "paas", "iaas", "b2b", "b2c", "kpi", "kpis", "roi", "sla",
+    "sop", "sops", "ux", "ui", "http", "https", "url",
+})
+
+
 _SKIP_JD_INJECT = frozenset({
     "lean", "six sigma", "waterfall",
     "itil", "cobit", "prince2", "pmp",
@@ -1099,6 +1686,91 @@ _SKIP_JD_INJECT = frozenset({
     # dominates ("the backbone of X").
     "backbone",
 })
+
+
+# Things a posting names that are shaped exactly like tools and are not skills
+# at all. Kept SEPARATE from _SKIP_JD_INJECT, which lists specific word/tool
+# collisions ("spring", "go"): these are whole CATEGORIES of posting furniture,
+# so the test below is structural and keeps working on postings nobody has seen
+# yet. Measured over 1,281 freshly harvested Discord listings (2026-09-16),
+# today's extractor offers every one of these to the Skills injector and to the
+# bullet bolder: "Nice-to-Have" from 30 postings, R&D 75, PhD 46, LinkedIn 39,
+# YouTube 38, P&WC 30, BLDG 29.
+#
+# This gate is about whether a term NAMES A SKILL, not about whether the
+# candidate has it — so it applies in every mode, strong-aggressive included.
+# That mode may claim skills the candidate does not own; a section heading is
+# not a claim it could ever have meant to make.
+_NON_SKILL_TERMS = frozenset({
+    # Where the job was posted, or how you apply — never a tool the role uses.
+    # Blocking these costs a genuine ATS administrator nothing: this gate only
+    # filters what the POSTING may offer for injection, never what a candidate
+    # already lists, so an owned "Taleo" is untouched.
+    "linkedin", "youtube", "facebook", "twitter", "instagram", "glassdoor",
+    "indeed", "ziprecruiter", "monster", "jazzhr", "greenhouse", "lever",
+    "workable", "icims", "taleo", "myworkdayjobs", "smartrecruiters",
+    "candidateexperience", "tae",
+    # Departments and org units, not technologies.
+    "r&d", "hr", "hq", "bldg", "ehs", "csr",
+})
+
+# Job-description section labels. "Nice-to-Have" is the clearest case: it is a
+# HEADING introducing a list of tools, and the extractor was reading the
+# heading itself as one of them.
+_JD_SECTION_LABEL = re.compile(
+    # The whole MoSCoW vocabulary, not just the three forms seen in one sample:
+    # "Should-Have" is the same heading doing the same job.
+    r"^(?:nice|must|should|could|good|won'?t)[- ]to[- ]haves?$"
+    r"|^(?:nice|must|should|could|won'?t)[- ]haves?$"
+    r"|^(?:key |core |main )?(?:requirement|qualification|responsibilit|"
+    r"duti|accountabilit|competenc|deliverable)\w*$"
+    r"|^(?:preferred|required|desired|essential|additional|bonus|asset)s?$"
+    r"|^what (?:you|we)\b|^about (?:us|the|you)\b|^who you are$|^the role$",
+    re.IGNORECASE,
+)
+
+# Location metadata written inline rather than as a "Location:" field, which the
+# extractor's header handling already suppresses. A Bayshore HealthCare posting
+# ended "Primary Location ON-Markham" and "ON-Markham" was rendered on a resume
+# as a technical tool, next to Docker (2026-09-16). The shape is a province or
+# state code joined to a place name. The PREFIX is checked against real
+# province/state codes rather than "any two capitals": a shape rule alone also
+# blocked "PS-Vita", and the file's own CD-ROM/MS-DOS principle says a
+# product must not be collateral damage.
+_PROVINCE_STATE_CODES = frozenset("""
+AB BC MB NB NL NS NT NU ON PE QC SK YT
+AL AK AZ AR CA CO CT DE FL GA HI ID IL IN IA KS KY LA ME MD MA MI MN MS MO
+MT NE NV NH NJ NM NY NC ND OH OK OR PA RI SC SD TN TX UT VT VA WA WV WI WY DC
+""".split())
+_LOCATION_TAG = re.compile(r"^([A-Z]{2})-([A-Z][a-z][A-Za-z.'-]*)$")
+
+
+def _is_location_tag(core: str) -> bool:
+    match = _LOCATION_TAG.match(core)
+    return bool(match) and match.group(1) in _PROVINCE_STATE_CODES
+
+
+def names_a_skill(term: str) -> bool:
+    """Whether `term` is the kind of thing that can sit on a Skills line.
+
+    A truth test about the TERM, not about the candidate and not about the
+    posting: ownership is decided separately (and differently per mode). Used
+    to keep posting furniture out of both the Skills section and the bullet
+    bolder in every mode.
+    """
+    core = term.strip().strip(".,;:()[]{}'\"/-").strip()
+    if not core:
+        return False
+    # _JD_CREDENTIALS is the existing home for "real, but not a tool"; it was
+    # only ever consulted on the curated pass, which is how "PhD" reached
+    # Skills through the shape pass.
+    if core.lower() in _NON_SKILL_TERMS or core.lower() in _JD_CREDENTIALS:
+        return False
+    if _JD_SECTION_LABEL.match(core):
+        return False
+    if _is_location_tag(core):
+        return False
+    return True
 
 
 def _courses_from_tail(tail: str) -> list[str]:
@@ -1126,14 +1798,216 @@ def _courses_from_tail(tail: str) -> list[str]:
     return []
 
 
+# Tokens shaped like a product/standard/credential name rather than prose.
+# Deliberately STRICTER than _word_names_a_tool, which ends on "any capitalised
+# word": that is right when judging a phrase the model already chose to bold
+# inside a bullet, and catastrophic when sweeping a whole job posting, where
+# "Toronto", "Responsibilities" and "Bachelor" are all capitalised. Only the
+# four shapes below survive, and each one is field-neutral by construction:
+#   all-caps acronym  PACS, GAAP, ERP, CAD, IEP, ACLS, DFM
+#   digits/&/+/#      ISO 9001, GD&T, Y14.5, AS9100, C++
+#   interior dot      Node.js, .NET
+#   interior capital  QuickBooks, LexisNexis, PowerSchool, LabVIEW, CATIA
+_JD_NAME_TOKEN = re.compile(r"[A-Za-z][A-Za-z0-9.+&#/-]*")
+
+# Latin abbreviations and academic degrees are dot-shaped, so the dotted-name
+# branch below used to take them. Observed in a real build: "e.g" bolded into
+# a sentence ("uncovering critical \textbf{e.g.} patterns") and both "e.g" and
+# "Ph.D" listed in the Skills section as tools the candidate has.
+_JD_ABBREVIATIONS = frozenset({
+    "i.e", "e.g", "etc", "vs", "approx", "no.", "dept", "inc", "ltd", "llc", "llp", "ulc", "gmbh",
+    "ph.d", "m.sc", "b.sc", "m.eng", "b.eng", "m.a", "b.a", "u.s", "u.k",
+})
+
+# Compensation and benefits acronyms. Every posting has a perks section, none
+# of it is a skill, and the shape pass cannot tell "RRSP" from "PACS" — both
+# are bare all-caps. Read off a rendered PDF: an IT listing's benefits block
+# put "RRSP", "EFAP", "Work-Life" and "Well-Being" on the candidate's Skills
+# line as tools they claim to have. Canadian-heavy because this bot's channels
+# are, with the common US equivalents alongside.
+_JD_BENEFITS_TERMS = frozenset({
+    "rrsp", "tfsa", "dpsp", "resp", "efap", "eap", "espp", "pto", "ltd",
+    "std", "rsp", "401k", "hsa", "fsa", "cpp", "ei", "wsib", "lti", "rsu",
+    "pension", "benefits", "perks", "vacation", "wellness",
+    "hoopp", "hmo", "ppo", "roth", "omers", "healthcare spending account",
+    # Equal-opportunity and accommodation boilerplate. Every posting carries a
+    # paragraph of it, none of it is a skill, and it is all bare all-caps.
+    "eeo", "vevraa", "ofccp", "adaaa", "lgbtq", "bipoc",
+    # Corporate/financial boilerplate that reads as an acronym but names no
+    # capability: "reporting to the CEO", "USD 60,000", "3.5 GPA".
+    "ceo", "cfo", "coo", "cto", "usd", "cad$", "gpa", "arr", "mrr", "ebitda",
+})
+
+# Credentials are never INJECTED, only ever recognised.
+#
+# A tool can be claimed plausibly — a deployment bullet naming Docker is
+# unremarkable. A credential cannot: you either hold it or you do not, and
+# writing one onto a resume that lacks it is a lie rather than a stretch. The
+# recruiter review found RPN, IEN, CNO and EIT injected onto a computer
+# engineering student's bullets from a nursing and an engineering posting,
+# which is claiming a nursing licence and a professional designation.
+#
+# These stay in _KNOWN_DOMAIN_TERMS on purpose: recognising "CPA" in a listing
+# still matters for ranking a candidate who genuinely HAS it. Only the
+# injection path is blocked.
+_JD_CREDENTIALS = frozenset({
+    "rn", "rpn", "lpn", "ien", "cno", "npn", "bls", "acls", "pals", "nrp",
+    "cpa", "cfa", "cma", "cia", "frm", "series 7", "series 63", "mba",
+    "p.eng", "eit", "peo", "pmp", "capm", "prince2 practitioner", "itil",
+    "shrm-cp", "shrm-scp", "cphr", "phr", "sphr", "cdl", "fe exam",
+    "comptia", "ccna", "ccnp", "ccie", "leed", "rics", "six sigma",
+    # Degrees. Real credentials, but they belong to Education — a Skills line
+    # reading "PhD, Python" is a category error, and pass 2's shape rules read
+    # "PhD" as a product name (46 of 1,281 harvested postings, 2026-09-16).
+    "phd", "ph.d", "msc", "m.sc", "bsc", "b.sc", "beng", "b.eng", "masc",
+    "bs", "ba", "ms", "meng", "m.eng",
+})
+
+# "NLP-based", "Detail-Oriented", "Purpose-Driven", "Performance-Based": the
+# posting describing the work or the candidate, never naming a product. Any
+# lowercase participle tail too ("AI-powered" was bolded six times as a tool).
+_JD_ADJECTIVE_TAIL = re.compile(
+    r"-(?:based|oriented|driven|focused|facing|related|level|scale|friendly|"
+    r"ready|centric|minded|savvy|specific|wide|first|paced|solving|making|"
+    r"class|grade|style|type|like|capable|enabled|agnostic|(?-i:[a-z]+(?:ed|ing)))$",
+    re.IGNORECASE,
+)
+
+# Title-Case-Hyphenated prose compounds. A posting capitalises these because
+# they sit in a heading or a bullet, not because they name a product:
+# "End-User", "Work-Life", "Well-Being", "Multi-Factor", "Cross-Functional".
+# Found by reading a rendered PDF, not by any metric — an IT listing's BENEFITS
+# section put "Work-Life", "Well-Being", "RRSP" and "EFAP" on the candidate's
+# Skills line as tools they claim to have, and the extra items pushed the
+# resume onto a second page.
+#
+# Real hyphenated product names survive because pass 1 runs first and the
+# curated lists hold them ("Allen-Bradley", "IPC-A-610", "GC-MS"); shape alone
+# was never a safe way to tell "Allen-Bradley" from "Work-Life".
+_JD_TITLECASE_COMPOUND = re.compile(r"^[A-Z][a-z]+(?:-[A-Z][a-z]+)+$")
+
+
+def _jd_token_names_a_tool(token: str) -> str | None:
+    """The cleaned token when its SHAPE names something, else None."""
+    core = token.strip(".,;:()[]{}'\"/-")
+    if len(core) < 2:
+        return None
+    lowered = core.lower()
+    if (
+        lowered in _LISTING_STOPWORDS
+        or lowered in _LISTING_CALENDAR_WORDS
+        or lowered in _GENERIC_BOLD_WORDS
+    ):
+        return None
+    if (
+        lowered in _JD_ABBREVIATIONS
+        or lowered in _JD_BENEFITS_TERMS
+        or lowered in _JD_CREDENTIALS
+    ):
+        return None
+    if _JD_ADJECTIVE_TAIL.search(core):
+        return None
+    if _JD_TITLECASE_COMPOUND.match(core):
+        return None
+    # Posting plumbing: job-key hex ids, "Ref#" labels and bare domains. A
+    # bare "#" also broke the PDF compile once it reached Skills (2026-09-15).
+    if "#" in core or re.fullmatch(r"[0-9a-f]{8,}", lowered):
+        return None
+    if re.search(r"\.(?:com|ca|org|net|io|dev|ai)$", lowered):
+        return None
+    # Slash compounds are handled by the caller, which splits them and asks
+    # about each half. Rejecting them here would lose both halves whenever a
+    # posting only ever writes the pair — "EMC/EMI considerations" and
+    # "SCADA/HMI" name four real things between them and mention none of them
+    # alone. The compounds that are genuinely one term (CI/CD, GC-MS) are
+    # curated list entries, so pass 1 has already taken them.
+    if "/" in core:
+        return None
+    # Roman numerals are seniority tags, not acronyms: "Engineer III",
+    # "Analyst IV" and "Level II" are all over real postings, and "IV" reaching
+    # a nursing bullet as a claimed skill is the same class of error as
+    # "Spring" reaching one as a framework.
+    if re.fullmatch(r"[IVXLC]{1,5}", core):
+        return None
+    # Three letters minimum. Two-letter all-caps tokens in a posting are
+    # overwhelmingly the field or the department rather than a tool — EE, CS,
+    # IT, HR, PM, QA — and "EE Co-op" offering \textbf{EE} back as a claimable
+    # skill is noise in the injection budget. Everything worth having is
+    # three or more: PCB, RTL, FEA, EMC, PLC, HMI, CAD, SQL, API.
+    #
+    # This rejects rather than falling through, because the interior-capital
+    # test below would otherwise take them anyway: "EE"[1:] is "E", which is
+    # not equal to "e", so every two-letter all-caps token reads as a name
+    # there. A length gate alone was silently doing nothing.
+    if core.isalpha() and core.isupper():
+        return core if 3 <= len(core) <= 6 else None
+    if re.search(r"[0-9#+&]", core) and re.search(r"[A-Za-z]{2}", core):
+        return core
+    if re.search(r"\.[A-Za-z0-9]", core):
+        return core
+    if core[1:] != core[1:].lower():
+        # An interior capital says "product name" only when the token also
+        # STARTS with one: LexisNexis, PowerSchool, QuickBooks, KiCad, PyTorch,
+        # LTspice, ModelSim. A lowercase-initial interior capital is almost
+        # always two words fused by a scrape. Real example from a live posting:
+        # "pursuing a long-term" + "Interest in testing" arrived as
+        # "long‑terInterest", and "terInterest" was rendered into the Skills
+        # line as a tool. The rare genuine lowercase-initial names (iOS, macOS,
+        # eBay) are curated, so pass 1 still takes them.
+        return core if core[0].isupper() else None
+    return None
+
+
 def _extract_jd_tools(description: str, skill_anchors: tuple[str, ...]) -> list[str]:
+    """Named tools/systems/standards this listing asks for, in ANY field.
+
+    Two passes, in this order on purpose:
+
+    1. Curated exact terms. `_KNOWN_TECH_TERMS` is precise but software-only,
+       and `_KNOWN_DOMAIN_TERMS` is its counterpart for every other field —
+       both are needed because a single capitalised word ("Epic", "Westlaw",
+       "Creo", "Xero") carries no shape signal at all and can only be known
+       by name.
+    2. Shape. This is what makes the function field-neutral without a list
+       long enough to cover every profession: "QuickBooks", "LexisNexis",
+       "PACS", "GD&T", "ISO 9001" and "PowerSchool" are all recognisable as
+       names from their spelling alone.
+
+    Measured before this change (2026-09-07), on one representative posting
+    per field, `_extract_jd_tools` returned: software 5 terms, accounting 2,
+    and nursing / legal / mechanical / teaching ZERO — so aggressive and
+    strong-aggressive mode lost their entire keyword-injection mechanism
+    outside software, silently. After: 8, 8, 6, 10, 5 and 6 respectively.
+
+    Pass 1 runs first and is unchanged, so every term a software posting
+    already produced is still produced, still ahead of anything new; pass 2
+    only ever appends (that same software posting gains "PostgreSQL", which
+    no list happened to contain).
+    """
+    # The employer names itself in its EEO line ("LDC is an equal opportunity
+    # employer") even when the scrape has no Company field; read it first.
+    employer_words = {word.lower() for match in _EEO_EMPLOYER.finditer(description) for word in match.group(1).split()}
+    description = strip_listing_plumbing(description)
     anchor_lower = {a.lower() for a in skill_anchors}
     seen: set[str] = set()
     tools: list[str] = []
-    for term in sorted(_KNOWN_TECH_TERMS, key=len, reverse=True):
+    for term in sorted(_KNOWN_TECH_TERMS | _KNOWN_DOMAIN_TERMS, key=len, reverse=True):
         if term in anchor_lower or len(term) < 3:
             continue
-        if term in _SKIP_JD_INJECT:
+        if (
+            term in _SKIP_JD_INJECT
+            or term in _DOMAIN_AMBIGUOUS
+            or term in _JD_CREDENTIALS
+        ):
+            continue
+        # Pass 1 is the CURATED pass, which made it look like it could not
+        # produce furniture — but _KNOWN_DOMAIN_TERMS carries real ATS products
+        # ("iCIMS", "Taleo") for the recruiting-ops field, so a posting saying
+        # "apply through iCIMS" offered iCIMS as a tool to every candidate.
+        # Gating only pass 2 left this open, and pass 1 runs FIRST and feeds
+        # every downstream consumer (Skills injection, bullet bolding, and the
+        # LLM prompt's sanctioned-injection list).
+        if not names_a_skill(term):
             continue
         pat = re.compile(r"(?<![a-zA-Z])" + re.escape(term) + r"(?![a-zA-Z])", re.IGNORECASE)
         m = pat.search(description)
@@ -1144,6 +2018,95 @@ def _extract_jd_tools(description: str, skill_anchors: tuple[str, ...]) -> list[
         seen.add(term)
         original = m.group(0)
         tools.append(original)
+
+    # Company, location and TITLE are posting metadata, not tools. The title
+    # is employer + role ("2027 Winter - ECCO, Data Scientist Intern"), and any
+    # tool it names also appears in the body — without suppressing it the
+    # employer's own name comes back as a skill to claim, and did: bullets
+    # rendered "supporting ECCO initiatives" and "Elk drilling logs".
+    suppressed: set[str] = set(employer_words)
+    body_lines: list[str] = []
+    for line, header in _listing_lines(description):
+        if header:
+            field, value = header.group(1).lower(), header.group(2)
+            if field in {"company", "location", "title"}:
+                suppressed.update(re.findall(r"[A-Za-z][A-Za-z0-9.+#-]*", value.lower()))
+            else:
+                body_lines.append(value)
+            continue
+        body_lines.append(URL_IN_TEXT_PATTERN.sub(" ", line))
+
+    text = "\n".join(body_lines)
+    # An all-caps token whose lowercase form is also used as an ordinary word
+    # elsewhere in the same posting is that word, shouted ("NOTICE", "RISK").
+    prose_words = set(re.findall(r"(?<![A-Za-z])[a-z][a-z]{2,}(?![A-Za-z])", text))
+    matches = list(_JD_NAME_TOKEN.finditer(text))
+    # Test the CLEANED token: _JD_NAME_TOKEN swallows trailing punctuation, so
+    # a sentence-final "PLAZA." failed the all-caps test and broke the run it
+    # belonged to — leaving "ROYAL BANK" as a harmless-looking pair of two.
+    is_upper = [
+        # "CO-OP" is shouted too; rejecting it split "YOUR NEXT CO-OP
+        # PLACEMENT" into runs too short to read as a heading, and NEXT
+        # reached Skills as a tool (2026-09-15).
+        bool(re.fullmatch(r"[A-Z]{2,}(?:[-&][A-Z]+)*", m.group(0).strip(".,;:()[]{}'\"/-")))
+        for m in matches
+    ]
+
+    def _space_joined(a: int, b: int) -> bool:
+        # A bare ampersand keeps a heading running ("CHIEF LEGAL & ADMIN
+        # OFFICE GRP" is five words, not two then three) — headings use "&",
+        # tool lists use commas and slashes. "R&D" and "AT&T" are unaffected:
+        # _JD_NAME_TOKEN includes "&", so they are single tokens, never a gap.
+        gap = text[matches[a].end():matches[b].start()].strip()
+        return is_upper[a] and is_upper[b] and gap in ("", "&")
+
+    def _in_shouted_heading(i: int) -> bool:
+        """A run of 3+ space-joined all-caps words is a heading, not tools.
+
+        The GAP is what separates a heading from a list: "HTML, CSS" and
+        "RDS / SQS" are comma- and slash-joined lists of real tools, while
+        "CHIEF LEGAL ADMIN OFFICE GRP" and "ROYAL BANK PLAZA" are shouted
+        headings. Keying on adjacency alone ate HTML, CSS, LAN, WAN, RDS,
+        SQS, GIS, ESRI and RFIC; requiring a run of 3 rather than 2 keeps
+        two-word tool names like "ESRI GIS".
+        """
+        if not is_upper[i]:
+            return False
+        low = high = i
+        while low > 0 and _space_joined(low - 1, low):
+            low -= 1
+        while high + 1 < len(matches) and _space_joined(high, high + 1):
+            high += 1
+        return (high - low + 1) >= 3
+
+    for i, match in enumerate(matches):
+        raw_token = match.group(0)
+        # "EMC/EMI", "SCADA/HMI", "BLS/ACLS": ask about each half, so a pair
+        # the posting never writes out separately still yields both names.
+        for token in (raw_token.split("/") if "/" in raw_token else [raw_token]):
+            core = _jd_token_names_a_tool(token)
+            if core is None:
+                continue
+            lowered = core.lower()
+            if lowered in seen or f".{lowered}" in seen or lowered in anchor_lower or lowered in suppressed:
+                continue
+            if lowered in _SKIP_JD_INJECT or lowered in _DOMAIN_AMBIGUOUS:
+                continue
+            if not names_a_skill(core):
+                continue
+            if _in_shouted_heading(i) or (is_upper[i] and lowered in prose_words):
+                continue
+            # A shaped token already carried by a multi-word term pass 1
+            # matched is the same claim twice: "ASME Y14.5" after "ASME Y14.5"
+            # spends two of the model's injection slots on one standard.
+            if any(
+                re.search(rf"(?<![a-z0-9]){re.escape(lowered)}(?![a-z0-9])", prior)
+                for prior in seen
+                if " " in prior
+            ):
+                continue
+            seen.add(lowered)
+            tools.append(core)
     return tools
 
 
@@ -1187,6 +2150,8 @@ def build_structured_prompt(
     extra_guidance: str = "",
     user_directive: str = "",
 ) -> str:
+    job_description = strip_listing_plumbing(job_description)
+    job_highlights = [line for line in map(strip_listing_plumbing, job_highlights) if line]
     highlight_lines = "\n".join(f"- {line}" for line in job_highlights[:10]) or "- (none parsed)"
 
     # Read every render_config field through the aggressive-mode scaler so the
@@ -1197,14 +2162,14 @@ def build_structured_prompt(
     scope = render_config.rewrite_scope
     if scope == "selection":
         rewrite_scope_note = (
-            "16. THIS PROFILE RENDERS ALL BULLET TEXT CANONICALLY: your 'bullets' values\n"
+            "14. THIS PROFILE RENDERS ALL BULLET TEXT CANONICALLY: your 'bullets' values\n"
             "    are ignored, so return an empty object for 'bullets' and spend your\n"
             "    effort on ranking, bullet_order, weak_bullets, exclude, and keywords\n"
             "    instead.\n"
         )
     elif scope == "limited":
         rewrite_scope_note = (
-            f"16. REWRITE BUDGET: only the first {render_config.limited_rewrite_bullets}\n"
+            f"14. REWRITE BUDGET: only the first {render_config.limited_rewrite_bullets}\n"
             "    bullets of the final document use your rewrites — everything after\n"
             "    renders canonically. Concentrate your best rewrites in the entries you\n"
             "    rank most relevant; skip rewriting bullets that will fall outside the\n"
@@ -1248,8 +2213,15 @@ def build_structured_prompt(
                 if tag in catalog.baseinfo_blocks
             ]
             background = "\n".join(dict.fromkeys(background_parts))
-            if background:
-                indented = "\n".join(f"    {line}" for line in background.splitlines())
+            scope_menu = _entry_scope_menu(entry, background)
+            # Scope lines appear once, in their own menu below; bare "Notes:" is noise.
+            shown = [
+                line for line in background.splitlines()
+                if line.strip().lower() != "notes:"
+                and not any(line.strip().endswith(item) for item in scope_menu)
+            ]
+            if shown:
+                indented = "\n".join(f"    {line}" for line in shown)
                 block += f"\n  verified background (TRUE facts — usable in any of this entry's bullets):\n{indented}"
             grounding = f"{' '.join(entry.bullets)} {entry.header} {background}"
             verified_tools = [
@@ -1271,6 +2243,12 @@ def build_structured_prompt(
                         "also safe to name/bold in its bullets):\n"
                         f"    {', '.join(verified_tools)}"
                     )
+            if scope_menu:
+                block += (
+                    "\n  scope on offer (the scale this work ran at — put one in a\n"
+                    "  bullet's SITUATION; it is the STAR part most often missing):\n"
+                    + "\n".join(f"    - {item}" for item in scope_menu)
+                )
             metric_menu = _entry_metric_menu(entry, background)
             if metric_menu:
                 block += (
@@ -1320,8 +2298,16 @@ def build_structured_prompt(
             jd_tools_block = (
                 f"\n<jd_keywords_to_inject>\n"
                 f"ALL of these JD tools MUST appear in your bullets, wrapped in\n"
-                f"\\textbf{{}}. Distribute them across entries so every bullet has\n"
-                f"3-5 bolded terms. The Skills section is rewritten automatically.\n"
+                f"\\textbf{{}}, with 1-3 bolded terms in a bullet. Spread them: no\n"
+                f"term may be bolded in more than {MAX_BOLD_TERM_BULLETS} bullets. Past\n"
+                f"that, the extra bullets are REPLACED with the candidate's own text,\n"
+                f"so a term repeated down the page costs you the bullets it is in.\n"
+                f"A bullet with no bolded term beats a fifth repeat of one.\n"
+                f"The Skills section is rewritten automatically.\n"
+                f"ONE exception: this list is extracted, not curated, so a\n"
+                f"department name, job code or abbreviation can slip in. Drop an\n"
+                f"entry that is not a tool, system, standard or credential — never\n"
+                f"bold 'e.g' or a company name. Everything that IS one, place.\n"
                 f"{tool_list}\n"
                 f"</jd_keywords_to_inject>\n"
             )
@@ -1340,7 +2326,8 @@ def build_structured_prompt(
             "  5. Bullets without JD keywords will be scrapped — make every one count.\n\n"
             "KEYWORD BOLDING RULES:\n"
             "  - Bold every JD technology, tool, platform, language, framework.\n"
-            "  - Aim for 3-5 bolded terms per bullet.\n"
+            "  - Aim for 1-3 bolded terms per bullet — five bolded names in one\n"
+            "    sentence reads as a parts list on the rendered page.\n"
             "  - Each bolded keyword MUST also appear in the Skills section.\n\n"
             "QUALITY (survive a recruiter's 6-second skim):\n"
             "  - Each bullet: PAST-TENSE action verb → specific technical work →\n"
@@ -1353,6 +2340,22 @@ def build_structured_prompt(
             "  - Employers, titles, and dates are FIXED — never alter header content.\n"
             "  - No keyword stuffing — each term in a grammatically natural clause.\n"
             "  - Match the JD's tone: if enterprise, write enterprise; if startup, lean.\n\n"
+            "COHERENCE IS MANDATORY — fabrication is not licence to be absurd.\n"
+            "This mode invents the WORK; it does not invent a different person or a\n"
+            "different project. Every bullet must still be plausible for the entry it\n"
+            "sits under, and the page must read as ONE person's career:\n"
+            "  - The entry stays what it is. A student rocketry club does not run\n"
+            "    \\textbf{VPN} tunnels; a mobile robot is not tested on \\textbf{Hyper-V};\n"
+            "    a course project does not deploy \\textbf{Kubernetes}. Invent work the\n"
+            "    entry could credibly have contained, not work from another industry.\n"
+            "  - Scope stays student/intern-sized. Invented figures are believable at\n"
+            "    that scale — never company-wide claims, never '10x', never '$2M'.\n"
+            "  - No equipment, certification, clearance or facility a student would\n"
+            "    have no access to.\n"
+            "  - A domain expert reading the bullet must not wince, and an interviewer\n"
+            "    must be able to ask 'how did you do that?' without the answer being\n"
+            "    obviously impossible. A claim that collapses under one question costs\n"
+            "    more than the keyword it carried.\n\n"
             "DEPTH OVER BREADTH — OPTIONAL, only when it genuinely helps\n"
             "(overrides rule 1's same-number requirement and rule 6's 260-character\n"
             "guidance when used):\n"
@@ -1400,9 +2403,13 @@ def build_structured_prompt(
             "Check <jd_keywords_to_inject> for terms to place. For each one,\n"
             "find a bullet whose work COULD PLAUSIBLY involve it and weave it in\n"
             "wrapped in \\textbf{}. Placement strategy:\n"
-            "  - Project tracking tool? → project/milestone bullet\n"
-            "  - Sysadmin/IT tool? → infrastructure/deployment bullet\n"
-            "  - Language/framework? → closest matching technical bullet\n"
+            "  - A tracking/scheduling system? → the planning or coordination bullet\n"
+            "  - An operational or infrastructure system? → the running/maintaining\n"
+            "    bullet (deployment for software, equipment for a lab or shop floor,\n"
+            "    charting for a clinical entry, ledgers for a finance entry)\n"
+            "  - A core working tool of the field? → the closest hands-on bullet\n"
+            "  - A standard or credential (ISO 9001, HIPAA, GAAP, ACLS)? → the bullet\n"
+            "    whose work was actually governed by it, never as decoration\n"
             "You MAY claim the candidate used a JD tool they haven't explicitly\n"
             "listed — but ONLY where it is PLAUSIBLE given the entry's actual work.\n"
             "A deployment bullet can plausibly mention \\textbf{Docker}.\n"
@@ -1411,21 +2418,32 @@ def build_structured_prompt(
             "auto-populated with JD tools, so forced bullet placement hurts more\n"
             "than it helps.\n"
             "PRIORITY ORDER for bullet content:\n"
-            "  1. HARD TOOLS — languages, frameworks, databases, platforms, dev tools.\n"
-            "     Every bullet should name at least one concrete tool/technology.\n"
-            "  2. Technical actions — built, deployed, integrated, automated, tested.\n"
+            "  1. NAMED THINGS — the tools, systems, platforms, instruments,\n"
+            "     standards or credentials this field actually names. Every bullet\n"
+            "     should name at least one. What counts depends entirely on the\n"
+            "     field: Python and PostgreSQL for a developer, Epic and PACS for a\n"
+            "     nurse, CATIA and GD&T for a mechanical designer, Westlaw for a\n"
+            "     paralegal, QuickBooks and IFRS for an accountant, PowerSchool for\n"
+            "     a teacher. Take them from <jd_keywords_to_inject>.\n"
+            "  2. Concrete actions — what was actually done, in this field's own\n"
+            "     verbs (built, deployed, tested; assessed, charted, triaged;\n"
+            "     reconciled, audited, filed; drafted, taught, dispatched).\n"
             "  3. Measurable outcomes — metrics, percentages, efficiency gains.\n"
-            "  4. Soft skills are LAST — do NOT spend bullet space on leadership,\n"
-            "     communication, collaboration, or teamwork unless no technical\n"
-            "     content fits. Replace vague soft-skill phrases with specific\n"
-            "     tool mentions: 'collaborated with the team' → 'integrated\n"
-            "     components via \\textbf{Git} across a cross-functional team'.\n"
-            "WHAT TO BOLD — only specific technology names: Python, Docker, React,\n"
-            "  TensorFlow, PostgreSQL, etc. Do NOT bold generic JD phrases like\n"
-            "  'AI workflows', 'machine learning models', 'proof-of-concept builds',\n"
+            "  4. Vague competency language is LAST — do NOT spend bullet space on\n"
+            "     'leadership', 'communication', 'collaboration' or 'teamwork' as\n"
+            "     bare assertions. This is not a rule against people-work: it is a\n"
+            "     rule against unfalsifiable phrasing. Where the work genuinely WAS\n"
+            "     people-work, state it concretely and it counts as content —\n"
+            "     'collaborated with the team' is filler, 'led daily handover for a\n"
+            "     6-nurse unit' is not.\n"
+            "WHAT TO BOLD — only specific proper names, whatever the field: Python,\n"
+            "  Docker, PostgreSQL, Epic, CATIA, Westlaw, QuickBooks, PowerSchool,\n"
+            "  ISO 9001, ACLS. Do NOT bold generic JD phrases like 'AI workflows',\n"
+            "  'machine learning models', 'patient care', 'financial reporting',\n"
             "  'ship code', 'integrations', 'customer-facing', 'data pipelines'.\n"
-            "  Bold the TOOL, not the concept. Wrong: \\textbf{AI tooling}.\n"
-            "  Right: built \\textbf{TensorFlow} models for AI tooling.\n"
+            "  Bold the NAME, not the concept. Wrong: \\textbf{AI tooling},\n"
+            "  \\textbf{patient care}. Right: built \\textbf{TensorFlow} models for AI\n"
+            "  tooling; charted patient care in \\textbf{Epic}.\n"
             "COHERENCE IS MANDATORY — every claim must make sense to a human reader:\n"
             "  - Do NOT reframe the fundamental nature of the work. A personal bot\n"
             "    project stays a bot project. A rocket team stays a rocket team.\n"
@@ -1434,7 +2452,7 @@ def build_structured_prompt(
             "     operations' in a student rocketry club.\n"
             "  - ADD JD tools to bullets about work that could plausibly use them.\n"
             "    Don't reshape the entire bullet around the keyword.\n"
-            "Tools beyond <skill_anchors> are allowed. Aim for 2-4 bolded terms\n"
+            "Tools beyond <skill_anchors> are allowed. Aim for 1-3 bolded terms\n"
             "per bullet, but never sacrifice coherence for keyword count.\n"
             "HARD CONSTRAINTS:\n"
             "  - Every bullet must read as a coherent, grammatically correct\n"
@@ -1482,13 +2500,13 @@ def build_structured_prompt(
                 "\n<listing_language>\n"
                 "Vocabulary this listing actually uses. Weave each term into a\n"
                 "bullet wherever it truthfully describes that entry's real work\n"
-                "(rule 15):\n"
+                "(rule 13):\n"
                 f"{', '.join(display_terms)}\n"
                 "</listing_language>\n"
             )
     if listing_language_section:
         listing_language_rule = (
-            "15. LISTING LANGUAGE EVERYWHERE. Work the terms in <listing_language>\n"
+            "13. LISTING LANGUAGE EVERYWHERE. Work the terms in <listing_language>\n"
             "    into the bullets wherever they truthfully describe that entry's real\n"
             "    work: tools under rule 3's grounding, soft/functional vocabulary as\n"
             "    plain text under rule 8. Aim for every visible bullet to carry at\n"
@@ -1506,7 +2524,7 @@ def build_structured_prompt(
             tool_rule = (
                 "3. KEYWORD SATURATION — bold EVERY JD tool in every bullet where\n"
                 "   it appears. You are NOT restricted to <skill_anchors> — use ANY\n"
-                "   tool from the JD. Each bullet should have 3-5 bolded terms.\n"
+                "   tool from the JD. Each bullet should have 1-3 bolded terms.\n"
                 "   Lead with the most important JD requirements for that bullet's\n"
                 "   topic area. Every single keyword from <jd_keywords_to_inject>\n"
                 "   must land in at least one bullet.\n"
@@ -1519,7 +2537,7 @@ def build_structured_prompt(
                 "   <skill_anchors> tools matching the JD get FIRST priority.\n"
                 "   Then place JD-only tools from <jd_keywords_to_inject> — but ONLY\n"
                 "   in entries where the tool fits the actual work described.\n"
-                "   Aim for 2-4 bolded terms per bullet — HARD TOOLS FIRST.\n"
+                "   Aim for 1-3 bolded terms per bullet — HARD TOOLS FIRST.\n"
                 "   Prefer naming a concrete technology (language, framework, database,\n"
                 "   platform) over soft-skill filler. Every bullet should have at least\n"
                 "   one \\textbf{tool} if possible.\n"
@@ -1723,17 +2741,40 @@ def build_structured_prompt(
         "   tools, employers, dates, and certifications are not extrapolation.\n"
         + tool_rule
         +
-        "3b. EVERY BULLET NAMES ITS POINT. A bullet that describes architecture and\n"
-        "   stops ('Built a bot in Python that scrapes and deduplicates postings\n"
-        "   through REST APIs') tells the reader what was assembled and never why it\n"
-        "   mattered. Close each bullet on the consequence: the figure it moved, the\n"
-        "   thing it made possible, the problem it removed, the scale it reached.\n"
-        "   Where the entry shows 'metrics on offer', SPEND THEM — at least one bullet\n"
-        "   in that entry must carry one of its real figures, digit-for-digit. When an\n"
-        "   entry genuinely has no figure, name the concrete result in words instead\n"
-        "   ('… so releases stopped needing a manual tagging pass'). What is banned is\n"
-        "   the empty gesture at importance ('supporting business objectives') — that\n"
-        "   is not an outcome, it is filler, and it will be stripped.\n"
+        "3b. WRITE EVERY BULLET AS STAR — one sentence carrying all three parts.\n"
+        "   This is the shape the template itself documents, and it is the same\n"
+        "   shape in every field:\n"
+        "     SITUATION/TASK — what the work was for, or at what scale. 'across 4\n"
+        "       clinics', 'for a 200-seat rollout', 'for 30 Grade-7 students', 'on a\n"
+        "       12-account ledger', 'across 6 bracket variants'. THIS IS THE PART\n"
+        "       MOST OFTEN MISSING: a bullet without it leaves the reader unable to\n"
+        "       tell whether the work was substantial or trivial. Before you return,\n"
+        "       re-read each bullet and ask what it was FOR — if the sentence does\n"
+        "       not say, add the scope.\n"
+        "     ACTION — a past-tense verb and the concrete thing you did, naming the\n"
+        "       tools, systems, instruments, methods or standards involved (rule 3).\n"
+        "     RESULT — what changed: the figure it moved, the thing it made\n"
+        "       possible, the problem it removed. Where the entry shows 'metrics on\n"
+        "       offer', SPEND THEM — at least one bullet in that entry must carry\n"
+        "       one of its real figures, digit-for-digit. Where it genuinely has no\n"
+        "       figure, name the concrete consequence in words instead ('… so\n"
+        "       releases stopped needing a manual tagging pass').\n"
+        "   A bullet that describes what was assembled and stops ('Built a bot in\n"
+        "   Python that scrapes and deduplicates postings through REST APIs') has A\n"
+        "   with no S and no R — it never says at what scale or why it mattered.\n"
+        "   BANNED as a Result: the empty gesture at importance. A comma + gerund\n"
+        "   tail that asserts an outcome while adding no fact is filler and will be\n"
+        "   stripped. Each of these is banned:\n"
+        "     ', supporting business objectives'\n"
+        "     ', ensuring clean and reliable rendering'\n"
+        "     ', driving successful customer engagement'\n"
+        "     ', prioritizing safety and correctness'\n"
+        "   If the outcome is real, make it the sentence's object with its metric;\n"
+        "   if it is not measurable, cut it.\n"
+        "   S and R may share a clause where that reads better ('cut chart-prep time\n"
+        "   12 minutes across 4 clinics'), and the order may vary — but a bullet\n"
+        "   missing S states work with no scope, and one missing R states scope with\n"
+        "   no point. Both are half a bullet.\n"
         "4. The rewritten sentence must read as if a human editor wrote it, and every\n"
         "   claim must stay COHERENT for the candidate's field and interview-defensible.\n"
         "   Never import jargon from an adjacent domain that contradicts the entry's\n"
@@ -1772,15 +2813,14 @@ def build_structured_prompt(
         "   result aloud in your head: if it does not sound like a person describing\n"
         "   their work, redistribute the names or drop one. Bolding an ordinary word\n"
         "   wastes the cue.\n"
-        "6. Keep each bullet a single concise sentence (under 260 characters, and not\n"
-        "   below ~95 unless it carries a number: a bullet that names tools and stops\n"
-        "   ('Deployed Tableau and Power BI dashboards.') states no outcome and is\n"
-        "   dropped in favour of the canonical text). Lead with\n"
-        "   a strong PAST-TENSE active verb (Developed, Built — never the listing's\n"
-        "   imperative mood) calibrated to the listing's seniority. Never open with a\n"
-        "   proximity verb — Supported, Assisted, Helped, Worked on, Used — which\n"
-        "   describes being NEAR the work instead of doing it; such a bullet is\n"
-        "   dropped for the canonical text. Do NOT open two\n"
+        "6. Keep each bullet a single concise sentence, under 260 characters and not\n"
+        "   below ~95 (a bullet that short cannot hold all three STAR parts, and one\n"
+        "   that names tools and stops is dropped in favour of the canonical text).\n"
+        "   Rule 3b's ACTION verb must be PAST-TENSE (Developed, Built — never the\n"
+        "   listing's imperative mood) and calibrated to the listing's seniority.\n"
+        "   Never open with a proximity verb — Supported, Assisted, Helped, Worked on,\n"
+        "   Used — which describes being NEAR the work instead of doing it; such a\n"
+        "   bullet is dropped for the canonical text. Do NOT open two\n"
         "   bullets with the same verb — five bullets starting 'Built' read\n"
         "   machine-generated no matter how good each one is. Do not reuse the\n"
         "   same keyword in more than two bullets — spread coverage across the listing's\n"
@@ -1788,6 +2828,11 @@ def build_structured_prompt(
         "   listing-derived phrase to bullet after bullet ('for engine data analysis'\n"
         "   tacked onto five bullets reads machine-generated); each bullet must connect\n"
         "   to the listing in its own specific way, or not at all.\n"
+        "   VARY SENTENCE SHAPE too: use 'using' at most once per bullet and in\n"
+        "   fewer than half the bullets overall, and rotate STAR's order - scope\n"
+        "   first, action first, or outcome first with the metric up front.\n"
+        "   Fifteen bullets shaped 'Verbed X using A and B to improve Y' read\n"
+        "   machine-generated no matter how true each one is.\n"
         "7. Canonical fallback is a last resort, not a default: only return a bullet\n"
         "   unchanged when the listing offers genuinely nothing to tailor it toward.\n"
         "8. DIFFERENT-DOMAIN or NON-TECHNICAL listings (aerospace, banking, policy,\n"
@@ -1830,36 +2875,65 @@ def build_structured_prompt(
         "    form; if the listing uses both the acronym and the expansion, use both once.\n"
         "    Place each metric where it lands hardest — usually right after the verb\n"
         "    phrase it proves, not buried at the end of the sentence.\n"
-        "11. NO EMPTY PURPOSE CLAUSES. Never end a bullet with a comma + gerund tail\n"
-        "    that asserts an outcome without adding a fact (', ensuring clean and\n"
-        "    reliable rendering', ', driving successful customer engagement',\n"
-        "    ', prioritizing safety and correctness'). If the outcome is real, make it\n"
-        "    the sentence's object with its metric; if it is not measurable, cut it.\n"
-        "12. NEVER REDUCE SPECIFICITY. Do not replace a concrete tool, library, or\n"
+        "11. NEVER REDUCE SPECIFICITY. Do not replace a concrete tool, library, or\n"
         "    product name from the canonical bullet with a vaguer phrase ('GLFW and\n"
         "    GLUT' must never become 'specialized libraries'). A rewrite may drop a\n"
         "    tool entirely, but whatever it keeps must stay at least as specific.\n"
-        "13. VARY SENTENCE SHAPE. Use 'using' at most once per bullet and in fewer than\n"
-        "    half the bullets overall; rotate structures (verb + object + outcome;\n"
-        "    verb + tool + what it enabled; outcome-first with the metric up front).\n"
-        "    Fifteen bullets shaped 'Verbed X using A and B to improve Y' read\n"
-        "    machine-generated to a recruiter.\n"
-        "14. OWNERSHIP AND SCOPE. Calibrate credit to the verified background:\n"
-        "    solo-ownership verbs (Owned, Led, Spearheaded, Directed, Headed) only\n"
-        "    where that entry's background states individual ownership or leadership;\n"
-        "    otherwise open with an active collaborative verb (Built, Developed,\n"
-        "    Engineered, Co-led). Where the background states a scope fact — team\n"
-        "    size, user base, live operation, system criticality — state it early in\n"
-        "    the bullet: scope makes the work legible before the tool names do. When\n"
-        "    choosing which 'metrics on offer' to keep visible, prefer the CATEGORY\n"
-        "    this listing's language values (scale, cost, reliability, adoption).\n"
-        "    Where the entry offers no figure for the category this listing cares\n"
-        "    about, supply a believable one under rule 2's constraints rather than\n"
-        "    leaving the bullet without an outcome.\n"
+        "12. OWNERSHIP. Calibrate credit to the verified background: solo-ownership\n"
+        "    verbs (Owned, Led, Spearheaded, Directed, Headed) only where that\n"
+        "    entry's background states individual ownership or leadership; otherwise\n"
+        "    open with an active collaborative verb (Built, Developed, Engineered,\n"
+        "    Co-led). Where the background states a scope fact — team size, user base,\n"
+        "    caseload, live operation, criticality — that fact IS rule 3b's SITUATION\n"
+        "    and belongs early in the sentence. When choosing which 'metrics on offer'\n"
+        "    to keep visible, prefer the CATEGORY this listing's language values\n"
+        "    (scale, cost, reliability, adoption). Where the entry offers no figure\n"
+        "    for the category this listing cares about, supply a believable one under\n"
+        "    rule 2's constraints rather than leaving the bullet without a RESULT.\n"
         + listing_language_rule
         + rewrite_scope_note +
         "</output_format>"
     )
+
+
+def _entry_scope_menu(entry: TemplateEntry, background: str) -> list[str]:
+    """The entry's scope facts, for the prompt's Situation slot.
+
+    Result already has a dedicated menu and scores 86%; Situation has none and
+    scores 69%. That asymmetry is not a coincidence in the prompt's structure:
+    `_entry_metric_menu` lifts every real figure into an emphatic "metrics on
+    offer" list, while scope stays buried in the "verified background" prose
+    beside everything else the entry knows.
+
+    The material is already there and already labelled. This profile's baseinfo
+    carries seven `Scope:` lines and five `Scale:` lines -- "electrical subteam
+    of a student rocketry design team", "full firmware stack for the robot" --
+    and `METRIC_CATEGORY_LABEL_PATTERN` has recognised those labels all along.
+    The metric menu cannot carry them because it extracts NUMBERS, and a scope
+    fact is usually qualitative.
+
+    Keyed on the documented labels rather than on any phrasing, so a profile in
+    any field gets the same treatment for writing `Scope:` or `Scale:`.
+    """
+    wanted = ("scope", "scale")
+    menu: list[str] = []
+    seen: set[str] = set()
+    for line in background.splitlines():
+        stripped = line.strip()
+        label = METRIC_CATEGORY_LABEL_PATTERN.match(stripped)
+        if not label or label.group(0).rstrip(":").split("/")[0].lower() not in wanted:
+            continue
+        text = stripped[label.end():].strip()
+        # Long background prose is a paragraph, not a scope fact; a menu the
+        # model has to summarise is one it will paraphrase loosely instead.
+        if not text or len(text) > 160:
+            continue
+        key = text.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        menu.append(text)
+    return menu[:3]
 
 
 def _entry_metric_menu(entry: TemplateEntry, background: str) -> list[str]:
@@ -1984,6 +3058,18 @@ LISTING_METADATA_LINE_PATTERN = re.compile(
     r"^\s*(Source site|Posting URL|Apply URL|Title|Company|Location|Description)\s*:\s*(.*)$",
     re.IGNORECASE,
 )
+
+
+def _listing_lines(text: str):
+    """(line, metadata-header match) pairs. Headers end at "Description:" -- a
+    flattened body opening "Location: Calgary HQ ..." is body, not a header."""
+    in_body = False
+    for line in text.splitlines():
+        header = None if in_body else LISTING_METADATA_LINE_PATTERN.match(line)
+        in_body = in_body or bool(header and header.group(1).lower() == "description")
+        yield line, header
+
+
 URL_IN_TEXT_PATTERN = re.compile(r"https?://\S+|www\.\S+", re.IGNORECASE)
 # Two- and three-letter all-caps acronyms, which the main token scan (minimum
 # four characters) cannot see. Case-sensitive on purpose: "IT" is a listing
@@ -2021,10 +3107,9 @@ def extract_listing_keywords(
     body_lines: list[str] = []
     suppressed: set[str] = set()
     title_lower = ""
-    for line in job_text.splitlines():
+    for line, header in _listing_lines(job_text):
         if not line.strip():
             continue
-        header = LISTING_METADATA_LINE_PATTERN.match(line)
         if header:
             field, value = header.group(1).lower(), header.group(2)
             if field == "title":
@@ -2034,15 +3119,14 @@ def extract_listing_keywords(
                 # The body often rides on the same line as its label; dropping
                 # the line whole would discard the entire posting.
                 if value.strip():
-                    body_lines.append(value)
+                    clean_val = re.sub(r"<[^>]+>", " ", value)
+                    body_lines.append(URL_IN_TEXT_PATTERN.sub(" ", clean_val))
             elif field in {"company", "location"}:
                 suppressed.update(re.findall(r"[A-Za-z][A-Za-z0-9.+#-]*", value.lower()))
             continue
-        # URLs tokenize into path fragments ("KE18", "IC2281069"), but a
-        # posting body is often ONE long line that happens to contain a link —
-        # dropping the line would discard the whole description. Excise the
-        # URL, keep the prose.
-        body_lines.append(URL_IN_TEXT_PATTERN.sub(" ", line))
+        # Strip HTML tags and URLs: excise markup and link plumbing, keep the prose.
+        clean_line = re.sub(r"<[^>]+>", " ", line)
+        body_lines.append(URL_IN_TEXT_PATTERN.sub(" ", clean_line))
     if not title_lower and body_lines:
         title_lower = body_lines[0].lower()
     job_text = "\n".join(body_lines)
@@ -2111,6 +3195,18 @@ def extract_listing_keywords(
         if tech_shaped:
             score += 2
         scores[low] = (score, scores.get(low, (0, display))[1])
+
+    # Neural term head extraction: prioritize exact tools and technologies
+    # identified by the fine-tuned MiniLM model.
+    try:
+        neural_terms = extract_posting_terms(job_text)
+        for term in neural_terms:
+            low = term.lower().strip("-/.")
+            if low and low not in _LISTING_STOPWORDS and low not in suppressed:
+                cur_score = scores.get(low, (0, term))[0]
+                scores[low] = (cur_score + 5, scores.get(low, (0, term))[1])
+    except Exception:
+        pass
 
     taken = {k.lower() for k in keywords}
     for low, (score, original) in sorted(scores.items(), key=lambda kv: -kv[1][0]):
@@ -2451,10 +3547,39 @@ _BOLDWORTHY_LOWERCASE_TOOLS = frozenset({
 })
 
 
+_PROSE_BOLD_WORDS = frozenset({
+    # Ordinary nouns and adjectives that reached the page in bold because
+    # `_word_names_a_tool` ends on "any capitalised word". Measured over 351
+    # rendered bolds: 59 (16.8%) depended on that fallback, and these are the
+    # ones that are prose -- a competency ("Operational Excellence"), a
+    # stakeholder ("Client", "Consumer"), an abstraction ("Privacy", "Best
+    # Practices"). None names a tool, system, language or platform, which is
+    # the whole bold policy.
+    #
+    # SEPARATE from _GENERIC_BOLD_WORDS on purpose, and the distinction is not
+    # cosmetic: that set also gates skills and coursework RANKING (see
+    # reorder_skills_for_keywords), where these words are exactly the signal
+    # that says which field a listing is in. Banning "clinical" there would
+    # stop a nursing posting ranking its clinical coursework, and "geological"
+    # would do the same to a geology co-op -- the non-software disciplines this
+    # loop exists to serve. A word can identify a field and still not be a
+    # product name; one list cannot answer both questions.
+    "acquisition", "assessment", "client", "clinical", "commercial",
+    "consumer", "conversion", "corporate", "detection", "editorial",
+    "enablement", "engagement", "enterprise", "excellence", "geological",
+    "governance", "industrial", "investigation", "lifecycle", "mitigation",
+    "onboarding", "operational", "ownership", "practices", "privacy",
+    "product", "regulatory", "remediation", "residential", "retention",
+    "stewardship", "sustainability", "well-being", "wellbeing",
+})
+
+
 def _word_names_a_tool(word: str) -> bool:
     """True when a single token is shaped like a product name, not prose."""
     core = word.strip().strip(".,;:()[]{}'\"")
     if not core or core.lower() in _GENERIC_BOLD_WORDS:
+        return False
+    if core.lower() in _PROSE_BOLD_WORDS:
         return False
     if re.search(r"[0-9#+]", core):
         return True  # C++, C#, HTML5, STM32
@@ -2483,7 +3608,7 @@ def _is_boldworthy(phrase: str, skill_anchors: tuple[str, ...]) -> bool:
         return False
     # Ahead of the anchor check: an anchor like "database design" must not
     # license a bold on "design" alone just by containing the word.
-    if normalized in _GENERIC_BOLD_WORDS:
+    if normalized in _GENERIC_BOLD_WORDS or normalized in _PROSE_BOLD_WORDS:
         return False
     # Deliberately tighter than _matches_skill_anchor, which also accepts a
     # phrase that merely CONTAINS an anchor — right for grounding, wrong here:
@@ -2692,6 +3817,12 @@ _SMART_QUOTE_MAP = {
     "»": '"',  # »
 }
 _MARKDOWN_BOLD_PATTERN = re.compile(r"\*\*([^*]+)\*\*")
+_NUL_EMPHASIS_PATTERN = re.compile(r"\x00{2}([^\x00]+?)\x00{2}")
+_CONTROL_CHAR_PATTERN = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+_HTML_BOLD_PATTERN = re.compile(r"<(b|strong|bold)>([^<>]+)</\1>", re.IGNORECASE)
+_HTML_ITALIC_PATTERN = re.compile(r"<(i|em|italic)>([^<>]+)</\1>", re.IGNORECASE)
+# Non-breaking / figure / soft hyphens a model emits in compounds ("cross‑functional").
+_UNICODE_HYPHENS = str.maketrans({"‐": "-", "‑": "-", "‒": "-", "­": ""})
 _MARKDOWN_ITALIC_PATTERN = re.compile(r"(?<!\*)\*([^*\s][^*]*?)\*(?!\*)")
 # A text command whose backslash was eaten (JSON escaping, model error):
 # bare "textbf{" renders literally in the PDF. Preceded-by-letter/backslash
@@ -2705,6 +3836,27 @@ def _normalize_llm_bullet_typography(text: str) -> str:
     emphasis, and text commands that lost their backslash."""
     for smart, plain in _SMART_QUOTE_MAP.items():
         text = text.replace(smart, plain)
+    # gemini-flash returned every emphasised term as NUL NUL term NUL NUL —
+    # markdown bold with the asterisks lost in transit. pdflatex aborts on the
+    # first NUL ("Text line contains an invalid character"), so a build that
+    # validated 15 of 15 bullets produced no PDF (2026-09-14).
+    text = _NUL_EMPHASIS_PATTERN.sub(r"**\1**", text)
+    text = _CONTROL_CHAR_PATTERN.sub("", text)
+    # Groq's model marks emphasis with HTML-style tags (<bold>React</bold>);
+    # the angle-bracket guard then rejected every bullet it wrote and the page
+    # rendered untailored (2026-09-14). Same intent, so translate it.
+    text = _HTML_BOLD_PATTERN.sub(r"\\textbf{\2}", text)
+    text = _HTML_ITALIC_PATTERN.sub(r"\\textit{\2}", text)
+    # Markdown code spans ("`design` decisions") print as stray opening quotes
+    # in LaTeX; gemini wrapped a keyword per bullet in them (2026-09-15).
+    text = re.sub(r"`+([^`]*)`+", r"\1", text).replace("`", "")
+    text = text.translate(_UNICODE_HYPHENS)
+    # "40 %" (a model's narrow no-break space before the sign) prints as a
+    # detached percent sign; English resume style keeps them together.
+    text = re.sub(r"(\d)[    ]+(\\?%)", r"\1\2", text)
+    # "$5000" is currency, not math: one amount failed the delimiter check and
+    # two ("$5000 and $300") would typeset the words between them as math.
+    text = re.sub(r"(?<!\\)\$(?=\d)", r"\\$", text)
     text = text.strip()
     # A bullet wrapped entirely in quotes is the model quoting its own answer,
     # not content — unwrap it (interior quotes are handled separately).
@@ -2714,6 +3866,132 @@ def _normalize_llm_bullet_typography(text: str) -> str:
     text = _MARKDOWN_ITALIC_PATTERN.sub(r"\\textit{\1}", text)
     text = _BARE_TEXT_COMMAND_PATTERN.sub(r"\\\1{", text)
     return text
+
+
+#: The prompt's own scaffolding, written into the resume.
+#:
+#: Anchored to a SENTENCE BOUNDARY -- string start, or after `.`/`!`/`?` -- not
+#: to string start alone. A first version anchored only to `^` stripped the
+#: leading label and left every later one standing, because the model does not
+#: emit one label, it emits the whole scaffold:
+#:
+#:     Situation: For automating job tracking across 200+ weekly postings.
+#:     Action: Optimized model ...
+#:
+#: Measured on the 10 bullets that actually leaked, "any inline label" and
+#: "label at a sentence boundary" return the same count, so the boundary anchor
+#: catches every occurrence. Matching bare mid-sentence colons instead would
+#: reach legitimate prose ("the result: better throughput").
+#:
+#: The colon or dash is required, so an ordinary sentence ("Action items tracked
+#: weekly", "Resulted in a 20% cut") is untouched -- only a LABEL is stripped.
+_STAR_LABEL_LEAK = re.compile(
+    r"(^|(?<=[.!?])\s+)(?:situation|task|action|result|scope|scale)\s*[:\-–—]\s+",
+    re.IGNORECASE,
+)
+
+
+def _strip_star_label(text: str) -> str:
+    """Remove STAR scaffolding labels from a bullet, wherever they appear.
+
+    The scope menu tells the model to put scope in a bullet's SITUATION, and
+    some models comply by writing the labels out. Measured across 78 paired
+    strong-mode listings on OpenRouter, 1.0% of rendered bullets carried one;
+    the same code on gemini-flash produced none, so it is a model-specific
+    compliance artifact rather than a prompt that must change.
+
+    Repaired rather than rejected: what follows each label is a normal sentence,
+    and rejecting the bullet would send perfectly good tailored text back to
+    canonical -- the mistake the bold cap already taught this loop not to make.
+    """
+    stripped = _STAR_LABEL_LEAK.sub(lambda m: m.group(1) or "", text).strip()
+    if stripped == text or not stripped:
+        return text
+    # The first label carried the sentence's capital; give it back.
+    return stripped[0].upper() + stripped[1:]
+
+
+# A lone Title-case word after whitespace and not followed by another
+# capitalised word; the word BEFORE it is checked in _decapitalize_listing_words.
+_MID_SENTENCE_TITLE_WORD = re.compile(r"(?<= )(?:\\textbf\{)?([A-Z][a-z]{2,})\b(?!\}?[ -][A-Z])")
+
+
+def _decapitalize_listing_words(
+    text: str,
+    listing_keywords: tuple[str, ...],
+    grounding: str,
+    skill_anchors: tuple[str, ...] = (),
+) -> str:
+    """Lowercase listing-keyword words pasted mid-sentence in heading case
+    ("targeted Math instruction"); 57 of 381 bullets, 2026-09-14. Names,
+    owned tools and capitals the entry's facts use standalone are kept.
+    """
+    keyword_words = {
+        word.lower()
+        for keyword in listing_keywords
+        for word in re.findall(r"[A-Za-z]+", keyword)
+    }
+    if not keyword_words:
+        return text
+    owned = {anchor.lower() for anchor in skill_anchors}
+
+    def _lone_title_words(source: str) -> list[re.Match[str]]:
+        found = []
+        for match in _MID_SENTENCE_TITLE_WORD.finditer(source):
+            before = source[: match.start()].split()
+            if before and re.match(r"[a-z0-9]", before[-1]):
+                found.append(match)
+        return found
+
+    # The entry's own facts license a capital only when they use the word the
+    # same lone way; "Machine Learning Intern" does not license "supported
+    # Learning of" (seen on a real build, 2026-09-14).
+    grounded = {match.group(1) for match in _lone_title_words(grounding)}
+    out = text
+    for match in reversed(_lone_title_words(text)):
+        word = match.group(1)
+        lowered = word.lower()
+        # Only listing-keyword words. Repairing ANY bolded lone capital was
+        # tried (for "pipeline that \textbf{Assist} in delivery") and reverted:
+        # adjacent-tool leeway legitimately admits unowned tools, and it
+        # lowercased \textbf{Docker} and \textbf{Kubernetes} (2026-09-14).
+        if lowered in keyword_words and lowered not in owned and word not in grounded:
+            out = out[: match.start(1)] + lowered + out[match.end(1) :]
+    return out
+
+
+_ITALIC_SPAN = re.compile(r"\\textit\{([^{}]*)\}")
+# A bold that opens with a figure ("\textbf{90\% accuracy}"); "3D" is a term.
+_BOLD_FIGURE_SPAN = re.compile(r"\\textbf\{((?:\\?\$)?[\d.,]+\s*(?:\\?%|\+|[kKmM])?(?:\s[^{}]*)?)\}")
+
+
+def _match_entry_emphasis(text: str, entry_context: str) -> str:
+    """Drop emphasis styles the entry's own bullets never use. Rewrites
+    italicised "children" and bolded "\\$5000" on profiles whose bullets do
+    neither (2026-09-15)."""
+    if not _ITALIC_SPAN.search(entry_context):
+        text = _ITALIC_SPAN.sub(r"\1", text)
+    if not _BOLD_FIGURE_SPAN.search(entry_context):
+        text = _BOLD_FIGURE_SPAN.sub(r"\1", text)
+    return text
+
+
+_BOUND_WORDS = r"(?:within|under|below|less than|fewer than|at most|up to|over|above|more than|at least|[±~])"
+_BOUNDED_FIGURE = re.compile(_BOUND_WORDS + r"\s*(?:\\?\$)?(\d[\d,.]*)", re.IGNORECASE)
+
+
+def _figure_that_lost_its_bound(text: str, grounding: str) -> str | None:
+    """A grounded "accuracy within 3%" rewritten as "3% accuracy" inverts the
+    claim (2026-09-15). Returns the figure when every use of it in `text`
+    dropped the bound the grounding gave it."""
+    for number in {m.group(1).rstrip(".,") for m in _BOUNDED_FIGURE.finditer(grounding)}:
+        uses = list(re.finditer(rf"(?<![\d.]){re.escape(number)}(?![\d])", text))
+        if uses and not any(
+            re.search(_BOUND_WORDS + r"\s*(?:\\?\$)?$", text[max(0, use.start() - 14):use.start()], re.I)
+            for use in uses
+        ):
+            return number
+    return None
 
 
 def validate_tailored_bullet(
@@ -2741,12 +4019,16 @@ def validate_tailored_bullet(
     )
     text = _normalize_llm_bullet_typography(text)
     text = " ".join(text.split()).strip()
+    text = _strip_star_label(text)
     if not text:
         return None, "empty"
     if len(text) > limits.max_bullet_chars:
         return None, "too long"
     if "<" in text or ">" in text:
         return None, "html/angle brackets"
+    unbounded = _figure_that_lost_its_bound(text, entry_context or canonical)
+    if unbounded:
+        return None, f"figure {unbounded} lost its bound"
     # ^ is a math-mode-only character; outside $...$ it is a fatal LaTeX error.
     if "^" in re.sub(r"(?<!\\)\$[^$]*(?<!\\)\$", "", text):
         return None, "caret outside math mode"
@@ -2755,6 +4037,10 @@ def validate_tailored_bullet(
         if command not in ALLOWED_BULLET_COMMANDS:
             return None, f"disallowed latex command \\{command}"
 
+    # The canonical BULLET, not entry_context: headers carry an italic tech
+    # list ("| \textit{JavaScript, WebRTC}") that is not bullet style.
+    text = _match_entry_emphasis(text, canonical)
+
     if limits.strong_aggressive:
         text = UNESCAPED_SPECIAL_PATTERN.sub(r"\\\1", text)
         if text.count("{") != text.count("}"):
@@ -2762,7 +4048,7 @@ def validate_tailored_bullet(
         dollars = len(re.findall(r"(?<!\\)\$", text))
         if dollars % 2 != 0:
             return None, "unbalanced math delimiters"
-        return text, None
+        return _decapitalize_listing_words(text, listing_keywords, f"{canonical} {entry_context}", skill_anchors), None
 
     # Long bolded phrases that the canonical bullet never contained are
     # job-posting language pasted in for keyword effect, not technology names.
@@ -2850,6 +4136,11 @@ def validate_tailored_bullet(
     # It must also run AFTER the restore above, which otherwise reinstates the
     # template's own descriptive bolds (\textbf{Arithmetic and Logic Unit
     # (ALU)}) that this gate just cleared.
+    #
+    # Casing first: a capital is what makes a plain word look tool-shaped to
+    # the gate, so "in a \textbf{Business} environment" kept its bold until
+    # the pasted heading capital was undone (2026-09-14).
+    text = _decapitalize_listing_words(text, listing_keywords, grounding, skill_anchors)
     text = _demote_unworthy_bolds(text, skill_anchors)
     text = _cap_bold_density(text, listing_keywords, limits.max_bold_per_bullet)
     text = _cap_bold_per_clause(
@@ -2908,13 +4199,20 @@ def validate_tailored_bullet(
             # A stub is one or two orphaned words ("analogous", "similar to"),
             # never a real clause — and never one carrying a figure, which is
             # an outcome the bullet exists to state.
+            # Two words only when they end in a connector: "clear, actionable
+            # reports" is an adjective list whose noun must stay (2026-09-15).
+            remainder_words = remainder.split()
             if (
                 separator
-                and len(remainder.split()) <= 2
+                and (len(remainder_words) == 1
+                     or (len(remainder_words) == 2
+                         and remainder_words[-1].lower() in {"to", "with", "of", "for", "as", "than", "like"}))
                 and not STANDALONE_NUMBER_PATTERN.search(remainder)
             ):
                 stripped = head.rstrip(" ,;")
-            if len(stripped) < 30:
+            # Relative too: "Coordinated cross-functional workflows." survived
+            # the 30-char floor in place of a 10-word original (2026-09-15).
+            if len(stripped) < 30 or len(stripped.split()) < min(6, len(canonical.split()) // 2):
                 return None, f"appended filler clause {filler.group(1).lower()!r}"
             if not stripped.endswith((".", "!", "?")):
                 stripped += "."
@@ -3042,7 +4340,7 @@ def validate_tailored_bullet(
     if dollars % 2 != 0:
         return None, "unbalanced math delimiters"
 
-    return text, None
+    return _decapitalize_listing_words(text, listing_keywords, f"{canonical} {entry_context}", skill_anchors), None
 
 
 GROUNDING_AUDIT_PROMPT_HEADER = (
@@ -3051,8 +4349,8 @@ GROUNDING_AUDIT_PROMPT_HEADER = (
     "Each item has:\n"
     '- "section": "Experience" or "Projects" (or similar) — which part of the\n'
     "  resume this entry lives in\n"
-    '- "grounding": the candidate\'s VERIFIED background for that resume entry'
-    " (the only source of truth)\n"
+    '- "grounding": key into the Groundings map below — the candidate\'s'
+    " VERIFIED background for that resume entry (the only source of truth)\n"
     '- "bullet": a rewritten bullet that will appear on the resume\n'
     "\n"
     "Flag a bullet as fabricated ONLY when it introduces a CONCRETE claim that\n"
@@ -3082,6 +4380,11 @@ GROUNDING_AUDIT_PROMPT_HEADER = (
     "  not merely echo the listing's vocabulary.\n"
     "- a changed workplace context (claiming municipal work happened at a\n"
     "  startup or technology company)\n"
+    "- an INVENTED AUDIENCE OR SETTING: people, places or programs the work is\n"
+    "  said to serve that the grounding never mentions — students, classes,\n"
+    "  courses, lessons, patients, a plant or production line, a client base\n"
+    "  (e.g. a hobby circuit board \"for 20 grade 9-12 students\"). The work may\n"
+    "  be real; who or where it served is the fabrication.\n"
     "- FUNCTION SUBSTITUTION on an EXPERIENCE (not Project) entry: the bullet's\n"
     "  real activity has been swapped for a different discipline the grounding\n"
     "  does not show, even using only soft vocabulary (e.g. a software/backend\n"
@@ -3204,6 +4507,18 @@ DOMAIN_FIT_AUDIT_PROMPT_HEADER = (
 )
 
 
+def _audit_text(text: str) -> str:
+    """Judge-prompt text: LaTeX markup removed, whitespace collapsed. The
+    headers already tell the judge to ignore markup; sending it costs tokens."""
+    return " ".join(_LATEX_MARKUP_PATTERN.sub("", str(text)).split())
+
+
+def _compact_json(payload: Any) -> str:
+    """One-line, non-ASCII-escaped JSON. `indent=1, ensure_ascii=True` added
+    whitespace to every line and turned every dash into a six-character escape."""
+    return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+
+
 def build_domain_fit_audit_items(catalog: TemplateCatalog) -> tuple[list[dict], dict[int, str]]:
     """Judge-call payload: one summary per catalog entry (canonical content,
     not tailored bullets — domain identity does not change with tailoring).
@@ -3221,12 +4536,13 @@ def build_domain_fit_audit_items(catalog: TemplateCatalog) -> tuple[list[dict], 
 
 def domain_fit_audit_prompt(job_title: str, job_description: str, items: list[dict]) -> str:
     listing_text = f"Title: {job_title}\n{job_description}".strip()
+    entries = [{**item, "summary": _audit_text(item.get("summary", ""))} for item in items]
     return (
         DOMAIN_FIT_AUDIT_PROMPT_HEADER
         + "\nJob listing:\n"
         + listing_text
         + "\n\nResume entries:\n"
-        + json.dumps(items, ensure_ascii=True, indent=1)
+        + _compact_json(entries)
     )
 
 
@@ -3294,24 +4610,139 @@ def grounding_audit_prompt(items: list[dict], skill_anchors: tuple[str, ...] = (
         if skill_anchors
         else ""
     )
+    # Each entry's grounding goes in ONCE and items point at it. It used to
+    # ride along with every bullet: measured 2026-09-14, 35 items repeated
+    # ~1.6k characters of grounding each, making this audit (66.6k chars)
+    # larger than the tailoring prompt it checks.
+    keys: dict[str, str] = {}
+    compact_items = []
+    for item in items:
+        grounding = _audit_text(item.get("grounding", ""))
+        key = keys.setdefault(grounding, f"g{len(keys)}")
+        compact_items.append({**item, "grounding": key, "bullet": _audit_text(item.get("bullet", ""))})
+    groundings = {key: text for text, key in keys.items()}
     return (
         GROUNDING_AUDIT_PROMPT_HEADER
         + anchors_line
-        + "\nItems:\n"
-        + json.dumps(items, ensure_ascii=True, indent=1)
+        + "\nGroundings:\n"
+        + _compact_json(groundings)
+        + "\n\nItems:\n"
+        + _compact_json(compact_items)
     )
+
+
+#: Claims that violate "mostly true" no matter how loose the mode is.
+#:
+#: AGGRESSIVE exists to fabricate LIGHTLY: inventing a tool or a process is the
+#: point of the mode, and reverting those turns it off. Measured on a 64-listing
+#: aggressive run, the judge flagged 3,054 claims — about 48 per build — and
+#: reverting all of them took `tailored_pct` from 89.8% to 17.7%. The mode had
+#: effectively stopped tailoring.
+#:
+#: Triaging every one of those flags showed the dangerous ones are a minority
+#: and a SEPARABLE minority: 32.4% invented figures, 0.9% invented credentials,
+#: and the rest ordinary rewriting. Only these two classes make a resume say
+#: something a candidate can be caught out on in an interview — a designation
+#: they do not hold, or a number they cannot defend. Both stay reverted; the
+#: rest is the light fabrication the mode was asked for.
+#:
+#: Kept deliberately field-neutral: designations exist in every discipline
+#: (P.Eng, CPA, RN, PMP, called to the bar), so this matches the SHAPE of a
+#: credential claim rather than listing the ones one profile happens to need.
+_CREDENTIAL_CLAIM = re.compile(
+    r"\b(?:designation|certified|certificat\w*|credential\w*|licen[sc]\w*"
+    r"|accredit\w*|chartered|registered|admitted|called to the bar"
+    r"|board[- ]certified|diploma|fellowship"
+    r"|[A-Z]{2,5}(?:-[A-Z]{2,5})?\s+(?:certified|designation|licen[sc]e))\b",
+    re.IGNORECASE,
+)
+#: An OUTCOME figure, not any digit. A first attempt matched `\d` and reverted
+#: "supporting operation frequencies up to 100 MHz" and "using Microsoft 365" —
+#: a technical spec and a product name, neither of which is a claim anyone can
+#: be caught out on. Replaying the run's real flags through it cleared only 45%
+#: where the triage said two thirds should clear.
+#:
+#: What actually matters is a figure the candidate would have to defend: a
+#: percentage, a money amount, or a count of things served or handled. Units of
+#: measurement are excluded by shape, so this stays field-neutral — an
+#: electrical bullet may say 100 MHz and a lab bullet 50 mL without either
+#: being an achievement claim.
+_MEASUREMENT_UNIT = (
+    r"(?:[munkmgt]?(?:hz|hertz|b|bps|s|sec|secs|v|a|w|wh|j|n|pa|bar|m|l|g|"
+    r"ohm|ohms|bit|bits|byte|bytes|px|dpi|fps|rpm|psi|k)|"
+    r"mhz|ghz|khz|mb|gb|kb|tb|ms|us|ns|kv|ma|mm|cm|km|kg|lb|lbs|ml|mol|"
+    r"deg|degrees|celsius|fahrenheit|inch|inches|ft|volts?|amps?|watts?)"
+)
+_INVENTED_FIGURE = re.compile(
+    r"\d[\d,.]*\s*%"                       # a percentage
+    r"|[$£€]\s*\d"                          # a money amount
+    r"|\b\d[\d,.]*\+?\s+"                  # or a count of things, where the
+    rf"(?!{_MEASUREMENT_UNIT}\b)"          # following word is not a unit
+    r"(?:[a-z][a-z-]*\s+){0,2}"            # (allowing "50+ concurrent users")
+    r"[a-z][a-z-]{3,}s\b",
+    re.IGNORECASE,
+)
+
+
+#: A figure attached to a change verb is an outcome claim whatever its shape.
+#: "decreasing post-synthesis bugs from 12 per week to 5" carries no percentage
+#: and no plural after the number, so the figure rule alone missed it — but it
+#: is exactly the kind of number a candidate has to defend.
+_CHANGE_VERB = re.compile(
+    r"\b(?:reduc\w*|cut\w*|decreas\w*|increas\w*|improv\w*|boost\w*|rais\w*|"
+    r"lower\w*|sav\w*|shorten\w*|accelerat\w*|grew|grow\w*|doubl\w*)\b",
+    re.IGNORECASE,
+)
+_ANY_DIGIT = re.compile(r"\d")
+
+
+def _claim_needs_reverting(phrase: str, revert_only_high_risk: bool) -> bool:
+    """Whether a flagged claim is serious enough to blank the bullet.
+
+    Under the strict policy (normal mode) every flagged claim reverts, because
+    that mode is not licensed to invent anything. Under the light policy
+    (aggressive) only credentials and figures do.
+    """
+    if not revert_only_high_risk:
+        return True
+    if not phrase:
+        # No phrase means the judge could not say what it objected to. Keep the
+        # cautious reading and revert: a claim nobody can inspect is not one to
+        # wave through.
+        return True
+    if _CREDENTIAL_CLAIM.search(phrase) or _INVENTED_FIGURE.search(phrase):
+        return True
+    return bool(_CHANGE_VERB.search(phrase) and _ANY_DIGIT.search(phrase))
+
+
+def _phrase_in_bullet(phrase: str, bullet: str) -> bool:
+    """Whether a judge-quoted phrase really occurs in the bullet, ignoring
+    markup, case, spacing and surrounding punctuation or quotes."""
+    def _norm(text: str) -> str:
+        return " ".join(re.findall(r"[a-z0-9%+#]+", _audit_text(text).lower()))
+
+    wanted = _norm(phrase)
+    return not wanted or wanted in _norm(bullet)
 
 
 def apply_grounding_verdicts(
     selection: StructuredSelection,
     id_map: dict[int, tuple[str, int]],
     verdicts: Any,
+    revert_only_high_risk: bool = False,
+    observed: list[str] | None = None,
 ) -> list[str]:
     """Blank out bullets the judge flagged so they render canonical.
 
-    Returns "entry_id[index]: ungrounded domain claim '<phrase>'" reasons.
-    Malformed verdicts (bad ids, missing fields, wrong types) are ignored —
-    the audit must never be able to break a build.
+    Returns "entry_id[index]: ungrounded domain claim '<phrase>'" reasons for
+    the bullets actually reverted. Malformed verdicts (bad ids, missing fields,
+    wrong types) are ignored — the audit must never be able to break a build.
+
+    With `revert_only_high_risk`, claims outside the credential/figure classes
+    are left standing and appended to `observed` instead. They are recorded
+    rather than dropped: a claim the pipeline decided to allow should still be
+    inspectable, and counting it as a fallback would misreport a bullet that
+    was never reverted.
     """
     flagged: list[str] = []
     if not isinstance(verdicts, list):
@@ -3329,11 +4760,66 @@ def apply_grounding_verdicts(
         provided = selection.bullets.get(entry_id)
         if provided is None or index >= len(provided) or not str(provided[index]).strip():
             continue
-        provided[index] = ""
-        phrase = " ".join(str(verdict.get("phrase") or "").split())[:60]
+        full_phrase = " ".join(str(verdict.get("phrase") or "").split())
+        if full_phrase and not _phrase_in_bullet(full_phrase, str(provided[index])):
+            # The judge quoted words this bullet does not contain: its verdict
+            # belongs to another item (misnumbered ids). Measured 2026-09-14:
+            # 9 of 125 flags over three repeat audits of the same five builds.
+            continue
+        phrase = full_phrase[:60]
         detail = f" {phrase!r}" if phrase else ""
+        if not _claim_needs_reverting(phrase, revert_only_high_risk):
+            if observed is not None:
+                observed.append(
+                    f"{entry_id}[{index}]: allowed light fabrication{detail}"
+                )
+            continue
+        trimmed = _cut_flagged_final_clause(str(provided[index]), full_phrase)
+        if trimmed is not None:
+            provided[index] = trimmed
+            if observed is not None:
+                observed.append(f"{entry_id}[{index}]: trimmed ungrounded clause{detail}")
+            continue
+        provided[index] = ""
         flagged.append(f"{entry_id}[{index}]: ungrounded domain claim{detail}")
     return flagged
+
+
+_CLAUSE_CONNECTORS = {"to", "for", "by", "with", "across", "in", "within", "while", "and", "of", "on", "as", "at",
+                      "the", "a", "an", "its", "their", "our"}
+
+
+def _cut_flagged_final_clause(bullet: str, phrase: str) -> str | None:
+    """The bullet minus a flagged claim that sits in its final clause, else None.
+
+    Reverting the whole bullet for "…, serving as a hands-on example for STEM
+    learners" threw away 14 of 15 rewrites on an off-domain page, leaving 17
+    one-line originals (2026-09-15). A claim mid-sentence still reverts.
+    """
+    tokens = re.findall(r"[A-Za-z0-9]+", phrase)
+    if not tokens:
+        return None
+    gap = r"(?:[^A-Za-z0-9]|\\text(?:bf|it)\{)+"
+    matches = list(re.finditer(gap.join(map(re.escape, tokens)), bullet, re.IGNORECASE))
+    if not matches or re.search(r"[A-Za-z0-9]", bullet[matches[-1].end():]):
+        return None
+    start = matches[-1].start()
+    comma = bullet.rfind(",", 0, start)
+    # Back up to the comma only when it opens a clause ("…, cutting print time
+    # by 25%"), never a list: "biosensor, SSD1306 display, and Arduino Nano
+    # into…" lost its real last item that way.
+    lead = bullet[comma + 1:start].split() if comma != -1 else []
+    if lead and len(lead) <= 6 and (lead[0].lower().endswith("ing") or lead[0].lower() in {"to", "for", "by", "with", "across", "within", "while"}):
+        start = comma
+    elif comma != -1 and not lead:
+        start = comma
+    words = bullet[:start].rstrip(" ,;").split()
+    while words and words[-1].lower() in _CLAUSE_CONNECTORS:
+        words.pop()
+    kept = " ".join(words).rstrip(" ,;")
+    if len(words) < 8 or kept.count("{") != kept.count("}") or kept.count("(") != kept.count(")"):
+        return None
+    return kept + "."
 
 
 # Skills rewrite: a real LLM pass over the Skills section (strong-aggressive
@@ -3546,6 +5032,9 @@ def normalize_skills_rewrite_payload(
             lowered = item.lower()
             if allowed and lowered not in allowed:
                 continue  # neither owned nor a sanctioned JD-tool injection — dropped, never rendered
+            if (allow_unowned and re.fullmatch(r"[a-z][a-z ]*", item)
+                    and lowered not in anchor_set and lowered not in jd_display):
+                continue  # a plain word ("healthcare") is a domain, not a skill-line item
             if lowered in seen:
                 continue
             seen.add(lowered)
@@ -3618,7 +5107,7 @@ def apply_llm_skills_rewrite(
         if label_match and items:
             items = list(items)
             existing_lower = {i.lower() for i in items}
-            baseline_items = [i.strip() for i in label_match.group(3).split(",") if i.strip()]
+            baseline_items = _split_skill_items(label_match.group(3))
             guaranteed = [
                 i for i in baseline_items
                 if i.lower() in jd_lower and i.lower() not in existing_lower
@@ -3681,6 +5170,7 @@ def retarget_header_tech(
     header: str,
     tools: list[str],
     grounding: str,
+    skill_anchors: tuple[str, ...] = (),
 ) -> tuple[str | None, str | None]:
     """Replace the header's \\textit{...} tech list with listing-aimed tools.
 
@@ -3710,6 +5200,14 @@ def retarget_header_tech(
         if found is None:
             return None, f"ungrounded tool {cleaned[:40]!r}"
         canonical_casing = found.group(0)
+        # Grounded only as a plain lowercase word that is not a listed skill,
+        # it names a practice, not a tool: "PCB Design" became "firmware,
+        # hardware integration". pytest / oscilloscopes stay (listed skills).
+        if re.fullmatch(r"[a-z][a-z -]*", canonical_casing) and not any(
+            _matches_skill_anchor(form, skill_anchors)
+            for form in (canonical_casing, canonical_casing.removesuffix("s"))
+        ):
+            return None, f"not a tool name {canonical_casing[:40]!r}"
         if canonical_casing not in grounded:
             grounded.append(canonical_casing)
 
@@ -3849,43 +5347,255 @@ def _bold_jd_tools(text: str, jd_tools: tuple[str, ...], max_bold: int) -> str:
     return text
 
 
+#: An acronym carrying no case information — the shape a real tool (SCADA, PLC)
+#: and a country (USA, NSW) share, which is why shape alone cannot separate them.
+#: Digits and the punctuation real names use are allowed so CI/CD, TCP/IP, AD&D
+#: and ISO9001 are all tested as single tokens.
+_BARE_ACRONYM = re.compile(r"[A-Z][A-Z0-9./&+-]{1,7}")
+
+
+# Skill-line category of a known term; anything unlisted is a generic tool.
+_SKILL_CATEGORY_MAP = {
+    "tools": {"servicenow", "jira", "zendesk", "salesforce", "splunk", "datadog",
+              "grafana", "prometheus", "nagios", "sccm", "intune", "jamf", "autopilot",
+              "exchange", "sharepoint", "active directory", "group policy", "wsus",
+              "new relic", "pagerduty", "confluence", "notion", "asana", "trello",
+              "figma", "sketch", "photoshop", "illustrator", "blender", "maya",
+              "autocad", "solidworks", "matlab", "labview", "jmeter", "postman",
+              "swagger", "storybook", "microsoft suite", "google suite", "google workspace",
+              "office 365", "microsoft 365", "microsoft teams"},
+    "frameworks": {"spring", "spring boot", ".net", "asp.net", "django", "rails",
+                   "laravel", "express", "nest.js", "next.js", "nuxt", "vue", "angular",
+                   "svelte", "flutter", "react native", "xamarin", "ionic",
+                   "pytorch", "keras", "opencv", "nltk", "spacy"},
+    "platforms": {"aws", "azure", "gcp", "google cloud", "heroku", "digitalocean",
+                  "kubernetes", "docker compose", "vmware", "hyper-v", "proxmox",
+                  "supabase", "firebase", "vercel", "netlify", "github", "gitlab",
+                  "bitbucket"},
+    "languages": {"kotlin", "swift", "go", "golang", "rust", "scala", "r", "julia",
+                  "perl", "ruby", "php", "lua", "elixir", "haskell", "powershell",
+                  "bash"},
+}
+_SKILL_CATEGORY_FOR = {term: cat for cat, terms in _SKILL_CATEGORY_MAP.items() for term in terms}
+
+
+# Functional families, for deciding whether a skill the LISTING asks for is
+# adjacent to something the CANDIDATE already has. Separate from
+# _SKILL_CATEGORY_MAP above, which answers a different question (which Skills
+# LINE an item belongs on, e.g. "Languages" vs "Tools").
+#
+# The rule this serves: aggressive mode may add a skill only when the candidate
+# already owns something in the same family — PostgreSQL/SQLite owner offered
+# MySQL is a defensible substitution; a candidate with no quality-audit or
+# regulated-manufacturing history anywhere is not "adjacent" to IATF 16949.
+# Measured 2026-09-16 on freshly harvested Discord listings: aggressive builds
+# put "IATF 16949, ISO 9001, FMEA, SPC" and "GMP, GxP, CAPAs" on a computer
+# engineering student's resume — three or four acronyms asserting an entire
+# licensed discipline at once.
+#
+# Deliberately spans non-software fields: this bot tailors nursing, legal,
+# mechanical and teaching resumes too, and a software-only taxonomy would fail
+# closed on all of them and block every legitimate addition.
+_SKILL_FAMILIES = {
+    "languages": {
+        "python", "java", "javascript", "typescript", "c", "c++", "c#", "go",
+        "golang", "rust", "kotlin", "swift", "scala", "ruby", "php", "perl",
+        "r", "julia", "matlab", "bash", "powershell", "sql", "vhdl",
+        "verilog", "systemverilog", "assembly", "fortran", "cobol", "lua",
+    },
+    "databases": {
+        "postgresql", "postgres", "mysql", "sqlite", "oracle", "sql server",
+        "mssql", "mongodb", "redis", "cassandra", "dynamodb", "snowflake",
+        "bigquery", "redshift", "mariadb", "neo4j", "elasticsearch", "supabase",
+    },
+    "cloud": {
+        "aws", "azure", "gcp", "google cloud", "heroku", "digitalocean",
+        "cloudformation", "terraform", "lambda", "ec2", "s3", "vnet",
+    },
+    "containers_ci": {
+        "docker", "kubernetes", "jenkins", "ci/cd", "github actions", "gitlab ci",
+        "circleci", "travis", "ansible", "puppet", "helm", "argo", "devops",
+    },
+    "testing": {
+        "pytest", "playwright", "selenium", "cypress", "junit", "jest", "mocha",
+        "testng", "jmeter", "loadrunner", "postman", "soapui", "cucumber",
+        "unit testing", "integration testing", "test automation",
+    },
+    "ml": {
+        "tensorflow", "pytorch", "keras", "scikit-learn", "sklearn", "pandas",
+        "numpy", "scipy", "opencv", "nltk", "spacy", "hugging face",
+        "machine learning", "deep learning", "llm", "llms", "nlp",
+    },
+    "frontend": {
+        "react", "angular", "vue", "svelte", "next.js", "nuxt", "html", "css",
+        "sass", "tailwind", "bootstrap", "jquery", "webpack", "vite",
+    },
+    "backend_web": {
+        "node.js", "express", "django", "flask", "fastapi", "spring",
+        "spring boot", "rails", "laravel", ".net", "asp.net", "graphql",
+        "rest", "restful", "restful apis", "grpc",
+    },
+    "cad": {
+        "solidworks", "autocad", "fusion360", "onshape", "catia", "siemens nx",
+        "creo", "inventor", "revit", "sketchup", "freecad", "cad",
+    },
+    "eda_hardware": {
+        "altium", "kicad", "eagle", "quartus", "quartus ii", "vivado",
+        "multisim", "ltspice", "cadence", "synopsys", "modelsim", "pspice",
+        "fpga", "pcb", "stm32", "arduino", "raspberry pi", "mplab",
+    },
+    "lab_instruments": {
+        "oscilloscope", "logic analyzer", "multimeter", "spectrum analyzer",
+        "function generator", "power supply", "soldering", "labview",
+        "thermal desktop", "abaqus", "ls-dyna", "star-ccm+", "ansys", "comsol",
+        "simulink",
+    },
+    "manufacturing_quality": {
+        "iso 9001", "iso9001", "iatf 16949", "iatf16949", "fmea", "spc",
+        "apqp", "ppap", "msa", "six sigma", "lean manufacturing", "lean",
+        "kaizen", "qms", "8d", "root cause analysis", "gd&t", "as9100",
+        "quality management", "iso 13485",
+    },
+    "pharma_regulatory": {
+        "gmp", "cgmp", "gxp", "glp", "gcp", "capa", "capas", "21 cfr part 11",
+        "fda", "iso 14971", "validation protocols", "deviation management",
+        "pharmacovigilance",
+    },
+    "clinical": {
+        "epic", "cerner", "meditech", "pacs", "emr", "ehr", "phlebotomy",
+        "bls", "acls", "patient care", "triage", "medication administration",
+    },
+    "accounting_finance": {
+        "quickbooks", "xero", "sap", "netsuite", "oracle financials", "excel",
+        "gaap", "ifrs", "sox", "accounts payable", "accounts receivable",
+        "financial modelling", "financial modeling",
+    },
+    "legal": {
+        "westlaw", "lexisnexis", "clio", "contract review", "due diligence",
+        "litigation support", "legal research",
+    },
+    "education": {
+        "lesson planning", "curriculum development", "classroom management",
+        "differentiated instruction", "iep", "assessment design", "tutoring",
+    },
+    "office_collab": {
+        "microsoft office", "ms office", "microsoft suite", "excel",
+        "powerpoint", "word", "outlook", "google workspace", "sharepoint",
+        "jira", "confluence", "asana", "trello", "notion", "slack",
+        "microsoft teams", "power bi", "tableau", "looker",
+    },
+    "version_control": {
+        "git", "github", "gitlab", "bitbucket", "svn", "mercurial",
+    },
+}
+
+_SKILL_FAMILY_FOR = {
+    term: family for family, terms in _SKILL_FAMILIES.items() for term in terms
+}
+
+
+def skill_family(term: str) -> str | None:
+    """Functional family of a skill name, or None when it is not recognised."""
+    core = re.sub(r"\(.*?\)", " ", str(term or "")).strip().strip(".,;:()[]{}'\"").lower()
+    core = re.sub(r"\s+", " ", core)
+    if not core:
+        return None
+    if core in _SKILL_FAMILY_FOR:
+        return _SKILL_FAMILY_FOR[core]
+    # "ISO 9001:2015", "Python 3", "C / C++": judge on the recognisable head.
+    # The colon split runs FIRST — stripping trailing digits from
+    # "iso 9001:2015" eats the 9001 too and leaves a bare "iso".
+    for candidate in (
+        core.split(":")[0].strip(),
+        core.rstrip("0123456789.: ").strip(),
+        core.split("/")[0].strip(),
+    ):
+        if candidate and candidate in _SKILL_FAMILY_FOR:
+            return _SKILL_FAMILY_FOR[candidate]
+    return None
+
+
+def skill_is_adjacent(term: str, owned_terms) -> bool:
+    """Whether `term` sits in a family the candidate already has something in.
+
+    Fails CLOSED: a term whose family is unrecognised is NOT adjacent. A
+    guardrail that waves through everything it does not recognise is not a
+    guardrail, and the cost of failing closed is a missed keyword rather than
+    a claim the candidate cannot defend in an interview.
+    """
+    family = skill_family(term)
+    if family is None:
+        return False
+    return any(skill_family(owned) == family for owned in owned_terms)
+
+
+MAX_INJECTED_SKILLS = 4
+
+
+def _label_takes_category(label_text: str, category: str) -> bool:
+    """Whether a Skills line labelled `label_text` is the home for a category.
+    "Design Tools" is a specialist line, not the generic tools bucket: school
+    subjects and QA tools were filed under it (2026-09-15)."""
+    return label_text.startswith(category) or label_text in category
+
+
+def _is_generic_skill_line(line: str) -> bool:
+    """Only a generic line takes uncategorised leftovers."""
+    label = re.match(r"^\s*\\textbf\{([^}]*)\}", line)
+    return bool(label) and label.group(1).lower().startswith(("tools", "technolog", "other", "additional"))
+
+
 def _inject_jd_tools_into_skills(
     tail: str, jd_tools: tuple[str, ...], skill_anchors: tuple[str, ...],
 ) -> str:
-    """Add JD-extracted tools to the Skills section for ATS keyword coverage."""
+    """Add JD-extracted tools to the Skills section for ATS keyword coverage.
+
+    Held to a STRICTER admission test than bullet injection, because the two
+    ask different questions. A bullet says the candidate did something with a
+    term, in a sentence a reader can weigh. A Skills line asserts the term flat,
+    with no context, and it is the first thing an ATS parses — so a token that
+    is not a tool reads as nonsense rather than as a stretch.
+
+    `_extract_jd_tools` has two passes: curated names, then SHAPE. Pass 2 is
+    what made the function field-neutral (nursing, legal, mechanical and
+    teaching postings went from zero extracted terms to 5-10), and it is also
+    what cannot tell SCADA from a country: a bare all-caps token has the same
+    shape either way. Measured on a 74-listing aggressive run, 184 ungrounded
+    acronyms reached the Skills lines against HEAD's 8 — **133 of them inserted
+    here, not written by the model** — including `USA`, `LATAM`, `NSW`, `AUD`,
+    `BAY` and `ET27` presented as tools.
+
+    So bare ALL-CAPS acronyms are admitted here only when curated. Mixed-case
+    shape names ("QuickBooks", "PowerSchool", "LexisNexis") still pass on shape,
+    because their spelling genuinely is evidence. On that run the rule blocks
+    164 of the 184 while keeping AWS, SOX, GDPR, CI/CD, TCP/IP, CNC, PLC, HFSS,
+    CPR and PIPEDA.
+
+    Pass 2 is untouched everywhere else: the prompt may still offer these terms
+    for a bullet, where the model has to find them a plausible home.
+    """
     if not jd_tools:
         return tail
     anchor_lower = {a.lower() for a in skill_anchors}
     tail_lower = tail.lower()
-    new_tools = [t for t in jd_tools if t.lower() not in anchor_lower and t.lower() not in tail_lower]
+    curated = {t.lower() for t in (_KNOWN_TECH_TERMS | _KNOWN_DOMAIN_TERMS)}
+    listed = tuple(item.lower() for item in _collect_skills_items(tail))
+    new_tools: list[str] = []
+    for t in jd_tools:
+        if (
+            t.lower() not in anchor_lower
+            and t.lower() not in tail_lower
+            and not _skill_already_listed(t, listed + tuple(n.lower() for n in new_tools))
+            and (not _BARE_ACRONYM.fullmatch(t) or t.lower() in curated)
+        ):
+            new_tools.append(t)
+    # Uncapped, one QA posting appended 16 terms to "Design Tools" (2026-09-15);
+    # jd_tools lists curated names first, so the cap keeps the strongest.
+    new_tools = new_tools[:MAX_INJECTED_SKILLS]
     if not new_tools:
         return tail
 
-    _CATEGORY_MAP = {
-        "tools": {"servicenow", "jira", "zendesk", "salesforce", "splunk", "datadog",
-                  "grafana", "prometheus", "nagios", "sccm", "intune", "jamf", "autopilot",
-                  "exchange", "sharepoint", "active directory", "group policy", "wsus",
-                  "new relic", "pagerduty", "confluence", "notion", "asana", "trello",
-                  "figma", "sketch", "photoshop", "illustrator", "blender", "maya",
-                  "autocad", "solidworks", "matlab", "labview", "jmeter", "postman",
-                  "swagger", "storybook", "microsoft suite", "google suite", "google workspace",
-                  "office 365", "microsoft 365", "microsoft teams"},
-        "frameworks": {"spring", "spring boot", ".net", "asp.net", "django", "rails",
-                       "laravel", "express", "nest.js", "next.js", "nuxt", "vue", "angular",
-                       "svelte", "flutter", "react native", "xamarin", "ionic",
-                       "pytorch", "keras", "opencv", "nltk", "spacy"},
-        "platforms": {"aws", "azure", "gcp", "google cloud", "heroku", "digitalocean",
-                      "kubernetes", "docker compose", "vmware", "hyper-v", "proxmox",
-                      "supabase", "firebase", "vercel", "netlify", "github", "gitlab",
-                      "bitbucket"},
-        "languages": {"kotlin", "swift", "go", "golang", "rust", "scala", "r", "julia",
-                      "perl", "ruby", "php", "lua", "elixir", "haskell", "powershell",
-                      "bash"},
-    }
-    category_for: dict[str, str] = {}
-    for cat, terms in _CATEGORY_MAP.items():
-        for term in terms:
-            category_for[term] = cat
+    category_for = _SKILL_CATEGORY_FOR
 
     buckets: dict[str, list[str]] = {}
     for tool in new_tools:
@@ -3902,7 +5612,7 @@ def _inject_jd_tools_into_skills(
             if label_match:
                 label_text = label_match.group(2).lower().rstrip(":")
                 for cat, tools in list(buckets.items()):
-                    if cat in label_text or label_text in cat:
+                    if _label_takes_category(label_text, cat):
                         has_break = line.rstrip().endswith("\\\\")
                         core = line.rstrip()
                         if has_break:
@@ -3924,10 +5634,8 @@ def _inject_jd_tools_into_skills(
         for i, ln in enumerate(out_lines):
             if ln.strip().startswith("\\section*"):
                 in_skills_fb = "skills" in ln.lower()
-            if in_skills_fb:
-                stripped = ln.rstrip()
-                if stripped.endswith("\\\\") and "\\textbf{" in stripped:
-                    last_skills_idx = i
+            if in_skills_fb and ln.rstrip().endswith("\\\\") and _is_generic_skill_line(ln):
+                last_skills_idx = i
         if last_skills_idx >= 0:
             stripped = out_lines[last_skills_idx].rstrip()
             core = stripped[:-2].rstrip()
@@ -3991,6 +5699,149 @@ def _course_line_length(
     return max(1, min(len(items), high, max(low, relevant)))
 
 
+# Matryoshka dimension used to rank Skills-line items against the job
+# description. Skill strings are short (1-3 tokens), so this is a coarse
+# "is this even in the neighborhood" signal, not fine-grained retrieval --
+# 128-d loses negligible ranking quality over 384-d for that use (checked
+# empirically on the same nomic-embed-text-v1.5 model: pairwise orderings
+# over a sample of owned-skill lists against several job descriptions were
+# identical between 128-d and 384-d in every case tried) while embedding
+# roughly 3x faster, and the whole pass has to stay cheap enough to run on
+# every build in every mode, not just strong-aggressive.
+_SKILLS_SEMANTIC_DIM = 128
+
+# A skill's semantic score below this (cosine similarity, roughly [0,1] after
+# the +1/2 shift -- see _semantic_skill_scores) is treated as "no signal",
+# not "irrelevant": nomic-embed-text similarity for genuinely unrelated short
+# strings rarely goes near 0, so treating low-but-nonzero scores as strong
+# signal would rank noise. Items below this floor keep their lexical-only
+# relevance instead of being promoted by a weak semantic score.
+_SKILLS_SEMANTIC_FLOOR = 0.15
+
+# Minimum coefficient of variation (stdev/mean) before the semantic tier is
+# allowed to reorder anything. Measured on this host with nomic-embed-text-v1.5
+# over real skill lists and JDs:
+#
+#   service-design JD, 3 items ........ 0.061   must not reorder
+#   irrelevant JD, 8 items ............ 0.061   must not reorder
+#   generic-admin JD, 8 items ......... 0.066   must not reorder
+#   power-distribution JD, 3 items .... 0.087   must not reorder
+#   web JD, 8 items ................... 0.154   must reorder
+#   hardware JD, 8 items .............. 0.161   must reorder
+#   web JD, 3 items ................... 0.196   must reorder
+#
+# The gap between 0.087 and 0.154 is the whole separation, so 0.12 sits in it.
+# Item count does NOT drive this: eight items against an irrelevant posting
+# score as flat (0.061) as three do.
+_SKILLS_SEMANTIC_MIN_SPREAD = 0.12
+
+# Default per-line keep fraction applied by render_structured_resume's own
+# call into reorder_skills_for_keywords when a profile has not configured its
+# own cap (max_skill_items_per_line=0, skills_generosity=100 -- the
+# RenderConfig defaults). reorder_skills_for_keywords itself keeps its
+# documented "cap 0 == no cap, reorder-only" contract for direct callers
+# (tests rely on this); this constant only changes what the RENDER PIPELINE
+# passes in when a profile hasn't opted into a cap of its own. Without some
+# default cap here, a Skills line was reordered but never actually
+# FILTERED -- everything still rendered, just reshuffled -- which is the root
+# of the "Skills is byte-identical across every job" defect this exists to
+# fix. 75 keeps three quarters of each line (drops at most a quarter by
+# default); the floor inside reorder_skills_for_keywords (min 4 items / 60%
+# of the line, whichever is smaller drop) still applies on top, so a short or
+# generic JD can't collapse a category to 0-1 items.
+_SKILLS_DEFAULT_FILTER_GENEROSITY = 75
+
+
+def _semantic_relevance_threshold(scores: dict[str, float]) -> float:
+    """Adaptive cutoff for "this owned skill is semantically relevant".
+
+    A fixed absolute cosine cutoff does not work for short skill strings:
+    measured over real profile skill lists against real job descriptions,
+    nomic-embed-text similarity for two UNRELATED short tech terms (e.g.
+    "React" against a hardware-only JD) still lands around 0.40-0.55, in the
+    same range as genuinely related terms -- there is no single global score
+    that cleanly separates them. What DOES separate them is each item's score
+    relative to the rest of that candidate's own skill list against THIS job
+    description, so the cutoff is computed per call: mean + 0.5 standard
+    deviations of the scores actually produced, floored at
+    _SKILLS_SEMANTIC_FLOOR so a near-uniform score distribution (e.g. a very
+    short/generic JD) does not mark everything "relevant".
+    """
+    import statistics
+
+    values = list(scores.values())
+    if len(values) < 3:
+        return _SKILLS_SEMANTIC_FLOOR
+    mean = statistics.fmean(values)
+    stdev = statistics.pstdev(values)
+    if mean <= 0 or (stdev / mean) < _SKILLS_SEMANTIC_MIN_SPREAD:
+        # No signal: the JD does not distinguish these items, so promoting
+        # anything is noise. mean + 0.5*stdev is a RELATIVE cutoff and always
+        # selects roughly the top third, however irrelevant the posting --
+        # _SKILLS_SEMANTIC_FLOOR was meant to prevent that but at 0.15 never
+        # binds, because unrelated short tech terms still score 0.40-0.55.
+        # Refusing outright is the only thing that does.
+        return max(values) + 1.0
+    return max(_SKILLS_SEMANTIC_FLOOR, mean + 0.5 * stdev)
+
+
+# Above this many candidate items, skip the semantic pass entirely (lexical
+# tiers still run). Bounds the worst-case per-build cost: measured on this
+# host, the engine's batch encode path runs ~800ms/item and never caches
+# (see _semantic_skill_scores), so an unbounded item count could make a
+# single build take tens of seconds. A Skills section this large is already
+# past what any of the four category lines render meaningfully anyway.
+_SKILLS_SEMANTIC_MAX_ITEMS = 40
+
+
+def _semantic_skill_scores(items: list[str], jd_text: str) -> dict[str, float] | None:
+    """Cosine-similarity score of each owned skill string against the JD text.
+
+    Returns None (never raises) when the semantic engine, its weights, or
+    numpy are unavailable, when jd_text is empty, or when there are more than
+    _SKILLS_SEMANTIC_MAX_ITEMS candidates -- callers must fall back to pure
+    lexical relevance in that case. This runs on hosts without the nomic
+    model downloaded, and a resume build must never fail because this
+    optional ranking pass could not run.
+
+    Items are embedded ONE AT A TIME rather than as a single batch. Measured
+    on this host (nomic-embed-text-v1.5 via the sentence-transformers
+    fallback backend, no GPU): a batch call amortizes per-call overhead
+    better on a COLD cache (~800ms/item vs ~2.4s/item sequential), but the
+    engine's LRU only caches single-text calls, never batch ones. A
+    candidate's owned skill strings are the same across every build for that
+    profile, so encoding them one at a time means every build after the
+    first (in this process's lifetime) hits the cache and pays ~0ms for
+    those items -- only a never-before-seen item or the JD query itself
+    (always a fresh single string, and also cached) costs real inference
+    time. For a long-running bot process this wins heavily on steady-state
+    latency at the cost of a slower first build per profile.
+    """
+    if not items or not jd_text.strip() or len(items) > _SKILLS_SEMANTIC_MAX_ITEMS:
+        return None
+    try:
+        from services.semantic.engine import get_semantic_engine
+        from services.semantic.prompts import TASK_SEARCH_DOC, TASK_SEARCH_QUERY
+
+        engine = get_semantic_engine()
+        query_vec = engine.encode(
+            jd_text[:4000], dim=_SKILLS_SEMANTIC_DIM, task_type=TASK_SEARCH_QUERY
+        )
+        if query_vec is None:
+            return None
+        scores: dict[str, float] = {}
+        for item in items:
+            vec = engine.encode(item, dim=_SKILLS_SEMANTIC_DIM, task_type=TASK_SEARCH_DOC)
+            if vec is None:
+                return None
+            scores[item] = float(vec @ query_vec)  # both L2-normalized -> cosine similarity
+        return scores
+    except Exception:
+        # Missing weights, missing optional deps, OOM, whatever -- the
+        # deterministic lexical path below still runs on its own.
+        return None
+
+
 def _rewrite_skills_for_jd(
     tail: str,
     jd_tools: tuple[str, ...],
@@ -3998,48 +5849,46 @@ def _rewrite_skills_for_jd(
     skill_anchors: tuple[str, ...],
     max_items: int = 0,
     generosity: int = 100,
+    jd_text: str = "",
+    min_item_fraction: float = 0.0,
+    min_items_floor: int = 0,
 ) -> str:
-    """Rewrite skills section to match JD keywords (strong-aggressive only).
+    """Rewrite skills section to match JD keywords, reordering and (when a
+    cap/generosity is set) filtering each line down to what is actually
+    relevant to THIS listing.
 
     JD-relevant canonical items lead, JD tools are inserted into their
     categorical lines, and the remaining canonical items follow (previously
     they were silently dropped, leaving gutted lines like "Languages: C,
     SQL"). `max_items` caps each line with the normal-mode reorder's
     semantics: only unmatched trailing items are cut, matched/JD items always
-    survive the cap. Relevance uses whole-token matching so a single-letter
-    item ("C") can't ride substring noise.
+    survive the cap. Relevance is lexical (whole-token matching, so a
+    single-letter item like "C" can't ride substring noise) OR-ed with
+    semantic similarity against `jd_text` when the local semantic engine is
+    available (see _semantic_skill_scores) -- this is what lets an owned
+    skill the JD never names verbatim (e.g. "Altium" against a posting that
+    says "PCB layout") surface anyway. Every emitted item is still drawn only
+    from what `tail` already lists (owned) plus the sanctioned jd_tools
+    injection -- this function only reorders/filters, it never invents.
+
+    `min_item_fraction`/`min_items_floor` set a stable minimum per line: at
+    least `min_items_floor` items (or the whole line if it has fewer) are
+    always kept, and at most `1 - min_item_fraction` of a line is ever
+    dropped -- chosen so a short/generic JD can't collapse a category to 0-1
+    items, which would read as a rendering bug rather than tailoring.
     """
-    if not jd_tools and not keywords:
+    if not jd_tools and not keywords and not jd_text.strip():
         return tail
+
+    semantic_scores = _semantic_skill_scores(_collect_skills_items(tail), jd_text)
+    semantic_threshold = (
+        _semantic_relevance_threshold(semantic_scores) if semantic_scores else _SKILLS_SEMANTIC_FLOOR
+    )
 
     all_kw = {k.lower().strip() for k in keywords if k.strip()}
     all_kw.update(t.lower().strip() for t in jd_tools if t.strip())
 
-    _CATEGORY_MAP = {
-        "tools": {"servicenow", "jira", "zendesk", "salesforce", "splunk", "datadog",
-                  "grafana", "prometheus", "nagios", "sccm", "intune", "jamf", "autopilot",
-                  "exchange", "sharepoint", "active directory", "group policy", "wsus",
-                  "new relic", "pagerduty", "confluence", "notion", "asana", "trello",
-                  "figma", "sketch", "photoshop", "illustrator", "blender", "maya",
-                  "autocad", "solidworks", "matlab", "labview", "jmeter", "postman",
-                  "swagger", "storybook", "microsoft suite", "google suite", "google workspace",
-                  "office 365", "microsoft 365", "microsoft teams"},
-        "frameworks": {"spring", "spring boot", ".net", "asp.net", "django", "rails",
-                       "laravel", "express", "nest.js", "next.js", "nuxt", "vue", "angular",
-                       "svelte", "flutter", "react native", "xamarin", "ionic",
-                       "pytorch", "keras", "opencv", "nltk", "spacy"},
-        "platforms": {"aws", "azure", "gcp", "google cloud", "heroku", "digitalocean",
-                      "kubernetes", "docker compose", "vmware", "hyper-v", "proxmox",
-                      "supabase", "firebase", "vercel", "netlify", "github", "gitlab",
-                      "bitbucket"},
-        "languages": {"kotlin", "swift", "go", "golang", "rust", "scala", "r", "julia",
-                      "perl", "ruby", "php", "lua", "elixir", "haskell", "powershell",
-                      "bash"},
-    }
-    category_for: dict[str, str] = {}
-    for cat, terms in _CATEGORY_MAP.items():
-        for term in terms:
-            category_for[term] = cat
+    category_for = _SKILL_CATEGORY_FOR
 
     jd_by_cat: dict[str, list[str]] = {}
     for tool in jd_tools:
@@ -4054,6 +5903,9 @@ def _rewrite_skills_for_jd(
     # Seeding `placed` also keeps such a tool out of the end-of-section
     # fallback append below, which is the other way a duplicate got in.
     placed: set[str] = {item.lower() for item in _collect_skills_items(tail)}
+    # Listing tools added across the whole section; uncapped, strong mode put 15
+    # of them in front of a "Design Tools" line (2026-09-15).
+    placed_new: list[str] = []
     out_lines: list[str] = []
     in_skills = False
     for line in tail.splitlines():
@@ -4070,11 +5922,11 @@ def _rewrite_skills_for_jd(
         if label_match:
             label_full = label_match.group(1)
             label_text = label_match.group(2).lower().rstrip(":")
-            items = [i.strip() for i in label_match.group(3).split(",") if i.strip()]
+            items = _split_skill_items(label_match.group(3))
 
             line_cat = None
-            for cat in _CATEGORY_MAP:
-                if cat in label_text or label_text in cat:
+            for cat in _SKILL_CATEGORY_MAP:
+                if _label_takes_category(label_text, cat):
                     line_cat = cat
                     break
 
@@ -4086,26 +5938,60 @@ def _rewrite_skills_for_jd(
                 if il in seen_lower:
                     continue
                 seen_lower.add(il)
-                if il in all_kw or any(
+                lexically_relevant = il in all_kw or any(
                     _whole_token_search(il, kw) or _whole_token_search(kw, il)
                     for kw in all_kw
+                )
+                semantic_score = semantic_scores.get(item) if semantic_scores else None
+                if lexically_relevant or (
+                    semantic_score is not None and semantic_score >= semantic_threshold
                 ):
                     relevant.append(item)
                 else:
                     rest.append(item)
 
+            # Within each bucket, items with a stronger semantic score lead --
+            # sort is stable, so items with no score (engine unavailable, or
+            # this item scored below the floor) keep their original relative
+            # order rather than being shuffled by a missing signal.
+            if semantic_scores:
+                relevant.sort(key=lambda i: -(semantic_scores.get(i) or 0.0))
+                rest.sort(key=lambda i: -(semantic_scores.get(i) or 0.0))
+
             jd_added: list[str] = []
             if line_cat and line_cat in jd_by_cat:
                 for tool in jd_by_cat[line_cat]:
                     tl = tool.lower()
-                    if tl not in seen_lower and tl not in placed:
+                    if tl not in seen_lower and tl not in placed and len(placed_new) < MAX_INJECTED_SKILLS:
                         jd_added.append(tool)
+                        placed_new.append(tool)
                         seen_lower.add(tl)
                     placed.add(tl)
 
             kept = relevant + jd_added
-            cap = skills_line_cap(len(items), max_items, generosity)
+            # A coursework line has already been sized by relevance upstream
+            # (`_course_line_length`, against the profile's own
+            # `course_item_bounds`), so the generic item cap must not size it a
+            # second time. Applying both trimmed a 3-course line the profile's
+            # floor had just set to 2 -- the floor exists because a section
+            # still has to look like a resume, and two courses under a
+            # "Relevant Courses" heading does not.
+            cap = 0 if "course" in label_text else skills_line_cap(
+                len(items), max_items, generosity
+            )
             if cap:
+                # Opt-in stable minimum -- off by default (min_items_floor=0,
+                # min_item_fraction=0.0), so a caller that asks for an exact
+                # cap still gets exactly that. Floor is the larger of
+                # min_items_floor and (1 - min_item_fraction) of the line,
+                # capped at the line's own length -- a 3-item line is never
+                # padded past what it actually has.
+                if min_items_floor > 0 or min_item_fraction > 0:
+                    floor = min(
+                        len(items),
+                        max(min_items_floor, round(len(items) * (1 - min_item_fraction))),
+                    )
+                    cap = max(cap, floor)
                 kept += rest[: max(0, cap - len(kept))]
             else:
                 kept += rest
@@ -4117,14 +6003,14 @@ def _rewrite_skills_for_jd(
     remaining = [
         t for cat_tools in jd_by_cat.values() for t in cat_tools
         if t.lower() not in placed
-    ]
+    ][: max(0, MAX_INJECTED_SKILLS - len(placed_new))]
     if remaining:
         in_skills_fb = False
         last_skills_idx = -1
         for i, ln in enumerate(out_lines):
             if ln.strip().startswith("\\section*"):
                 in_skills_fb = "skills" in ln.lower()
-            if in_skills_fb and ln.rstrip().endswith("\\\\") and "\\textbf{" in ln:
+            if in_skills_fb and ln.rstrip().endswith("\\\\") and _is_generic_skill_line(ln):
                 last_skills_idx = i
         if last_skills_idx >= 0:
             s = out_lines[last_skills_idx].rstrip()
@@ -4149,6 +6035,17 @@ def _filter_keywordless_bullets(
     (validation rejects, audit blanks, missing slots) are exempt — truthful
     filler beats a bare page — and scrapping stops before the page would
     drop below `min_visible` bullets.
+
+    Scrapping also stops at MIN_ENTRY_DEPTH per entry rather than at one. The
+    page-level `min_visible` guard is not enough on its own: profiles set their
+    own min_visible_bullets, and one that ships `min_visible_bullets: 1` gave
+    this filter licence to strip every entry to a single bullet. That is how
+    strong-aggressive bottomed out — 51% of its bullets carry no bold at all,
+    so nearly every tailored bullet was scrappable, and builds landed at five
+    entries with one bullet each (measured 2026-09-16: 19% of strong builds
+    stubbed 2+ entries; plain and aggressive stubbed none). An entry below
+    MIN_ENTRY_DEPTH reads as a stub whatever the contract says, so the same
+    structural floor the page-fit trim honours applies here.
     """
     all_kw = {k.lower().strip() for k in keywords if k.strip()}
     all_kw.update(t.lower().strip() for t in jd_tools if t.strip())
@@ -4171,7 +6068,10 @@ def _filter_keywordless_bullets(
     for entry_id, index in to_remove:
         if min_visible and total <= min_visible:
             break
-        if len(kept_indices.get(entry_id, [])) > 1 and index in kept_indices[entry_id]:
+        if (
+            len(kept_indices.get(entry_id, [])) > MIN_ENTRY_DEPTH
+            and index in kept_indices[entry_id]
+        ):
             kept_indices[entry_id].remove(index)
             ordered_keys.remove((entry_id, index))
             if tailored_flags is not None:
@@ -4295,6 +6195,7 @@ def _reconcile_skills_and_bullets(
     keywords: list[str] | None = None,
     min_items_per_line: int = 0,
     allow_unowned: bool = False,
+    own_skills: tuple[str, ...] = (),
 ) -> str:
     """Ensure bidirectional consistency between bolded bullet terms and skills:
     a term bolded in a bullet but missing from Skills gets added, AND a
@@ -4354,31 +6255,7 @@ def _reconcile_skills_and_bullets(
     if not original_for:
         return tail
 
-    _CATEGORY_MAP = {
-        "tools": {"servicenow", "jira", "zendesk", "salesforce", "splunk", "datadog",
-                  "grafana", "prometheus", "nagios", "sccm", "intune", "jamf", "autopilot",
-                  "exchange", "sharepoint", "active directory", "group policy", "wsus",
-                  "new relic", "pagerduty", "confluence", "notion", "asana", "trello",
-                  "figma", "sketch", "photoshop", "illustrator", "blender", "maya",
-                  "autocad", "solidworks", "matlab", "labview", "jmeter", "postman",
-                  "swagger", "storybook", "microsoft suite", "google suite", "google workspace",
-                  "office 365", "microsoft 365", "microsoft teams"},
-        "frameworks": {"spring", "spring boot", ".net", "asp.net", "django", "rails",
-                       "laravel", "express", "nest.js", "next.js", "nuxt", "vue", "angular",
-                       "svelte", "flutter", "react native", "xamarin", "ionic",
-                       "pytorch", "keras", "opencv", "nltk", "spacy"},
-        "platforms": {"aws", "azure", "gcp", "google cloud", "heroku", "digitalocean",
-                      "kubernetes", "docker compose", "vmware", "hyper-v", "proxmox",
-                      "supabase", "firebase", "vercel", "netlify", "github", "gitlab",
-                      "bitbucket"},
-        "languages": {"kotlin", "swift", "go", "golang", "rust", "scala", "r", "julia",
-                      "perl", "ruby", "php", "lua", "elixir", "haskell", "powershell",
-                      "bash"},
-    }
-    category_for: dict[str, str] = {}
-    for cat, terms in _CATEGORY_MAP.items():
-        for term in terms:
-            category_for[term] = cat
+    category_for = _SKILL_CATEGORY_FOR
 
     existing_tail_items: list[str] = []
     in_skills_scan = False
@@ -4410,7 +6287,19 @@ def _reconcile_skills_and_bullets(
     for term, original in original_for.items():
         already_present = _skill_already_listed(term, existing_tail_items_t)
         owned_or_jd = not add_allowed or _matches_skill_anchor(term, add_allowed)
-        if not already_present and owned_or_jd:
+        # A bolded plain word ("healthcare") is a domain, not a skill-line item.
+        plain_word = (re.fullmatch(r"[a-z][a-z ]*", original) is not None
+                      and not _matches_skill_anchor(term, skill_anchors)
+                      and term not in {t.lower() for t in jd_tools})
+        # Applies even under allow_unowned. That flag answers "may this
+        # candidate claim a skill they do not own", which strong-aggressive
+        # answers yes by design; it does NOT answer "is this string a skill at
+        # all". Conflating the two let a bolded "iCIMS" become the Skills
+        # section's only item — leeway over claims is not licence to list
+        # posting furniture.
+        if not names_a_skill(original):
+            continue
+        if not already_present and owned_or_jd and not plain_word:
             cat = category_for.get(term, "tools")
             missing.setdefault(cat, []).append(original)
 
@@ -4434,14 +6323,15 @@ def _reconcile_skills_and_bullets(
 
         label_full = label_match.group(1)
         label_text = label_match.group(2).lower().rstrip(":")
-        items = [i.strip() for i in label_match.group(3).split(",") if i.strip()]
+        items = _split_skill_items(label_match.group(3))
+        own_items = [i for i in items if _skill_already_listed(i, own_skills)] if own_skills else list(items)
 
         # Add: any bolded bullet term whose category matches this line and
         # isn't already present (fuzzy — two different bullets can bold
         # "React" and "React.js" as separate original_for entries; without
         # this they'd both get appended as near-duplicates of each other).
         for cat, terms in list(missing.items()):
-            if cat in label_text or label_text in cat:
+            if _label_takes_category(label_text, cat):
                 existing_lower: list[str] = [i.lower() for i in items]
                 for term_original in terms:
                     if not _skill_already_listed(term_original, tuple(existing_lower)):
@@ -4472,7 +6362,9 @@ def _reconcile_skills_and_bullets(
             # relevance-ranked pre-reconciliation content, so fall back to
             # it instead of deleting the line outright.
             items = pre_prune_items
-        elif min_items_per_line > 0 and len(items) < min_items_per_line:
+        elif min_items_per_line > 0 and (
+            len(items) < min_items_per_line or sum(item in own_items for item in items) < min_items_per_line
+        ):
             # Same floor, raised from "not empty" to a real minimum, and only
             # in strong-aggressive (the caller passes 0 everywhere else, so
             # normal and --aggressive keep the strict prune).
@@ -4493,6 +6385,15 @@ def _reconcile_skills_and_bullets(
             # what a skimming recruiter and an ATS both read first. The cap
             # still decides the ceiling. This only stops the floor falling to
             # one.
+            #
+            # Counted in the line's OWN items: added listing terms meeting the
+            # quota replaced "Design Tools: Fusion360, Multisim, Vivado" with
+            # "biology, physics, chemistry" (2026-09-15).
+            for candidate in own_items:
+                if sum(item in own_items for item in items) >= min_items_per_line:
+                    break
+                if candidate not in items:
+                    items.append(candidate)
             for candidate in pre_prune_items:
                 if len(items) >= min_items_per_line:
                     break
@@ -4506,15 +6407,19 @@ def _reconcile_skills_and_bullets(
     if missing:
         remaining = [t for terms in missing.values() for t in terms]
         in_skills_fb = False
-        last_skills_idx = -1
+        candidates: list[int] = []
         for i, ln in enumerate(out_lines):
             if ln.strip().startswith("\\section*"):
                 in_skills_fb = "skills" in ln.lower()
             if in_skills_fb and ln.rstrip().endswith("\\\\") and "\\textbf{" in ln:
-                last_skills_idx = i
-        if last_skills_idx >= 0:
-            s = out_lines[last_skills_idx].rstrip()
-            out_lines[last_skills_idx] = s[:-2].rstrip() + ", " + ", ".join(remaining) + " \\\\"
+                candidates.append(i)
+        # Leftovers go to a generic line, or to the only line there is -- never
+        # to one of several specialist lines ("Design Tools" took "biology").
+        generic = [i for i in candidates if _is_generic_skill_line(out_lines[i])]
+        target = generic or (candidates if len(candidates) == 1 else [])
+        if target:
+            s = out_lines[target[-1]].rstrip()
+            out_lines[target[-1]] = s[:-2].rstrip() + ", " + ", ".join(remaining) + " \\\\"
 
     return "\n".join(out_lines)
 
@@ -4559,6 +6464,16 @@ MAX_NONCANONICAL_PHRASE_BULLETS = 3
 # Same idea for one long content word, stem-matched so inflections count
 # together ("documenting" / "documentation").
 MAX_NONCANONICAL_STEM_BULLETS = 4
+# How many bullets may bold the SAME term. The two thresholds above cannot see
+# tool names: `_MIN_STEM_WORD_LENGTH` is 10, and the tokens the prompt demands
+# are short -- LeLamp is 6 characters, TestPrep 8, NSW and DNA 3. Measured over
+# 32 strong-aggressive builds before this existed, the single most-repeated
+# bolded term occupied 39.8% of bullets on average, >=50% in a quarter of
+# builds and EVERY bullet in 6% ("lelamp" 13/14, "eit" 14/14). 4 is the same
+# number the stem cap uses, and pricing each candidate over those builds put
+# the median cost at 7.1% of bullets reverted -- the pathological pages pay,
+# the healthy ones barely notice.
+MAX_BOLD_TERM_BULLETS = 4
 _STEM_LENGTH = 8
 _MIN_STEM_WORD_LENGTH = 10
 _MIN_PHRASE_WORD_LENGTH = 4
@@ -4570,6 +6485,10 @@ def _bullet_plain_words(text: str) -> list[str]:
 
 
 def _significant_numbers(text: str) -> set[str]:
+    # "5,000" is one figure; split on the comma, every thousands amount shared
+    # "000". Digits inside a name ("MAX30102", "STM32") are not figures.
+    text = re.sub(r"(?<=\d),(?=\d{3}\b)", "", text)
+    text = re.sub(r"[A-Za-z]+\d[\w-]*", " ", text)
     return {
         number
         for number in NUMBER_PATTERN.findall(text)
@@ -4662,6 +6581,84 @@ def diversify_opening_verbs(
     return notes
 
 
+def _content_words(text: str) -> set[str]:
+    return set(re.findall(r"[a-z][a-z0-9+#]{3,}", _LATEX_MARKUP_PATTERN.sub("", text).lower()))
+
+
+def drop_swapped_canonical_duplicates(
+    ordered_keys: list[tuple[str, int]],
+    canonicals: dict[tuple[str, int], str],
+    resolved: dict[tuple[str, int], str],
+    tailored: dict[tuple[str, int], bool],
+    kept_indices: dict[str, list[int]],
+) -> list[str]:
+    """Drop a canonical fallback whose content a tailored sibling already carries.
+
+    Swapped rewrites + one rejection rendered both versions of a bullet
+    (ephlex, 2026-09-14). Fires only when the rewrite is closer to THIS slot's
+    canonical than its own; the entry keeps at least one bullet.
+    """
+    reasons: list[str] = []
+    by_entry: dict[str, list[tuple[str, int]]] = {}
+    for key in ordered_keys:
+        by_entry.setdefault(key[0], []).append(key)
+    for entry_id, keys in by_entry.items():
+        for key in keys:
+            if tailored.get(key) or len(kept_indices.get(entry_id, [])) <= 1:
+                continue
+            fallback_words = _content_words(canonicals[key])
+            for other in keys:
+                if other == key or not tailored.get(other):
+                    continue
+                rewrite_words = _content_words(resolved[other])
+                to_this = _jaccard(rewrite_words, fallback_words)
+                to_own = _jaccard(rewrite_words, _content_words(canonicals[other]))
+                if to_this >= 0.3 and to_this > to_own:
+                    kept_indices[entry_id].remove(key[1])
+                    reasons.append(
+                        f"{entry_id}[{key[1]}]: dropped, its content is carried by rewritten bullet {other[1]}"
+                    )
+                    break
+    return reasons
+
+
+_OUTCOME_TAIL = re.compile(
+    r",\s+(?:\w+ly\s+)?[a-z]+ing\b[^,]{0,90}?\bby (?:over |up to )?(\d+(?:\.\d+)?)\s*\\?%[^,]{0,40}?(\.?)\s*$"
+)
+_SCENE_OPENER = re.compile(r"(?:For|As part of|Within|During)\s+(?:the|a|an|our|this)\b[^,]{0,60},\s+(?=[a-z])")
+MAX_OUTCOME_TAIL_SHARE = 1 / 3
+
+
+def trim_formulaic_outcome_tails(
+    ordered_keys: list[tuple[str, int]],
+    resolved: dict[tuple[str, int], str],
+    tailored: dict[tuple[str, int], bool],
+    grounding: dict[str, str],
+    max_share: float = MAX_OUTCOME_TAIL_SHARE,
+) -> list[str]:
+    """Cut surplus ", reducing X by N%." endings and "For the X, ..." openers.
+
+    One page ended 7 of 11 bullets that way, another opened 11 of 12 with
+    "For the robotics team," (2026-09-15). Past `max_share` of the page, later
+    bullets lose the clause; tails with grounded figures always stay.
+    """
+    allowed = int(len(ordered_keys) * max_share)
+    reasons: list[str] = []
+    openers = [key for key in ordered_keys if tailored.get(key) and _SCENE_OPENER.match(resolved[key])]
+    for key in openers[allowed:]:
+        rest = resolved[key][_SCENE_OPENER.match(resolved[key]).end():].lstrip()
+        resolved[key] = rest[:1].upper() + rest[1:]
+        reasons.append(f"{key[0]}[{key[1]}]: dropped a repeated scene-setting opener")
+    hits = [key for key in ordered_keys if tailored.get(key) and _OUTCOME_TAIL.search(resolved[key])]
+    for key in hits[allowed:]:
+        match = _OUTCOME_TAIL.search(resolved[key])
+        if match.group(1) in NUMBER_PATTERN.findall(grounding.get(key[0], "")):
+            continue
+        resolved[key] = resolved[key][:match.start()].rstrip() + "."
+        reasons.append(f"{key[0]}[{key[1]}]: dropped a repeated invented outcome clause")
+    return reasons
+
+
 def enforce_cross_bullet_consistency(
     ordered_keys: list[tuple[str, int]],
     canonicals: dict[tuple[str, int], str],
@@ -4672,6 +6669,7 @@ def enforce_cross_bullet_consistency(
     opening_overlap_jaccard: float = OPENING_OVERLAP_JACCARD,
     max_phrase_bullets: int = MAX_NONCANONICAL_PHRASE_BULLETS,
     max_stem_bullets: int = MAX_NONCANONICAL_STEM_BULLETS,
+    max_bold_bullets: int = MAX_BOLD_TERM_BULLETS,
 ) -> list[str]:
     """Revert tailored bullets that only read wrong next to their neighbours.
 
@@ -4782,7 +6780,122 @@ def enforce_cross_bullet_consistency(
                     _revert(key, f"word '{stem}...' repeated across {len(owners)} bullets")
                     changed = True
 
+        # (c) Across entries: the same BOLDED term leaned on in too many
+        # bullets. Neither check above reaches these. The phrase check needs
+        # two adjacent words of 4+ characters, and a bare tool name is one
+        # word; the stem check needs a word of 10+, and tool names are short.
+        # So the tokens the prompt most insists on are precisely the ones
+        # nothing was counting -- a page named the employer's own product in
+        # 13 of 14 bullets, across three employers and two personal projects.
+        # Even a REAL tool used everywhere reads as one template with a word
+        # substituted in, which both modes are required to avoid.
+        bold_owners: dict[str, list[tuple[str, int]]] = {}
+        for key in ordered_keys:
+            if not tailored[key]:
+                continue
+            for term in sorted(
+                {
+                    b.strip().lower()
+                    for b in re.findall(r"\\textbf\{([^}]+)\}", resolved[key])
+                }
+            ):
+                bold_owners.setdefault(term, []).append(key)
+        for term, owners in bold_owners.items():
+            for key in owners[max_bold_bullets:]:
+                if not tailored[key]:
+                    continue
+                # UNBOLD the surplus occurrence; do not revert the bullet.
+                #
+                # Reverting was the first implementation and it cost far more
+                # than the defect it fixed. Measured on 77 paired listings in
+                # strong mode, this cap fired on 'agile' 10 times and 'python'
+                # 8 times, and the arm's `tailored_pct` came in at 80.5 against
+                # HEAD's 93.6 -- with "no JD keywords bolded" nearly tripling,
+                # because a reverted bullet takes every OTHER keyword in it
+                # back to canonical too.
+                #
+                # The defect is a term shouted down the page, and the fix for
+                # that is to stop shouting it, not to delete the sentence. The
+                # bullet keeps its tailored text and its other bolded terms;
+                # only this term's emphasis goes.
+                stripped = _unbold_term(resolved[key], term)
+                if stripped == resolved[key]:
+                    continue
+                # Deliberately NOT recorded in `fallback_reasons`: the caller
+                # counts those as canonical fallbacks, and this bullet did not
+                # fall back to anything. Logging it there would inflate the
+                # rule-4 veto metric with an event that improved the page.
+                resolved[key] = stripped
+                changed = True
+
     return fallback_reasons
+
+
+def _unbold_term(bullet: str, term: str) -> str:
+    r"""Drop `\textbf{}` from one term in a bullet, leaving the text intact.
+
+    The cross-bullet bold cap needs to remove a term's EMPHASIS, not the
+    sentence carrying it. Matching is on the same normalisation the cap counts
+    with -- stripped and lowercased -- so "\textbf{Agile}" and "\textbf{ agile}"
+    are the same term, and the rendered word keeps its original casing.
+
+    Only `\textbf` groups are touched, and only ones whose whole content is this
+    term: a bullet reading "\textbf{Agile ceremonies}" is left alone, because
+    unbolding it would silently change what the cap was counting.
+    """
+    pattern = re.compile(r"\\textbf\{([^}]+)\}")
+
+    def replace(match: re.Match[str]) -> str:
+        inner = match.group(1)
+        return inner if inner.strip().lower() == term else match.group(0)
+
+    return pattern.sub(replace, bullet)
+
+
+_MONTH_INDEX = {
+    month: number
+    for number, month in enumerate(
+        ("jan", "feb", "mar", "apr", "may", "jun",
+         "jul", "aug", "sep", "oct", "nov", "dec"),
+        start=1,
+    )
+}
+# A role that has not ended sorts ahead of every finished one.
+_ENTRY_ONGOING = (9999, 12)
+_ENTRY_DATE = re.compile(
+    r"(?P<ongoing>present|current|ongoing)"
+    r"|(?:(?P<month>[A-Za-z]{3,9})\.?\s+)?(?P<year>(?:19|20)\d{2})",
+    re.IGNORECASE,
+)
+# Stripped before scanning: a repository URL is the one place in a header where
+# a bare four-digit number regularly appears without being a date, and Projects
+# headers are full of them.
+_ENTRY_DATE_NOISE = re.compile(r"\\href\{[^}]*\}|https?://\S+|\\textit\{[^}]*\}")
+
+
+def _entry_date_span(header: str) -> tuple[tuple[int, int], tuple[int, int]] | None:
+    """(end, start) as (year, month), or None when the header carries no date.
+
+    Read from the region after the last `\\hfill`, which is where templates put
+    the date; scanning the whole header would let a company name containing a
+    year outrank the real one. None is the important return: it means "this
+    section has no chronology", which is how Projects keep relevance ordering
+    without naming any section explicitly.
+    """
+    region = header.rsplit("\\hfill", 1)[-1] if "\\hfill" in header else header
+    region = _ENTRY_DATE_NOISE.sub(" ", region)
+    found: list[tuple[int, int]] = []
+    for match in _ENTRY_DATE.finditer(region):
+        if match.group("ongoing"):
+            found.append(_ENTRY_ONGOING)
+            continue
+        month = (match.group("month") or "").lower()[:3]
+        # Default to mid-year so a bare "2024" sorts between January and
+        # December of that year rather than ahead of both.
+        found.append((int(match.group("year")), _MONTH_INDEX.get(month, 6)))
+    if not found:
+        return None
+    return max(found), min(found)
 
 
 def _rank_index(entry_id: str, ranking: list[str], template_order: list[str]) -> tuple[int, int]:
@@ -4790,6 +6903,14 @@ def _rank_index(entry_id: str, ranking: list[str], template_order: list[str]) ->
         return (0, ranking.index(entry_id))
     except ValueError:
         return (1, template_order.index(entry_id))
+
+
+_LINE_COMMENT_PATTERN = re.compile(r"(?<!\\)%[^\n]*")
+
+
+def _strip_line_comments(text: str) -> str:
+    """Drop LaTeX line comments, leaving escaped \\% alone."""
+    return _LINE_COMMENT_PATTERN.sub("", text)
 
 
 def lint_render_fidelity(
@@ -4822,7 +6943,8 @@ def lint_render_fidelity(
     }:
         if document.count(begin_marker) != document.count(end_marker):
             findings.append(f"unbalanced list markers {begin_marker!r}")
-    if "\\begin{comment}" in document or "\\end{comment}" in document:
+    uncommented = _strip_line_comments(document)
+    if "\\begin{comment}" in uncommented or "\\end{comment}" in uncommented:
         findings.append("comment environment leaked into output")
     return findings
 
@@ -4955,8 +7077,317 @@ def _collect_skills_items(tail: str) -> list[str]:
         core = core[:-2].rstrip() if core.endswith("\\\\") else core
         match = re.match(r"^\\textbf\{[^}]*\}\s*(.+)$", core)
         if match:
-            items.extend(i.strip() for i in match.group(1).split(",") if i.strip())
+            items.extend(_split_skill_items(match.group(1)))
     return items
+
+
+# Category assignment for an owned skill_anchor that has no line of its own
+# in the template (see _augment_skills_with_owned_anchors). Conservative by
+# design: an anchor not covered here always falls back to "tools" rather
+# than inventing a new Skills heading -- the template's four labelled lines
+# (Languages / Frameworks-Libraries / Tools / Platforms) are fixed LaTeX,
+# not something this pass may add to.
+_OWNED_ANCHOR_CATEGORY_TERMS = {
+    "tools": {"altium", "kicad", "pcb", "oscilloscope", "oscilloscopes",
+              "logic analyzer", "logic analyzers", "power distribution",
+              "multimeter", "soldering"},
+    "platforms": {"stm32", "arduino", "raspberry pi", "fpga", "arm cortex"},
+    "languages": {"vhdl", "verilog", "assembly"},
+}
+
+
+def _augment_skills_with_owned_anchors(
+    tail: str,
+    skill_anchors: tuple[str, ...],
+    skill_anchor_display: dict[str, str],
+    jd_text: str,
+    keywords: list[str],
+    max_per_category: int = 2,
+) -> str:
+    """Add owned skills the template's Skills lines never listed, when THIS
+    listing actually asks for them.
+
+    `catalog.skill_anchors` (parsed from baseinfo's SKILL ANCHORS section) is
+    the candidate's full owned toolset; the template's Skills lines are a
+    fixed, hand-picked SUBSET of it. A tool that only shows up in a later
+    "From <project>:" line of that section (e.g. Altium/KiCad/STM32 from a
+    hardware project) is real and owned, but was never a candidate for the
+    reorder/filter pass above because that pass only ever touches items
+    already sitting in a line. Without this, a hardware-focused posting can
+    never surface Altium/KiCad no matter how the rest of Skills is tailored,
+    because those tokens are not in the union of things being reordered.
+
+    This only ever adds items from `skill_anchors` -- the candidate's own
+    declared list -- so the no-fabrication guarantee is unchanged. Nothing is
+    added unless the JD actually asks for it (lexical whole-token match
+    against `jd_text`/`keywords`, OR-ed with semantic similarity via
+    _semantic_skill_scores when the engine is available) -- otherwise every
+    build would grow Skills by the candidate's entire anchor list regardless
+    of relevance, which is not tailoring. Capped at `max_per_category` per
+    line so a broad JD can't flood a line before the reorder/cap pass that
+    runs after this one gets a chance to size it; that later pass is what
+    actually enforces the profile's configured cap (max_skill_items_per_line
+    / skills_generosity), so this function does not duplicate that trim --
+    it only decides what NEW candidates are worth adding to the pool.
+    Coursework is untouched: this only ever targets the four skill labels.
+    """
+    if not skill_anchors or (not jd_text.strip() and not keywords):
+        return tail
+
+    existing_items = _collect_skills_items(tail)
+    existing_lower = {i.lower() for i in existing_items}
+
+    def _already_present(anchor: str) -> bool:
+        if anchor in existing_lower:
+            return True
+        return any(
+            _whole_token_search(item, anchor) is not None for item in existing_lower
+        )
+
+    candidates = [a for a in dict.fromkeys(skill_anchors) if len(a) >= 3 and not _already_present(a)]
+    if not candidates:
+        return tail
+
+    display = [skill_anchor_display.get(a, a) for a in candidates]
+    semantic_scores = _semantic_skill_scores(display, jd_text)
+    semantic_threshold = (
+        _semantic_relevance_threshold(semantic_scores) if semantic_scores else _SKILLS_SEMANTIC_FLOOR
+    )
+    jd_lower = jd_text.lower()
+    keyword_lower = {k.lower().strip() for k in keywords if k.strip()}
+
+    def _relevance(anchor: str, shown: str) -> float | None:
+        """None = not relevant at all; otherwise a score used only to order
+        candidates within a category when more are relevant than fit the
+        cap -- a lexical (exact JD/keyword) match always outranks a
+        semantic-only one."""
+        if anchor in keyword_lower:
+            return 2.0
+        if jd_lower and _whole_token_search(jd_lower, anchor) is not None:
+            return 2.0
+        score = semantic_scores.get(shown) if semantic_scores else None
+        if score is not None and score >= semantic_threshold:
+            return score
+        return None
+
+    category_for: dict[str, str] = {}
+    for cat, terms in _OWNED_ANCHOR_CATEGORY_TERMS.items():
+        for term in terms:
+            category_for[term] = cat
+
+    scored_candidates: dict[str, list[tuple[float, str]]] = {}
+    for anchor, shown in zip(candidates, display):
+        relevance = _relevance(anchor, shown)
+        if relevance is None:
+            continue
+        cat = category_for.get(anchor, "tools")
+        scored_candidates.setdefault(cat, []).append((relevance, shown))
+
+    # Highest-relevance candidates win a slot, not first-in-baseinfo -- a
+    # category with more relevant owned anchors than max_per_category (e.g.
+    # both Altium and KiCad scoring above threshold) must keep the strongest
+    # ones, never an arbitrary earlier entry from an unrelated project.
+    buckets: dict[str, list[str]] = {}
+    for cat, scored in scored_candidates.items():
+        scored.sort(key=lambda pair: -pair[0])
+        buckets[cat] = [shown for _, shown in scored[:max_per_category]]
+
+    if not buckets:
+        return tail
+
+    _LABEL_FOR_CATEGORY = {
+        "languages": "languages",
+        "frameworks": "frameworks",
+        "tools": "tools",
+        "platforms": "platforms",
+    }
+
+    out_lines: list[str] = []
+    in_skills = False
+    for line in tail.splitlines():
+        if line.strip().startswith("\\section*"):
+            in_skills = "skills" in line.lower()
+            out_lines.append(line)
+            continue
+        stripped = line.rstrip()
+        has_break = stripped.endswith("\\\\")
+        core = stripped[:-2].rstrip() if has_break else stripped
+        label_match = re.match(r"^(\\textbf\{([^}]*)\})\s*(.+)$", core) if in_skills else None
+        if label_match and "course" not in label_match.group(2).lower():
+            label_text = label_match.group(2).lower().rstrip(":")
+            matched_cat = None
+            for cat in _LABEL_FOR_CATEGORY:
+                if cat in label_text or label_text in cat:
+                    matched_cat = cat
+                    break
+            # "frameworks" is spelled "Frameworks/Libraries" in the template,
+            # so plain substring containment (checked above) already covers
+            # it; "tools" also needs to catch a combined "Tools/Platforms"
+            # label without double-adding to a separate platforms bucket.
+            if matched_cat is None and "tool" in label_text:
+                matched_cat = "tools"
+            if matched_cat is None and "platform" in label_text:
+                matched_cat = "platforms"
+            added = buckets.pop(matched_cat, None) if matched_cat else None
+            if added:
+                out_lines.append(f"{label_match.group(1)} {label_match.group(3)}, {', '.join(added)}" + (" \\\\" if has_break else ""))
+                continue
+        out_lines.append(line)
+
+    # Any bucket that never found a matching line (e.g. a template with no
+    # "Platforms" label at all) is dropped rather than inventing a new
+    # heading -- conservative by design, see the module comment above.
+    return "\n".join(out_lines)
+
+
+_SKILL_SEPARATORS = re.compile(r"[^0-9a-z+#]+")
+
+
+def _skill_identity(item: str) -> str:
+    """Fold the ways one skill ends up spelled two ways.
+
+    Separators carry no meaning between forms of the same name -- Node.js and
+    NodeJS, CI/CD and CI-CD, Multi-Factor and Multi Factor -- so they collapse.
+    "+" and "#" are not separators here: they are the entire difference between
+    C, C++ and C#. A trailing plural is dropped only where it cannot be an
+    acronym's last letter, so APIs folds onto API while AWS, CMS and IPS keep
+    their shape.
+    """
+    stripped = item.strip()
+    folded = _SKILL_SEPARATORS.sub("", stripped.lower())
+    if (
+        folded.endswith("s")
+        and len(folded) >= 4
+        and not (stripped.isupper() and len(stripped) <= 4)
+    ):
+        folded = folded[:-1]
+    return folded
+
+
+def _skill_words(item: str) -> frozenset[str]:
+    """The item's words, for asking whether one skill contains another.
+
+    Backslashes go first: these items are LaTeX, where "C\\#" is the language
+    C# and the backslash is an escape, not a boundary. Splitting on it made
+    "C\\#" two words and so made bare "C" look like part of it -- the pass
+    deleted C from a Languages line reading "Python, C, C++, C\\#".
+    """
+    unescaped = item.strip().lower().replace("\\", "")
+    return frozenset(w for w in _SKILL_SEPARATORS.split(unescaped) if w)
+
+
+def _dedupe_skills_items(tail: str) -> str:
+    """Print each skill once.
+
+    Three paths write this section and none of them can see the others' output:
+    the deterministic reorder, the JD-tool injection, and the model's per-label
+    rewrite. The last is the worst of the three because it is asked which items
+    are relevant one label at a time -- a model that answers "Linux" for both
+    Tools and Platforms gets Linux printed twice, and nothing downstream was
+    looking. Measured over the 32 newest strong-aggressive builds: 24 cross-line
+    exact repeats, and 88% of builds carrying at least one near-duplicate. Both
+    PDF reviews reached it independently, from the recruiter's side ("the
+    Tools/Platforms taxonomy is incoherent") and the interviewer's (naming
+    TCP / TCP/IP, MFA / Multi-Factor, .NET / NET, API / APIs).
+
+    Within a line, items also collapse when one contains the other -- "TCP,
+    TCP/IP", "Adobe Illustrator, Illustrator", "APIs, RESTful APIs". The longer
+    one is kept, and it still carries every word the shorter one offered a
+    keyword scan, so nothing becomes unfindable.
+
+    Coursework lines are exempt from that containment rule. "Digital Systems"
+    and "Digital Systems Engineering" are two classes the candidate actually
+    sat, and nesting is how course catalogues are written, not a redundancy --
+    collapsing them would delete a real course from an ECE transcript. It is
+    the same standing the model is already refused over these lines in
+    apply_llm_skills_rewrite. Exact repeats are still removed there.
+
+    A line whose every item folded away is removed outright, label and all. The
+    first draft kept one item back so no label was left dangling, and that is
+    exactly the wrong trade: it produced "Platforms: SaaS" under a Tools line
+    already carrying SaaS -- a whole line whose only reason to exist was the
+    duplicate it was there to hold. The last surviving line inherits the
+    original last line's trailing break, so removing one cannot leave a "\\\\"
+    hanging at the end of the section.
+    """
+    seen: set[str] = set()
+    rendered: list[str | None] = []
+    labelled: list[int] = []
+    breaks: list[bool] = []
+    in_skills = False
+
+    for line in tail.splitlines():
+        if line.strip().startswith("\\section*"):
+            in_skills = "skills" in line.lower()
+            rendered.append(line)
+            continue
+
+        stripped = line.rstrip()
+        has_break = stripped.endswith("\\\\")
+        core = stripped[:-2].rstrip() if has_break else stripped
+        match = re.match(r"^(\\textbf\{([^}]*)\})\s*(.+)$", core) if in_skills else None
+        if not match:
+            rendered.append(line)
+            continue
+
+        items = [i.strip() for i in match.group(3).split(",") if i.strip()]
+        kept: list[str] = []
+        for item in items:
+            identity = _skill_identity(item)
+            if identity and identity in seen:
+                continue
+            if identity:
+                seen.add(identity)
+            kept.append(item)
+
+        if "course" not in match.group(2).lower() and len(kept) > 1:
+            words = [_skill_words(item) for item in kept]
+            kept = [
+                item
+                for index, item in enumerate(kept)
+                # A one-character item is a language -- C, R, and the odd
+                # single-letter tool. Any multi-word item starting with that
+                # letter would otherwise swallow it, and "R" disappearing
+                # because the line also says "R Shiny" costs the candidate the
+                # keyword that matters.
+                if len(item.strip()) < 2
+                or not any(
+                    words[index] and words[index] < other
+                    for position, other in enumerate(words)
+                    if position != index
+                )
+            ]
+
+        if kept:
+            labelled.append(len(rendered))
+            breaks.append(has_break)
+            rendered.append(f"{match.group(1)} {', '.join(kept)}")
+        else:
+            rendered.append(None)
+
+    # The break the section ended on belongs to whichever line ends it now.
+    if breaks:
+        breaks[-1] = _skills_tail_ends_with_break(tail)
+    for position, index in enumerate(labelled):
+        if breaks[position]:
+            rendered[index] = f"{rendered[index]} \\\\"
+
+    return "\n".join(line for line in rendered if line is not None)
+
+
+def _skills_tail_ends_with_break(tail: str) -> bool:
+    """Did the section's last labelled line originally carry a break?"""
+    last = False
+    in_skills = False
+    for line in tail.splitlines():
+        if line.strip().startswith("\\section*"):
+            in_skills = "skills" in line.lower()
+            continue
+        stripped = line.rstrip()
+        core = stripped[:-2].rstrip() if stripped.endswith("\\\\") else stripped
+        if in_skills and re.match(r"^\\textbf\{[^}]*\}\s*(.+)$", core):
+            last = stripped.endswith("\\\\")
+    return last
 
 
 def _entries_adjacent_items(
@@ -5027,6 +7458,18 @@ def _entries_adjacent_items(
     return adjacent
 
 
+def _split_skill_items(text: str) -> list[str]:
+    """Comma-separated skill items, keeping "Python (NumPy, Matplotlib)" whole."""
+    items, depth, start = [], 0, 0
+    for index, char in enumerate(text):
+        depth += (char in "([{") - (char in ")]}")
+        if char == "," and depth <= 0:
+            items.append(text[start:index])
+            start = index + 1
+    items.append(text[start:])
+    return [item.strip() for item in items if item.strip()]
+
+
 def reorder_skills_for_keywords(
     tail: str,
     keywords: list[str],
@@ -5035,6 +7478,7 @@ def reorder_skills_for_keywords(
     resume_text: str = "",
     generosity: int = 100,
     course_bounds: tuple[int, int] | None = None,
+    min_items_per_line: int = 0,
 ) -> str:
     """Reorder items within Skills-section lines so listing-relevant tools lead.
 
@@ -5173,6 +7617,22 @@ def reorder_skills_for_keywords(
 
     all_items = _collect_skills_items(tail)
     adjacent = _entries_adjacent_items(resume_text, all_items, _listing_matched)
+    # Semantic tier: owned skills that never occur verbatim in the posting
+    # (Altium vs. a JD that only says "PCB layout") but embed close to it.
+    # None (never raises) when the local semantic engine/weights are missing
+    # -- item_rank below skips this tier entirely in that case, falling back
+    # to the four purely lexical tiers that already existed. Coursework is
+    # excluded from the embedding set entirely -- _course_line_length uses
+    # this same item_rank's tier to decide HOW MANY courses to show, and a
+    # course must not gain semantic-only relevance, exactly like
+    # apply_llm_skills_rewrite refuses the model's own proposed courses.
+    _course_items = {c.lower() for c in _courses_from_tail(tail)}
+    semantic_scores = _semantic_skill_scores(
+        [item for item in all_items if item.lower() not in _course_items], jd_text
+    )
+    semantic_threshold = (
+        _semantic_relevance_threshold(semantic_scores) if semantic_scores else _SKILLS_SEMANTIC_FLOOR
+    )
 
     def item_rank(item: str) -> tuple[int, int]:
         item_lowered = item.lower()
@@ -5182,6 +7642,22 @@ def reorder_skills_for_keywords(
             return (1, 0)
         if _prose_item_matches_jd(item_lowered, jd_lower):
             return (2, 0)
+        if semantic_scores is not None and item_lowered not in _KNOWN_TECH_TERMS:
+            # Same scoping as _prose_item_matches_jd above, for the same
+            # reason it gives: a known tool already matches BY NAME at rank 0,
+            # so any fuzzy second chance can only produce false promotions.
+            # Cosine does not respect word boundaries, so "power distribution
+            # equipment" in a hardware listing scored "Power BI" over Git --
+            # the precise failure that rule was written to prevent, re-entering
+            # through the semantic tier.
+            score = semantic_scores.get(item)
+            if score is not None and score >= semantic_threshold:
+                # Rank within the semantic tier by how strongly it scored,
+                # not canonical order -- otherwise ties all read as (2, 1)
+                # and the tightest match (Altium at 0.66) can render after a
+                # weaker one (KiCad at 0.41) just because it came first in
+                # the template.
+                return (2, max(0, round((1.0 - score) * 1000)))
         # Context-dependent words are dropped here too: a keyword like
         # "digital PR" must not carry semiconductor coursework onto a marketing
         # posting just by sharing the word "digital".
@@ -5206,7 +7682,7 @@ def reorder_skills_for_keywords(
         core = stripped[:-2].rstrip() if has_break else stripped
         label_match = re.match(r"^(\\textbf\{[^}]*\})\s*(.+)$", core) if in_skills else None
         if label_match and "," in label_match.group(2):
-            items = [item.strip() for item in label_match.group(2).split(",") if item.strip()]
+            items = _split_skill_items(label_match.group(2))
             items.sort(key=item_rank)  # stable: preserves canonical order within ranks
             is_course_line = "course" in label_match.group(1).lower()
             if course_bounds and is_course_line:
@@ -5215,7 +7691,17 @@ def reorder_skills_for_keywords(
                 cap = skills_line_cap(len(items), max_items_per_line, generosity)
                 if cap > 0 and len(items) > cap:
                     matched = sum(1 for item in items if item_rank(item)[0] < 1)
-                    items = items[: max(cap, matched)]
+                    keep = max(cap, matched)
+                    # Opt-in stable minimum (off by default -- callers that
+                    # explicitly ask for an aggressive generosity dial, e.g.
+                    # the direct-call tests, keep getting exactly what they
+                    # asked for). The render pipeline's own default-cap
+                    # fallback passes this so a short/generic JD can't
+                    # collapse a category to 0-1 items just because nothing
+                    # scored as relevant.
+                    if min_items_per_line > 0:
+                        keep = max(keep, min(len(items), min_items_per_line))
+                    items = items[:keep]
             rebuilt = f"{label_match.group(1)} {', '.join(items)}"
             out_lines.append(rebuilt + (" \\\\" if has_break else ""))
         else:
@@ -5290,11 +7776,14 @@ def render_structured_resume(
 
     def _try_add(entry: TemplateEntry) -> bool:
         nonlocal total
-        if total >= config.min_visible_bullets and total + len(entry.bullets) > config.max_visible_bullets:
+        shown = min(len(entry.bullets), MAX_ENTRY_DEPTH)
+        if total >= config.min_visible_bullets and total + shown > config.max_visible_bullets:
             return False
         included.append(entry)
+        # Every index stays a candidate until the front-load below has put the
+        # model's preferred bullets first; the cap is applied after that.
         kept_indices[entry.entry_id] = list(range(len(entry.bullets)))
-        total += len(entry.bullets)
+        total += shown
         return True
 
     for entry in ranked_entries:
@@ -5303,16 +7792,20 @@ def render_structured_resume(
         _try_add(entry)
 
     # Capacity rollback: if honouring the exclusions leaves the page
-    # under-full, re-admit excluded entries in relevance order until the
-    # minimum is met.
-    if total < config.min_visible_bullets:
+    # under-full, re-admit excluded entries in relevance order. Floored at
+    # min_page_bullets (gating once left 3 bullets on a 70%-empty page).
+    rollback_floor = max(
+        config.min_visible_bullets,
+        min(config.min_page_bullets, sum(min(len(e.bullets), MAX_ENTRY_DEPTH) for e in catalog.entries)),
+    )
+    if total < rollback_floor:
         for entry in ranked_entries:
             if entry.entry_id not in excluded_ids:
                 continue
             if _try_add(entry):
                 excluded_ids.discard(entry.entry_id)
                 ignored_exclusions.append(entry.entry_id)
-            if total >= config.min_visible_bullets:
+            if total >= rollback_floor:
                 break
 
     excluded_entries = sorted(excluded_ids)
@@ -5328,6 +7821,17 @@ def render_structured_resume(
         kept = kept_indices[entry.entry_id]
         ordered = [index for index in order if index in kept]
         kept_indices[entry.entry_id] = ordered + [i for i in kept if i not in ordered]
+
+    # Per-entry cap: shed the model's flagged weak bullets first, then the
+    # least relevant tail.
+    for entry in included:
+        kept = kept_indices[entry.entry_id]
+        for weak_index in selection.weak_bullets.get(entry.entry_id, []):
+            if len(kept) <= MAX_ENTRY_DEPTH:
+                break
+            if weak_index in kept:
+                kept.remove(weak_index)
+        del kept[MAX_ENTRY_DEPTH:]
 
     # Over budget: trim from the least relevant entries first, never below one
     # bullet per included entry. Within an entry, trim the
@@ -5354,18 +7858,15 @@ def render_structured_resume(
         if config.strong_aggressive:
             # Fabricated bullets run near max length AND entry headers eat
             # real page height the char model otherwise ignores — count each
-            # included entry as roughly one bullet-line of overhead so a
-            # many-entry page trims down instead of spilling to page 2
-            # (observed live: 12 fabricated bullets overflowed while a
-            # 14-bullet page with fewer entries fit).
+            # included entry past a normal page's share as roughly one
+            # bullet-line of overhead (observed live: 12 fabricated bullets
+            # overflowed while a 14-bullet page with fewer entries fit).
             #
             # Charged only ABOVE the entry count a normal page already
-            # carries. max_total_bullet_chars was calibrated on normal-mode
-            # renders, which sit at ~5-6 entries and pay for those headers
-            # implicitly — billing strong-aggressive for all of them again was
-            # double-counting, and it is what held the mode to 9-10 bullets on
-            # a page normal mode fills with 14-15 (measured 2026-08-26 over the
-            # 14-JD corpus: ~1,500 characters of text against ~2,170).
+            # carries: max_total_bullet_chars was calibrated on normal-mode
+            # renders at ~5-6 entries, which pay for those headers implicitly;
+            # billing all of them again held strong-aggressive to 9-10 bullets
+            # (measured 2026-08-26 over the 14-JD corpus).
             entry_count = sum(1 for e in included if kept_indices[e.entry_id])
             chars += 110 * max(0, entry_count - STRONG_FREE_ENTRY_HEADERS)
         return chars
@@ -5407,6 +7908,49 @@ def render_structured_resume(
         kept.pop()
         total -= 1
 
+    def _drop(entry: TemplateEntry) -> None:
+        nonlocal total
+        total -= len(kept_indices[entry.entry_id])
+        included.remove(entry)
+        del kept_indices[entry.entry_id]
+
+    def _trim_depth_first() -> bool:
+        """One page-fit step, preferring depth over breadth.
+
+        Costs are paid from the least relevant entry upward: it is thinned to
+        MIN_ENTRY_DEPTH, then dropped whole, before any more relevant entry
+        loses a bullet.
+
+        A listing thinned below MIN_ENTRY_DEPTH is a stub — the header of a job
+        with a single line under it — and a page of stubs reads as a broken
+        render rather than a lean one. So dropping the least relevant entry
+        outright always beats stubbing: three entries carrying two bullets each
+        say more than five carrying one. Thinning to a single bullet is
+        therefore reachable only when ONE entry is left to thin, which is the
+        genuine floor of the page rather than a budget artefact.
+        """
+        nonlocal total
+        order = _trim_order()
+        for entry in order:
+            # Least relevant first, and each entry is spent completely — thinned
+            # to MIN_ENTRY_DEPTH, then dropped — before a more relevant entry is
+            # touched at all. Sweeping the page thinning everything to the
+            # minimum first would be breadth-first, which is what this exists to
+            # avoid: it costs the best entry its depth to keep the worst alive.
+            if len(kept_indices[entry.entry_id]) > MIN_ENTRY_DEPTH:
+                _trim_one(entry)
+                return True
+            if sum(1 for other in included if other.section == entry.section) > 1:
+                _drop(entry)
+                return True
+        # Every section is down to a single entry, so nothing can be given up
+        # without emptying one. Only here is stubbing the lesser evil.
+        for entry in order:
+            if len(kept_indices[entry.entry_id]) > 1:
+                _trim_one(entry)
+                return True
+        return False
+
     # Page fit beats the bullet minimum: character trimming may dip slightly
     # below min_visible_bullets, because a second page is the worse outcome.
     # Aggressive builds get more headroom here (live-trial evidence,
@@ -5415,7 +7959,22 @@ def render_structured_resume(
     # text, so aggressive bullets run longer on average — a real Operations
     # Development listing still overflowed to 2 pages at the normal floor of
     # min_visible_bullets-2 even after max_bullet_chars stopped scaling).
-    char_trim_floor = max(config.min_visible_bullets - (6 if config.strong_aggressive else 5 if config.aggressive else 2), 1)
+    # How far below min_visible_bullets character pressure may push the count
+    # before a second page becomes the worse outcome. Modes that write longer
+    # bullets need more room (see the 2026-07-12 note above).
+    char_trim_headroom = 6 if config.strong_aggressive else 5 if config.aggressive else 2
+
+    # Deliberately NOT also floored at MIN_ENTRY_DEPTH per included entry. That
+    # looks like the natural place to stop the page stubbing every listing, but
+    # it deadlocks: once every entry sits at MIN_ENTRY_DEPTH the structural
+    # floor equals `total`, this condition goes false, and the loop stops
+    # trimming no matter how far over the character budget the page is — the
+    # drop step that would have relieved the pressure lives INSIDE the loop it
+    # just switched off. A 5-entry page of 2 long bullets each stayed 40x over
+    # budget (2026-09-16). Stubbing is prevented in _trim_depth_first instead,
+    # which spends entries whole rather than thinning them into stubs.
+    char_trim_floor = max(config.min_visible_bullets - char_trim_headroom, 1)
+
     while total > config.max_visible_bullets or (
         total > char_trim_floor
         and (
@@ -5426,13 +7985,7 @@ def render_structured_resume(
             )
         )
     ):
-        trimmed = False
-        for entry in _trim_order():
-            if len(kept_indices[entry.entry_id]) > 1:
-                _trim_one(entry)
-                trimmed = True
-                break
-        if not trimmed:
+        if not _trim_depth_first():
             break
 
     # Order entries inside each section by relevance to this listing.
@@ -5459,11 +8012,23 @@ def render_structured_resume(
         tools = selection.header_tech.get(entry.entry_id)
         if not tools:
             continue
+        # Grounded in the entry's own facts in EVERY mode. Strong-aggressive
+        # used to append `tools` to the grounding text before validating
+        # `tools` against it, which is self-certifying: every proposed item
+        # passed because it had just been added to its own ground truth.
+        #
+        # That is how "eebot Mobile Robot System | TCP/IP, VPN, VMware" reached
+        # a rendered PDF — the same project reads "Arduino, Raspberry Pi, C++"
+        # on another listing. Strong-aggressive may fabricate BULLETS from the
+        # JD, which is the mode's whole point, but a header tech list is
+        # structural: it states what the project WAS, not how it is being
+        # pitched, and a mobile robot running VMware is incoherent on its face.
+        # Fabricating bullets is the licence; fabricating the entry's identity
+        # is not.
         grounding = _entry_grounding(entry)
-        if config.strong_aggressive:
-            grounding += " " + " ".join(str(t) for t in tools)
+        listed_skills = catalog.skill_anchors + tuple(item.lower() for item in _collect_skills_items(catalog.tail))
         new_header, reason = retarget_header_tech(
-            entry.header, tools, grounding,
+            entry.header, tools, grounding, listed_skills,
         )
         if new_header is not None and new_header != entry.header:
             flexible_headers[entry.entry_id] = new_header
@@ -5471,13 +8036,65 @@ def render_structured_resume(
         elif reason is not None:
             header_tech_rejected.append(f"{entry.entry_id}: {reason}")
 
+    # Section order follows the RANKING, not the template, so a candidate whose
+    # strongest answer to this listing is a project is not forced to show two
+    # weaker jobs first. A student's Projects section is often the most
+    # relevant thing on the page and the template pinned it below Experience
+    # unconditionally.
+    #
+    # Keyed on each section's BEST entry: whichever section owns the top-ranked
+    # entry leads. The sort is stable, so sections whose best entries tie keep
+    # template order, and a profile whose ranking puts an experience entry
+    # first renders exactly as before. `_entry_sort_key` already falls back to
+    # template order for entries the model did not rank, so an unranked or
+    # failed response also renders exactly as before.
+    section_order = sorted(
+        catalog.entry_sections,
+        key=lambda name: min(
+            (_entry_sort_key(e) for e in included if e.section == name),
+            default=(10**6, 10**6),
+        ),
+    )
+
     # Resolve every kept bullet's final text first (in document order), so the
     # cross-bullet guards can see the whole page before anything renders.
+    def _section_entries(section_name: str) -> list[TemplateEntry]:
+        """Entries for one section, in the order a reader expects them.
+
+        Dated sections go newest first. Relevance decides which entries appear,
+        which section leads and what every bullet says -- it should not also
+        scramble the dates, because a page that runs July 2022 -> January 2026
+        -> September 2025 reads as a mistake however well targeted it is.
+        Measured over 28 builds of HEAD: 89% rendered Experience out of order,
+        and both PDF reviews reached it independently.
+
+        Undated sections keep the relevance ranking. Projects have no
+        chronology to respect, so this is decided by whether the entries carry
+        dates at all rather than by naming a section -- a template calling the
+        section "Work History" or "Research" behaves the same way.
+
+        All-or-nothing per section: if any entry's date is unreadable the whole
+        section falls back to relevance, because a half-sorted section is worse
+        than either order done consistently.
+        """
+        entries = [e for e in included if e.section == section_name]
+        spans = {e.entry_id: _entry_date_span(e.header) for e in entries}
+        if len(entries) > 1 and all(spans[e.entry_id] for e in entries):
+            # Ends first, then starts, so two ongoing roles order by which
+            # began more recently. Rank breaks a genuine tie so the result
+            # stays deterministic.
+            return sorted(
+                entries,
+                key=lambda e: (
+                    tuple(-v for pair in spans[e.entry_id] for v in pair),
+                    _entry_sort_key(e),
+                ),
+            )
+        return sorted(entries, key=_entry_sort_key)
+
     ordered_entries: list[TemplateEntry] = []
-    for section_name in catalog.entry_sections:
-        ordered_entries.extend(
-            sorted((e for e in included if e.section == section_name), key=_entry_sort_key)
-        )
+    for section_name in section_order:
+        ordered_entries.extend(_section_entries(section_name))
 
     ordered_keys: list[tuple[str, int]] = []
     canonical_texts: dict[tuple[str, int], str] = {}
@@ -5564,6 +8181,14 @@ def render_structured_resume(
                     entry_context=_entry_grounding(entry),
                     listing_keywords=listing_keywords,
                 )
+                if sanitised is not None and entry.entry_id in domain_gated_ids:
+                    # Judged off-domain but kept for capacity: no listing tools
+                    # the entry never used ("Perl script to audit financial logs").
+                    grounding = _entry_grounding(entry)
+                    borrowed = [tool for tool in jd_inject_tools
+                                if _whole_token_search(sanitised, tool) and not _whole_token_search(grounding, tool)]
+                    if borrowed:
+                        sanitised, reason = None, f"listing tool {borrowed[0]!r} on an off-domain entry"
                 if sanitised is not None:
                     text = sanitised
                     tailored = True
@@ -5586,21 +8211,46 @@ def render_structured_resume(
         {
             "near_duplicate_jaccard": 0.95,
             "opening_overlap_jaccard": 0.85,
-            "max_phrase_bullets": 10,
+            # 10 let "Peer Tutor in Graphic Design" open 6 bullets across four
+            # entries; 5 reverted 3 bullets in 36 recorded strong builds.
+            "max_phrase_bullets": 5,
             "max_stem_bullets": 12,
+            # NOT loosened with the rest. The others are relaxed because a mode
+            # that writes bullets from the JD legitimately reuses the JD's
+            # vocabulary; this one is the guard against that licence collapsing
+            # into a single word repeated down the page, which is the failure
+            # this mode actually produces.
+            "max_bold_bullets": MAX_BOLD_TERM_BULLETS,
         }
         if config.strong_aggressive
         else {
             "near_duplicate_jaccard": 0.92,
             "opening_overlap_jaccard": 0.75,
-            "max_phrase_bullets": 6,
-            "max_stem_bullets": 8,
+            "max_phrase_bullets": 4,
+            "max_stem_bullets": 5,
+            "max_bold_bullets": MAX_BOLD_TERM_BULLETS,
         }
         if config.aggressive
         else {}
     )
     fallbacks += enforce_cross_bullet_consistency(
         ordered_keys, canonical_texts, resolved, tailored_flags, **consistency_kwargs
+    )
+    superseded = drop_swapped_canonical_duplicates(
+        ordered_keys, canonical_texts, resolved, tailored_flags, kept_indices
+    )
+    if superseded:
+        fallbacks += superseded
+        total = sum(len(v) for v in kept_indices.values() if v)
+    fallbacks += trim_formulaic_outcome_tails(
+        [key for key in ordered_keys if key[1] in kept_indices.get(key[0], ())],
+        resolved,
+        tailored_flags,
+        {
+            entry.entry_id: " ".join([entry.header, *entry.bullets, *(
+                catalog.baseinfo_blocks.get(tag, "") for tag in entry.categories)])
+            for entry in catalog.entries
+        },
     )
 
     # Runs AFTER the consistency pass: that pass reverts bullets to canonical
@@ -5692,7 +8342,7 @@ def render_structured_resume(
         return "\n".join(lines)
 
     section_chunks: list[str] = []
-    for section_name in catalog.entry_sections:
+    for section_name in section_order:
         section_entries = [e for e in ordered_entries if e.section == section_name]
         if not section_entries:
             continue
@@ -5722,10 +8372,47 @@ def render_structured_resume(
     parts += ["", "\n\n".join(section_chunks)]
     if catalog.tail:
         if config.strong_aggressive:
+            augmented_tail = _augment_skills_with_owned_anchors(
+                catalog.tail, catalog.skill_anchors, catalog.skill_anchor_display,
+                jd_text, selection.keywords,
+            )
+            # The deterministic reorder runs FIRST in this mode too. Two
+            # docstrings already state that it does -- apply_llm_skills_rewrite
+            # says "the caller runs this over an already deterministically-
+            # reordered tail", and its coursework branch says "the
+            # deterministic reorder still runs on this line, so JD-relevant
+            # courses lead; only the model's substitution is refused". Neither
+            # was true here: `reorder_skills_for_keywords` had exactly one call
+            # site, in the `else` arm below, so strong-aggressive never reached
+            # the four-tier item ranking OR `course_item_bounds`.
+            #
+            # The visible cost was the coursework line, which the model is
+            # forbidden to touch and nothing else was ordering: 89% of 28 builds
+            # rendered the SAME eleven courses in the same order, led by
+            # whichever course the template happens to list first, including on
+            # an IT posting whose own keywords rank Operating Systems top. The
+            # recruiter review called it "the same eleven-course dump in 5 of 6".
+            #
+            # Order-only: no absolute cap and generosity 100, which that
+            # function documents as reproducing reorder-only behaviour exactly.
+            # Trimming stays with the two passes below that already own it in
+            # this mode -- `course_bounds` is applied on its own branch there,
+            # independent of the item cap, so the coursework line still gets
+            # sized to the listing.
+            tail = reorder_skills_for_keywords(
+                augmented_tail,
+                selection.keywords,
+                0,
+                jd_text=jd_text,
+                resume_text="\n\n".join(section_chunks),
+                generosity=100,
+                course_bounds=config.course_item_bounds,
+            )
             tail = _rewrite_skills_for_jd(
-                catalog.tail, jd_inject_tools, selection.keywords, catalog.skill_anchors,
+                tail, jd_inject_tools, selection.keywords, catalog.skill_anchors,
                 max_items=config.max_skill_items_per_line,
                 generosity=config.skills_generosity,
+                jd_text=jd_text,
             )
             if llm_rewritten_skills:
                 tail = apply_llm_skills_rewrite(
@@ -5757,19 +8444,61 @@ def render_structured_resume(
                 # undoes that refill on the very next pass.
                 min_items_per_line=max(4, config.max_skill_items_per_line // 2),
                 allow_unowned=True,
+                own_skills=tuple(item.lower() for item in _collect_skills_items(catalog.tail)),
             )
         else:
+            # A profile that hasn't configured its own cap (the RenderConfig
+            # defaults, 0 / 100) previously got reorder-only Skills: every
+            # item always rendered, just reshuffled -- so an entirely
+            # off-domain block (React/Flask/TensorFlow on a hardware
+            # posting) never actually left the page. Falling back to a
+            # modest default keep-fraction here (not inside
+            # reorder_skills_for_keywords itself, which keeps its tested
+            # "cap 0 == no-op" contract for direct callers) is what makes the
+            # Skills section genuinely filtered by default in normal and
+            # aggressive modes, not just reordered.
+            effective_generosity = config.skills_generosity
+            if config.max_skill_items_per_line <= 0 and config.skills_generosity >= 100:
+                effective_generosity = _SKILLS_DEFAULT_FILTER_GENEROSITY
+            # Coursework stays out of this pass, exactly like
+            # apply_llm_skills_rewrite refuses model-proposed course items:
+            # a course line only gets sized by _course_line_length's own
+            # relevance-tier counting, never by the blanket per-line cap
+            # above. When a profile hasn't configured course_item_bounds,
+            # default to a bounds tuple here so the course line still routes
+            # through that dedicated path instead of falling into the
+            # generic cap now that the generic cap defaults to something
+            # other than "keep everything".
+            effective_course_bounds = config.course_item_bounds or (4, 10)
+            # Owned skills the template's Skills lines never listed (e.g. a
+            # hardware project's Altium/KiCad, present in baseinfo's SKILL
+            # ANCHORS but not in any \textbf{...} line) get a chance to enter
+            # the pool BEFORE the reorder/cap pass below, so they compete for
+            # a slot on their own JD-relevance rather than being appended
+            # afterward and bypassing that pass's cap.
+            augmented_tail = _augment_skills_with_owned_anchors(
+                catalog.tail, catalog.skill_anchors, catalog.skill_anchor_display,
+                jd_text, selection.keywords,
+            )
             tail = reorder_skills_for_keywords(
-                catalog.tail,
+                augmented_tail,
                 selection.keywords,
                 config.max_skill_items_per_line,
                 jd_text=jd_text,
                 resume_text="\n\n".join(section_chunks),
-                generosity=config.skills_generosity,
-                course_bounds=config.course_item_bounds,
+                generosity=effective_generosity,
+                course_bounds=effective_course_bounds,
+                # Stable minimum, render-pipeline-only (see reorder_skills_
+                # for_keywords docstring on min_items_per_line): a short or
+                # generic JD must not collapse a Skills line to 0-1 items.
+                min_items_per_line=4,
             )
             if jd_inject_tools:
                 tail = _inject_jd_tools_into_skills(tail, jd_inject_tools, catalog.skill_anchors)
+        # Last, after every path that can add an item: the three writers above
+        # each dedupe against what they can see, and none of them can see the
+        # others.
+        tail = _dedupe_skills_items(tail)
         parts += ["", tail]
     parts += ["", "\\end{document}", ""]
     document = "\n".join(parts)
@@ -5806,13 +8535,37 @@ def _strip_comment_blocks(text: str) -> str:
     )
 
 
-# Matches an entry-shaped block: a line containing \textbf{...} (the header)
-# followed (within a few lines) by a bullet list.  Used to detect entries that
-# the tag-aware parser missed because they lack a % [tag] line.
+def _blank_comment_blocks(text: str) -> str:
+    """Blank out comment blocks, keeping every other character in place.
+
+    Same effect as _strip_comment_blocks for pattern matching, but offsets and
+    line numbers still address the original text, so a match can be mapped back
+    to the line it came from.
+    """
+    return re.sub(
+        r"\\begin\{comment\}.*?\\end\{comment\}",
+        lambda m: re.sub(r"[^\n]", " ", m.group(0)),
+        text,
+        flags=re.DOTALL,
+    )
+
+
+# Matches an entry-shaped block: a header line followed (within a few lines) by
+# a bullet list. Used to detect entries that the tag-aware parser missed because
+# they lack a % [tag] line.
+#
+# Two header conventions, because real uploads use both. The plain one puts the
+# title in \textbf{} on the header line. The Jake-style one calls a macro
+# (\resumeSubheading, \resumeProjectHeading) whose braced arguments frequently
+# start on the NEXT line — the most widely copied engineering template there is,
+# and every entry in it was invisible here while this pattern was \textbf-only.
 _ENTRY_HEADER_PATTERN = re.compile(
-    r"^([ \t]*\\textbf\{[^}]+\}.*)$",
+    r"^([ \t]*(?:\\textbf\{[^}]+\}|\\resume(?:Subheading|ProjectHeading)\b).*)$",
     re.MULTILINE,
 )
+# Characters of lookahead used to find a macro header's title when its braced
+# arguments are not on the macro's own line.
+_MACRO_TITLE_WINDOW = 400
 
 
 def _infer_tag(title: str, existing_tags: set[str]) -> str:
@@ -5869,13 +8622,20 @@ def _infer_baseinfo_section(section_name: str) -> str:
 def _detect_untagged_entries(
     template_text: str,
     parsed_entry_titles: set[str],
-) -> list[tuple[str, str, str]]:
+) -> list[tuple[str, str, str, int]]:
     """Find entry-shaped blocks in the template that the parser missed.
 
-    Returns [(header_line, title, section_name), ...] for each untagged entry
-    that is not inside a comment block and was not already parsed.
+    Returns [(header_line, title, section_name, line_index), ...] for each
+    untagged entry that is not inside a comment block and was not already
+    parsed. `line_index` addresses the header's line in `template_text`, and
+    the caller needs it: a Jake-style header line is the bare macro
+    `\\resumeSubheading`, so several entries share the same header TEXT and
+    only the position tells them apart.
+
+    Comment blocks are blanked rather than cut so that every offset here is an
+    offset into `template_text` itself.
     """
-    uncommented = _strip_comment_blocks(template_text)
+    uncommented = _blank_comment_blocks(template_text)
     begin_doc = uncommented.find("\\begin{document}")
     end_doc = uncommented.rfind("\\end{document}")
     if begin_doc == -1 or end_doc == -1:
@@ -5892,23 +8652,35 @@ def _detect_untagged_entries(
         sec_end = sections[i + 1].start() if i + 1 < len(sections) else len(body)
         section_ranges.append((sec_match.start(), sec_end, sec_match.group(1).strip()))
 
-    untagged: list[tuple[str, str, str]] = []
+    untagged: list[tuple[str, str, str, int]] = []
     # Normalise parsed titles for fuzzy matching
     parsed_normalised = {re.sub(r"[^a-z0-9]+", "", t.lower()) for t in parsed_entry_titles}
 
     for header_match in _ENTRY_HEADER_PATTERN.finditer(body):
         header_line = header_match.group(1).strip()
-        # Check if this header is followed by a bullet list within 5 lines
+        # Check if this header is followed by a bullet list within 5 lines.
+        # The list must belong to THIS header: a \section between the two means
+        # the list opens the next section, not this line's entry. Without that
+        # test the last line of a Skills section ("\textbf{Analysis:} Abaqus,
+        # LS-DYNA") claimed the first itemize of the Experience section below
+        # it, and every seed profile got a bogus [analysis] entry tag.
         after = body[header_match.end():header_match.end() + 500]
         has_bullets = False
         for list_begin_pat, _, _, _ in LIST_CONVENTIONS:
-            if re.search(list_begin_pat, after[:300]):
+            list_match = re.search(list_begin_pat, after[:300])
+            if list_match and not SECTION_PATTERN.search(after[: list_match.start()]):
                 has_bullets = True
                 break
         if not has_bullets:
             continue
 
         title = _extract_entry_title(header_line)
+        if "\\" in title:
+            # A macro header whose braced arguments begin on a later line, so
+            # the title is not on the header line at all.
+            title = _extract_entry_title(
+                body[header_match.start() : header_match.end() + _MACRO_TITLE_WINDOW]
+            )
         title_normalised = re.sub(r"[^a-z0-9]+", "", title.lower())
         if title_normalised in parsed_normalised:
             continue
@@ -5926,9 +8698,52 @@ def _detect_untagged_entries(
                 section_name = sec_name
                 break
 
-        untagged.append((header_line, title, section_name))
+        # Education is chrome in this pipeline: it is rendered verbatim and
+        # never tailored. Tagging a degree line would hand the model a degree
+        # to rank and rewrite, and on a Jake-style template the GPA subheading
+        # is entry-shaped, so it is caught here rather than by luck.
+        if _infer_baseinfo_section(section_name) == "EDUCATION":
+            continue
+
+        line_index = uncommented.count("\n", 0, begin_doc + header_match.start())
+        untagged.append((header_line, title, section_name, line_index))
 
     return untagged
+
+
+def _insert_tag_above(
+    template_text: str,
+    header_line: str,
+    tag: str,
+    line_index: int,
+) -> str | None:
+    """Put `% [tag]` on its own line above `line_index`.
+
+    Addressed by position, not by a substring replace over the whole file,
+    because a replace lands in the wrong place on exactly the templates this
+    exists for. A Jake-style header line is the bare macro `\\resumeSubheading`,
+    whose first occurrence in the file is its own `\\newcommand` definition in
+    the preamble, and whose later occurrences are all identical — every tag
+    landed one entry early and the last entry was tagged twice.
+
+    Returns None when the line no longer holds that header or already carries a
+    tag, so the caller can skip the entry rather than write a baseinfo stub for
+    a tag no template line has.
+    """
+    lines = template_text.split("\n")
+    if not 0 <= line_index < len(lines) or lines[line_index].strip() != header_line:
+        return None
+    previous = next(
+        (lines[j].strip() for j in range(line_index - 1, -1, -1) if lines[j].strip()),
+        "",
+    )
+    if CATEGORY_TAG_PATTERN.match(previous):
+        return None
+    # Column zero, whatever the header's own indentation: the tag pattern
+    # anchors the % to the start of the line, so an indented tag is written
+    # but never read back — the template looks migrated and parses as untagged.
+    lines.insert(line_index, f"% [{tag}]")
+    return "\n".join(lines)
 
 
 def sync_template_baseinfo(
@@ -5937,12 +8752,15 @@ def sync_template_baseinfo(
     template_text: str,
     baseinfo_text: str,
     parsed_entry_titles: set[str],
+    dry_run: bool = False,
 ) -> tuple[str, str, list[str]]:
     """Detect and fix untagged template entries and missing baseinfo blocks.
 
     Writes fixes to disk and returns (new_template_text, new_baseinfo_text,
     log_messages).  Returns the original texts unchanged when nothing needs
-    fixing.
+    fixing.  With `dry_run`, the same texts are computed and returned but
+    nothing is written — used to check that a proposed set of tags actually
+    parses before any of it reaches the profile folder.
     """
     messages: list[str] = []
     untagged = _detect_untagged_entries(template_text, parsed_entry_titles)
@@ -5958,16 +8776,21 @@ def sync_template_baseinfo(
     new_template = template_text
     new_baseinfo = baseinfo_text
 
-    for header_line, title, section_name in untagged:
+    # Every tag inserted pushes the lines below it down by one, and the line
+    # indices were measured on the original text.
+    inserted = 0
+    for header_line, title, section_name, line_index in untagged:
         tag = _infer_tag(title, existing_tags)
-        existing_tags.add(tag)
 
         # Insert % [tag] above the header line in template
-        new_template = new_template.replace(
-            header_line,
-            f"% [{tag}]\n{header_line}",
-            1,
+        tagged_template = _insert_tag_above(
+            new_template, header_line, tag, line_index + inserted,
         )
+        if tagged_template is None:
+            continue
+        new_template = tagged_template
+        inserted += 1
+        existing_tags.add(tag)
         messages.append(f"Auto-tagged entry {title!r} as [{tag}]")
 
         # Add baseinfo block if missing
@@ -6058,12 +8881,132 @@ def sync_template_baseinfo(
                             f"Added skill anchors from {title!r}: {', '.join(new_tools)}"
                         )
 
-    if new_template != template_text:
-        template_path.write_text(new_template, encoding="utf-8")
-    if new_baseinfo != baseinfo_text:
-        baseinfo_path.write_text(new_baseinfo, encoding="utf-8")
+    if not dry_run:
+        if new_template != template_text:
+            template_path.write_text(new_template, encoding="utf-8")
+        if new_baseinfo != baseinfo_text:
+            baseinfo_path.write_text(new_baseinfo, encoding="utf-8")
 
     return new_template, new_baseinfo, messages
+
+
+# \resumeItemListStart / \resumeItemListEnd and friends: the Start/End naming
+# convention the Jake-style templates use for every list wrapper, including the
+# section wrappers this module keeps as chrome rather than parsing.
+_LIST_MACRO_PAIR_PATTERN = re.compile(r"\\([a-zA-Z]+?)(Start|End)\b")
+
+
+def _unbalanced_environments(template_text: str) -> list[str]:
+    """Names of environments or Start/End macro pairs the body leaves open.
+
+    The structured pipeline renders from verbatim template parts, so its
+    promise that the output always compiles is inherited from the template. A
+    template that does not balance its own lists cannot keep that promise: one
+    live profile opens four section wrappers and closes one, and neither it nor
+    anything rendered from it produces a PDF. Such a template is better off on
+    the legacy path, where the model rewrites the document wholesale and the
+    repair pass can still land a compile.
+    """
+    begin_doc = template_text.find("\\begin{document}")
+    end_doc = template_text.rfind("\\end{document}")
+    if begin_doc == -1 or end_doc == -1:
+        return ["document"]
+    body = _strip_line_comments(
+        _strip_comment_blocks(
+            template_text[begin_doc + len("\\begin{document}") : end_doc]
+        )
+    )
+    opened: dict[str, int] = {}
+    closed: dict[str, int] = {}
+    for name in re.findall(r"\\begin\{([a-zA-Z*]+)\}", body):
+        opened[name] = opened.get(name, 0) + 1
+    for name in re.findall(r"\\end\{([a-zA-Z*]+)\}", body):
+        closed[name] = closed.get(name, 0) + 1
+    for base, side in _LIST_MACRO_PAIR_PATTERN.findall(body):
+        counter = opened if side == "Start" else closed
+        counter[base] = counter.get(base, 0) + 1
+    return sorted(
+        name
+        for name in set(opened) | set(closed)
+        if opened.get(name, 0) != closed.get(name, 0)
+    )
+
+
+def _close_unclosed_list_macros(template_text: str) -> str:
+    """Close `\\fooStart` wrappers a section leaves open, just before the next
+    section (or \\end{document}). Hand-edited Jake-style templates often open
+    `\\resumeSubHeadingListStart` per section and close it once (2026-09-14)."""
+    begin = template_text.find("\\begin{document}")
+    end = template_text.rfind("\\end{document}")
+    if begin == -1 or end == -1:
+        return template_text
+    body = template_text[begin:end]
+    cuts = [match.start() for match in _live_section_matches(body)] + [len(body)]
+    pieces, previous = [], 0
+    for cut in cuts:
+        chunk = body[previous:cut]
+        counts: dict[str, int] = {}
+        for line in chunk.splitlines():
+            code = re.split(r"(?<!\\)%", line, maxsplit=1)[0]
+            for base, side in _LIST_MACRO_PAIR_PATTERN.findall(code):
+                counts[base] = counts.get(base, 0) + (1 if side == "Start" else -1)
+        missing = "".join(f"  \\{base}End\n" for base, open_count in counts.items() if open_count > 0 for _ in range(open_count))
+        stripped = chunk.rstrip()
+        pieces.append(stripped + ("\n" + missing if missing else "") + chunk[len(stripped):])
+        previous = cut
+    return template_text[:begin] + "".join(pieces) + template_text[end:]
+
+
+def _seed_structured_tags(
+    template_path: Path,
+    baseinfo_path: Path,
+    template_text: str,
+    baseinfo_text: str,
+) -> tuple[str, str, list[str]]:
+    """Give a wholly untagged template its first `% [category]` tags.
+
+    Same detection and same writer as the auto-sync — the only difference is
+    that there is no catalog yet, so nothing is known to be parsed already.
+
+    The proposed tags are computed WITHOUT touching the profile folder and are
+    accepted only if the tagged template parses into at least one entry. A
+    template that cannot be parsed, or that does not balance its own list
+    environments, keeps the legacy path with its files exactly as they were,
+    rather than being left half-tagged and structured-in-name.
+    Returns the texts to use (unchanged when nothing was applied).
+    """
+    repaired = _close_unclosed_list_macros(template_text)
+    if repaired != template_text and not _unbalanced_environments(repaired):
+        messages_prefix = [
+            f"{template_path.parent.name}: closed list macros the template left open before its next section"
+        ]
+        template_text = repaired
+    else:
+        messages_prefix = []
+    unbalanced = _unbalanced_environments(template_text)
+    if unbalanced:
+        return template_text, baseinfo_text, [
+            f"{template_path.parent.name}: kept on the legacy path - template.tex "
+            f"leaves {', '.join(unbalanced)} unbalanced, so it does not compile "
+            "as written"
+        ]
+    candidate_template, _, messages = sync_template_baseinfo(
+        template_path,
+        baseinfo_path,
+        template_text,
+        baseinfo_text,
+        set(),
+        dry_run=True,
+    )
+    if not messages:
+        return template_text, baseinfo_text, messages_prefix
+    candidate = parse_template_catalog(candidate_template)
+    if candidate is None or not candidate.entries:
+        return template_text, baseinfo_text, messages_prefix
+    synced_template, synced_baseinfo, sync_messages = sync_template_baseinfo(
+        template_path, baseinfo_path, template_text, baseinfo_text, set(),
+    )
+    return synced_template, synced_baseinfo, messages_prefix + sync_messages
 
 
 # (template, baseinfo) paths -> (file-mtime stamp, parsed catalog). A single
@@ -6137,7 +9080,21 @@ def _load_structured_profile_uncached(
         return None
     catalog = parse_template_catalog(template_text)
     if catalog is None:
-        return None
+        # No tags at all. The auto-sync below only ever ran for a template that
+        # already carried one, so a profile whose first tag was never added by
+        # hand stayed on the legacy free-form path for good — which is where
+        # every profile but one sat, none of them reached by any of the work
+        # that has gone into this module. Seed the tags from the template's own
+        # structure instead, and keep the legacy path for what genuinely cannot
+        # be parsed.
+        template_text, baseinfo_text, seed_messages = _seed_structured_tags(
+            template_path, baseinfo_path, template_text, baseinfo_text,
+        )
+        for msg in seed_messages:
+            print(f"[profile-sync] {msg}")
+        catalog = parse_template_catalog(template_text)
+        if catalog is None:
+            return None
 
     # Auto-sync: detect entries the parser missed (no % [tag]) and fix on disk.
     parsed_titles = {entry.title for entry in catalog.entries}
@@ -6151,9 +9108,15 @@ def _load_structured_profile_uncached(
         if catalog is None:
             return None
 
+    baseinfo_text, reconcile_messages = reconcile_baseinfo_blocks(baseinfo_path, catalog, baseinfo_text)
+    for msg in reconcile_messages:
+        print(f"[profile-sync] {msg}")
+
     catalog.skill_anchors = parse_skill_anchors(baseinfo_text)
     catalog.skill_anchor_display = parse_skill_anchor_display(baseinfo_text)
     catalog.baseinfo_blocks, catalog.baseinfo_profile = parse_baseinfo_blocks(baseinfo_text)
+    for msg in drop_mismatched_baseinfo_blocks(catalog):
+        print(f"[profile-sync] {msg}")
 
     config_path = template_path.parent / STRUCTURED_CONFIG_FILENAME
     if config_path.is_file():
@@ -6242,22 +9205,34 @@ def _has_significant_number(text: str) -> bool:
 def build_metric_injection_items(
     catalog: TemplateCatalog, selection: StructuredSelection
 ) -> tuple[list[dict], dict[int, tuple[str, int]]]:
-    """Payload of model-written bullets that carry no figure."""
+    """Payload: at most ONE figure-less model-written bullet per entry, and
+    none for an entry that already states a figure.
+
+    Every figure-less bullet used to be sent, so this pass put an invented
+    number on 696 of 1,653 bullets over 120 production builds (2026-09-14) and
+    pages read as a column of "...by 25%" endings — including ones no reader
+    believes ("reducing response latency by 25%" for email outreach). One
+    figure per entry keeps each role quantified without that pattern. The
+    bullet chosen is the model's front-loaded one, which the renderer shows
+    first.
+    """
     items: list[dict] = []
     id_map: dict[int, tuple[str, int]] = {}
     for entry in catalog.entries:
         provided = selection.bullets.get(entry.entry_id)
         if not provided:
             continue
-        for index, raw in enumerate(provided):
-            if index >= len(entry.bullets):
+        limit = min(len(provided), len(entry.bullets))
+        texts = {index: " ".join(str(provided[index]).split()).strip() for index in range(limit)}
+        if any(text and _has_significant_number(text) for text in texts.values()):
+            continue
+        preferred = [i for i in selection.bullet_order.get(entry.entry_id, []) if i in texts]
+        for index in preferred + [i for i in range(limit) if i not in preferred]:
+            if texts[index]:
+                item_id = len(items)
+                id_map[item_id] = (entry.entry_id, index)
+                items.append({"id": item_id, "entry": entry.title, "bullet": texts[index]})
                 break
-            text = " ".join(str(raw).split()).strip()
-            if not text or _has_significant_number(text):
-                continue
-            item_id = len(items)
-            id_map[item_id] = (entry.entry_id, index)
-            items.append({"id": item_id, "entry": entry.title, "bullet": text})
     return items, id_map
 
 
