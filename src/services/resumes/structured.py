@@ -54,8 +54,43 @@ STRONG_DEPTH_LENGTH_RATIO = 1.0
 # against the character budget (see _estimated_chars).
 STRONG_FREE_ENTRY_HEADERS = 6
 # Per-entry depth bounds (2026-09-14: 9 one-bullet entries on one build, 7
-# bullets under one role on another). The trim drops entries before thinning
-# below MIN; no entry shows more than MAX.
+# bullets under one role on another).
+#
+# The contract: the renderer never THINS an entry below MIN_ENTRY_DEPTH, and
+# never shows more than MAX_ENTRY_DEPTH. A job header with one line under it
+# reads as a stub whatever the page total says, so depth is spent by dropping
+# whole entries, never by thinning one into a stub.
+#
+# "Never thins" rather than "never shows": an entry whose template gives it a
+# single bullet renders at 1, and should. Two profiles list a publication that
+# way, and readers of those pages flagged the lone line — but the fix for it is
+# in the profile, not here. Dropping the entry to satisfy a floor would delete a
+# peer-reviewed paper off a student's resume to improve its margins. So the
+# floor governs what this module removes, not what the profile wrote, and the
+# trial harness scores a stub only where the template had more to give.
+#
+# It only holds if EVERY path that can shorten an entry honours it, and the
+# page total is not a proxy for it — a page can sit comfortably at
+# min_visible_bullets with one entry collapsed to a single line. The four:
+#
+#   * the budget trim loop (_trim_depth_first) trims to MIN, then drops whole
+#     — with one deliberate escape: if every entry already sits at MIN and the
+#     page still overflows, it thins below MIN rather than spill onto page two,
+#     which is the worse outcome. Sweeping every bullet and character budget
+#     over two templates x three modes never reached it;
+#   * _filter_keywordless_bullets stops scrapping at MIN;
+#   * the strong-aggressive depth trade refuses a trade that lands below MIN;
+#   * drop_swapped_canonical_duplicates, at the floor, reverts the swapped
+#     rewrite instead of dropping the fallback it duplicates.
+#
+# The last two are the ones the rebuild was still shipping stubs through: both
+# guarded only the page total, and both run after or outside the trim loop, so
+# nothing downstream put the bullet back.
+#
+# The ceiling is enforced once, where kept indices are chosen, because nothing
+# downstream adds bullets. MAX is 4 rather than the template's full list: past
+# four, the fifth bullet displaces a whole entry that a recruiter would rather
+# see, and the tail of a long list is where the weakest bullets sit.
 MIN_ENTRY_DEPTH = 2
 MAX_ENTRY_DEPTH = 4
 # Least bullets a page keeps after exclusions/domain gating (capacity rollback).
@@ -634,6 +669,14 @@ class RenderReport:
     rewrite_scope: str = "full"  # which rewrite dial rendered this document
     header_tech_applied: list[str] = field(default_factory=list)  # entries with retargeted \textit lists
     header_tech_rejected: list[str] = field(default_factory=list)  # "entry_id: reason"
+    # Bullets rendered under each visible entry — the MIN/MAX_ENTRY_DEPTH
+    # contract, stated by the renderer instead of inferred from the document.
+    # Counting \item between headers in the rendered LaTeX looks equivalent and
+    # is not: profiles differ in list convention, in whether entries carry a
+    # "% [tag]" marker, and in whether a section holds one list or one per
+    # entry, so the same parse over-counts on one template and under-counts on
+    # the next. Depth is the renderer's own decision, so the renderer reports it.
+    entry_depths: dict[str, int] = field(default_factory=dict)
 
 
 def _slugify(text: str) -> str:
@@ -6596,7 +6639,27 @@ def drop_swapped_canonical_duplicates(
 
     Swapped rewrites + one rejection rendered both versions of a bullet
     (ephlex, 2026-09-14). Fires only when the rewrite is closer to THIS slot's
-    canonical than its own; the entry keeps at least one bullet.
+    canonical than its own.
+
+    Two ways out, because the obvious one runs into MIN_ENTRY_DEPTH. Dropping
+    the fallback is right whenever the entry can spare the line. Below that it
+    cannot: this pass runs after the budget trim loop, so a line it takes is
+    never put back, and the entry renders as a job header with one line under
+    it — the single-bullet complaint, arriving by a different road.
+
+    Keeping the duplicate instead was the first answer and it was wrong. Three
+    readers given the rendered pages picked out exactly the two entries where
+    that happened (ephlex pcb-synth, both builds) as among the worst defects on
+    the page, and ranked a visibly padded pair BELOW a short entry: a duplicate
+    costs the reader's belief in every other bullet, where a short entry only
+    costs layout.
+
+    So at the floor the rewrite is reverted rather than the fallback dropped.
+    It is the swap itself that is the defect — the model wrote this slot's
+    content into its neighbour — and reverting undoes the swap at its source,
+    leaving two distinct canonical bullets. It costs one bullet's tailoring,
+    which is the cheapest of the three prices: no stub, no duplicate, no entry
+    dropped off the page.
     """
     reasons: list[str] = []
     by_entry: dict[str, list[tuple[str, int]]] = {}
@@ -6604,7 +6667,7 @@ def drop_swapped_canonical_duplicates(
         by_entry.setdefault(key[0], []).append(key)
     for entry_id, keys in by_entry.items():
         for key in keys:
-            if tailored.get(key) or len(kept_indices.get(entry_id, [])) <= 1:
+            if tailored.get(key):
                 continue
             fallback_words = _content_words(canonicals[key])
             for other in keys:
@@ -6613,12 +6676,20 @@ def drop_swapped_canonical_duplicates(
                 rewrite_words = _content_words(resolved[other])
                 to_this = _jaccard(rewrite_words, fallback_words)
                 to_own = _jaccard(rewrite_words, _content_words(canonicals[other]))
-                if to_this >= 0.3 and to_this > to_own:
+                if to_this < 0.3 or to_this <= to_own:
+                    continue
+                if len(kept_indices.get(entry_id, [])) > MIN_ENTRY_DEPTH:
                     kept_indices[entry_id].remove(key[1])
                     reasons.append(
                         f"{entry_id}[{key[1]}]: dropped, its content is carried by rewritten bullet {other[1]}"
                     )
-                    break
+                else:
+                    resolved[other] = canonicals[other]
+                    tailored[other] = False
+                    reasons.append(
+                        f"{entry_id}[{other[1]}]: reverted, its rewrite carried bullet {key[1]}'s content"
+                    )
+                break
     return reasons
 
 
@@ -8134,6 +8205,19 @@ def render_structured_resume(
             trimmed_kept = [
                 i for i in kept_indices[entry.entry_id] if i < len(provided)
             ]
+            # The trade shortens an entry to however many bullets the model
+            # chose to write, so a model that writes one bullet for a two- or
+            # four-slot entry renders that entry as a stub. The page total below
+            # is the only other guard and it is a PAGE total: it happily lets one
+            # entry collapse to a lone line while the rest stay full, which is
+            # exactly the shape the complaint describes.
+            #
+            # Refused rather than topped back up to MIN_ENTRY_DEPTH. A top-up
+            # shrinks the drop, which can carry a trim over the page-total guard
+            # that would otherwise have been refused outright — this guard is
+            # meant to remove renders, never to enable new ones.
+            if len(trimmed_kept) < MIN_ENTRY_DEPTH:
+                continue
             if not trimmed_kept or len(trimmed_kept) == len(kept_indices[entry.entry_id]):
                 continue
             written_chars = sum(
@@ -8521,6 +8605,9 @@ def render_structured_resume(
         rewrite_scope=config.rewrite_scope,
         header_tech_applied=header_tech_applied,
         header_tech_rejected=header_tech_rejected,
+        entry_depths={
+            entry.entry_id: len(kept_indices[entry.entry_id]) for entry in included
+        },
     )
     return document, report
 

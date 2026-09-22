@@ -16,7 +16,9 @@ from services.resumes.listing import fit_structured_to_pages, measure_page_fill 
 from services.resumes.structured import (  # noqa: E402
     StructuredSelection,
     MAX_VISIBLE_BULLETS,
+    MIN_ENTRY_DEPTH,
     parse_template_catalog,
+    render_structured_resume,
     structured_refit,
 )
 
@@ -400,3 +402,163 @@ def test_char_pressure_trim_still_runs_when_entries_are_deeper_than_the_floor() 
     _latex, report = _render_uniform(entries=4, bullets_each=4, bullet_chars=220, char_budget=800)
 
     assert report.visible_bullet_count < 16
+
+
+# --- no entry renders as a stub -------------------------------------------
+#
+# The complaint these cover is a page of full entries with one job header and a
+# single line hanging off it. Sweeping every bullet and character budget with an
+# empty selection found nothing, because the two reducers that produce it only
+# run once the model has actually written bullets:
+#
+#   * the strong_aggressive depth trade shortens an entry to however many
+#     bullets the model wrote, and checks only the PAGE total;
+#   * drop_swapped_canonical_duplicates removes a canonical fallback a tailored
+#     sibling covers, and runs AFTER the trim loop, so nothing restores it.
+#
+# Both are asserted on rendered depth per entry, not on the page total, because
+# the page total is exactly what each of them already satisfied while stubbing.
+
+_STUB_SUBJECTS = [
+    ("ingestion pipeline", "throughput", "Kafka consumers"),
+    ("billing reconciliation job", "invoice accuracy", "Postgres partitions"),
+    ("mobile release process", "crash rate", "staged rollouts"),
+    ("search relevance ranker", "click through", "embedding recall"),
+]
+_STUB_TITLES = ["Alpha Corp", "Beta Corp", "Gamma Corp", "Parser", "Queue", "Router"]
+
+
+def _stub_canonical(index: int) -> str:
+    subject, metric, tool = _STUB_SUBJECTS[index % len(_STUB_SUBJECTS)]
+    return f"Rebuilt the {subject} and improved {metric} by tuning {tool}."
+
+
+def _stub_template(depth: int) -> str:
+    # Bullets have to be about different things: both reducers compare content
+    # words, and slots that differ only by an index number make every bullet
+    # look like every other bullet, so neither reducer ever fires.
+    def block(tag: str, title: str) -> str:
+        items = "\n".join(f"  \\item {_stub_canonical(i)}" for i in range(depth))
+        return (
+            f"% [{tag}]\n\\textbf{{{title}}} \\hfill 2024 \\\\\n"
+            f"\\begin{{itemize}}\n{items}\n\\end{{itemize}}\n"
+        )
+
+    return (
+        "\\documentclass{article}\n\\begin{document}\n\\centerline{Jane Doe}\n"
+        "\\section*{Experience}\n"
+        + "".join(block(t[0].lower(), t) for t in _STUB_TITLES[:3])
+        + "\\section*{Projects}\n"
+        + "".join(block(t[0].lower() + "p", t) for t in _STUB_TITLES[3:])
+        + "\\section*{Education}\nSome University\n\\end{document}\n"
+    )
+
+
+def _rendered_depths(latex: str) -> dict[str, int]:
+    """Bullets rendered under each entry header, by walking the document."""
+    depths: dict[str, int] = {}
+    current: str | None = None
+    for line in latex.splitlines():
+        header = next((t for t in _STUB_TITLES if f"\\textbf{{{t}}}" in line), None)
+        if header:
+            current = header
+            depths[current] = 0
+        elif "\\item" in line and current:
+            depths[current] += 1
+        elif "\\section*" in line:
+            current = None
+    return {title: count for title, count in depths.items() if count}
+
+
+def _render_stub_case(bullets: dict[str, list[str]], **config_kwargs) -> dict[str, int]:
+    catalog = parse_template_catalog(_stub_template(depth=2))
+    assert catalog is not None
+    catalog = replace(catalog, render_config=replace(catalog.render_config, **config_kwargs))
+    selection = StructuredSelection(
+        ranking=[title.lower().replace(" ", "-") for title in _STUB_TITLES],
+        bullets=bullets,
+    )
+    latex, _report = render_structured_resume(catalog, selection)
+    return _rendered_depths(latex)
+
+
+def test_one_dense_rewrite_does_not_shorten_its_entry_to_a_single_bullet() -> None:
+    """strong_aggressive: the depth trade guards the page, not the entry.
+
+    A model that answers a two-slot entry with one long bullet used to render
+    that entry as a lone line while every other entry kept its full list -- the
+    trade accepted it because the PAGE still met min_visible_bullets. Measured
+    over max_visible_bullets 8..14 before this guard: 20 of 21 combinations
+    rendered Alpha Corp with one bullet.
+    """
+    dense = (
+        "Rebuilt the distributed ingestion pipeline end to end, cutting median "
+        "request latency and raising sustained throughput across every regional "
+        "cluster while folding the same instrumentation into the batch path."
+    )
+    depths = _render_stub_case(
+        {"alpha-corp": [dense]},
+        min_visible_bullets=8,
+        max_visible_bullets=12,
+        strong_aggressive=True,
+    )
+
+    assert depths["Alpha Corp"] >= MIN_ENTRY_DEPTH, depths
+    assert min(depths.values()) >= MIN_ENTRY_DEPTH, depths
+
+
+def test_a_swapped_rewrite_does_not_strip_its_entry_down_to_one_bullet() -> None:
+    """The dedupe runs after the trim loop, so what it takes stays taken.
+
+    This rewrite carries slot 1's substance under its own opening clause, which
+    is what makes it reach the dedupe at all: a rewrite that reuses a sibling's
+    opening is reverted to canonical by the consistency pass first, and the
+    dedupe never sees it. Slot 1 is then judged redundant and dropped, leaving a
+    two-bullet entry with one bullet.
+    """
+    swapped = (
+        "Cut invoice accuracy defects in billing reconciliation, tuning Postgres "
+        "partitions until the nightly run settled."
+    )
+    depths = _render_stub_case(
+        {"alpha-corp": [swapped, ""]}, min_visible_bullets=6, max_visible_bullets=12
+    )
+
+    assert depths["Alpha Corp"] >= MIN_ENTRY_DEPTH, depths
+    assert min(depths.values()) >= MIN_ENTRY_DEPTH, depths
+
+
+def test_the_dedupe_still_fires_on_entries_that_can_afford_it() -> None:
+    """The floor must not turn the dedupe off: a three-bullet entry still pays.
+
+    Otherwise this guard would trade one defect for the one it replaced -- both
+    versions of a bullet rendered one above the other (ephlex, 2026-09-14).
+    """
+    from services.resumes.structured import drop_swapped_canonical_duplicates
+
+    keys = [("lead", 0), ("lead", 1), ("lead", 2)]
+    canonicals = {key: _stub_canonical(key[1]) for key in keys}
+    resolved = dict(canonicals)
+    # Written into slot 1, but it is slot 0's work: the swapped rewrite.
+    resolved[("lead", 1)] = (
+        "Took throughput on the ingestion pipeline from flaky to dependable by "
+        "tuning how Kafka consumers were laid out."
+    )
+    tailored = {("lead", 0): False, ("lead", 1): True, ("lead", 2): False}
+
+    kept = {"lead": [0, 1, 2]}
+    reasons = drop_swapped_canonical_duplicates(keys, canonicals, resolved, tailored, kept)
+    assert kept == {"lead": [1, 2]}
+    assert reasons == ["lead[0]: dropped, its content is carried by rewritten bullet 1"]
+
+    # Same inputs, one slot shallower. Dropping would stub the entry and keeping
+    # the fallback would print the duplicate, so neither happens: the swap is
+    # undone where it was made, and both slots render their own canonical.
+    kept = {"lead": [0, 1]}
+    swapped = resolved[("lead", 1)]
+    reasons = drop_swapped_canonical_duplicates(keys, canonicals, resolved, tailored, kept)
+    assert kept == {"lead": [0, 1]}
+    assert reasons == ["lead[1]: reverted, its rewrite carried bullet 0's content"]
+    assert resolved[("lead", 1)] == canonicals[("lead", 1)] != swapped
+    assert resolved[("lead", 0)] == canonicals[("lead", 0)]
+    assert tailored[("lead", 1)] is False
