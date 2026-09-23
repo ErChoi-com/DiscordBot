@@ -34,7 +34,12 @@ from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
-from services.resumes.posting_classifier import extract_posting_terms, retain_resume_relevant_text
+from services.resumes.posting_classifier import (
+    SKILL_TERM_MARGIN,
+    extract_posting_terms,
+    retain_resume_relevant_text,
+    score_skill_terms,
+)
 
 # Bullet-count window required by the profile instructions ("fill the page").
 # The ceiling is 16 rather than the instructions' historical 18: sample compiles
@@ -3129,6 +3134,11 @@ _LISTING_CALENDAR_WORDS = frozenset(
 )
 
 
+# How many of the count-ranked candidates the nomic skill scorer re-reads:
+# one batched encode of short terms, well under a second.
+_SKILL_TERM_CANDIDATES = 40
+
+
 def extract_listing_keywords(
     job_text: str,
     skill_anchors: tuple[str, ...] = (),
@@ -3239,11 +3249,23 @@ def extract_listing_keywords(
             score += 2
         scores[low] = (score, scores.get(low, (0, display))[1])
 
-    # Neural term head extraction: prioritize exact tools and technologies
-    # identified by the fine-tuned MiniLM model.
+    # Model evidence on top of the counts. nomic (the default) has no span
+    # tagger, so it re-scores the strongest candidates the counts already
+    # found: a skill-anchor margin past SKILL_TERM_MARGIN adds +2 -- a
+    # tie-breaker, sized to its held-out 0.77 AUC, not a verdict. The legacy
+    # MiniLM BIO head (SEMANTIC_LEGACY_MINILM=1 only) tags its own spans, +5.
     try:
-        neural_terms = extract_posting_terms(job_text)
-        for term in neural_terms:
+        candidates = [
+            original
+            for _, (_, original) in sorted(scores.items(), key=lambda kv: -kv[1][0])[:_SKILL_TERM_CANDIDATES]
+        ]
+        margins = score_skill_terms(candidates) if candidates else None
+        for term, margin in (margins or {}).items():
+            if margin >= SKILL_TERM_MARGIN:
+                low = term.lower().strip("-/.")
+                cur_score, original = scores[low]
+                scores[low] = (cur_score + 2, original)
+        for term in extract_posting_terms(job_text):
             low = term.lower().strip("-/.")
             if low and low not in _LISTING_STOPWORDS and low not in suppressed:
                 cur_score = scores.get(low, (0, term))[0]

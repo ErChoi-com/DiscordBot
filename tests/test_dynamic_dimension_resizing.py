@@ -34,7 +34,11 @@ def test_dynamic_dimension_resolution_hierarchy():
 
     # 2. Workload defaults
     assert engine.resolve_dynamic_dimension(workload="dedup") == 128
-    assert engine.resolve_dynamic_dimension(workload="neural_judge") == 384
+    # Scoring workloads sit at 768: their thresholds were calibrated there.
+    for scoring in ("neural_judge", "watcher", "search", "bestjobs", "skill_terms"):
+        assert engine.resolve_dynamic_dimension(workload=scoring) == 768, scoring
+    assert engine.resolve_dynamic_dimension(workload="skills") == 128
+    assert engine.resolve_dynamic_dimension(workload="seniority") == 384
     assert engine.resolve_dynamic_dimension(workload="high_precision") == 768
     assert engine.resolve_dynamic_dimension(workload="ultra_fast") == 64
 

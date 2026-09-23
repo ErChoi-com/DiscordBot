@@ -24,6 +24,7 @@ from services.health import WatcherHealthTracker, compact_age
 from services.priority_scheduler import BACKGROUND, PriorityWorkScheduler
 from services import scheduler_labels
 from state.store import RuntimeStore
+from services.semantic.thresholds import DEFAULT_SEMANTIC_THRESHOLD
 
 
 def _safe_float(value: Any, default: float) -> float:
@@ -809,7 +810,7 @@ class WatcherManager:
                 items = [item for item in items if job_service.matches_role_filters(str(item.get("title", "")), role_filters)]
                 items = [item for item in items if not job_service.matches_exclusion_terms(item, exclusion_terms)]
                 _ats_set = set(_ATS_PLATFORMS)
-                _sem_th = _safe_float(settings.get("semantic_threshold"), 0.30)
+                _sem_th = _safe_float(settings.get("semantic_threshold"), DEFAULT_SEMANTIC_THRESHOLD)
                 _ats_th = _safe_float(settings.get("ats_semantic_threshold"), _sem_th)
 
                 # Already-sent links leave before the model sees them, not

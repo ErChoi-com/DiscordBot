@@ -4,16 +4,16 @@ This is deliberately a classifier, not a text rewriter. It keeps the original
 wording for every retained piece and only drops a piece when the model is
 highly confident it is boilerplate. A missing model fails open.
 
-Two heads answer the same four-label question, tried in this order:
+The deciding head is the nomic-embed-text-v1.5 Matryoshka head in the
+shared SemanticEngine (models/posting_encoder/master_matryoshka_weights.pt):
+one embedding model serving seniority, skills and this.
 
-  1. the nomic-embed-text-v1.5 Matryoshka head in the shared SemanticEngine
-     (models/posting_encoder/master_matryoshka_weights.pt) -- one embedding
-     model serving seniority, skills ranking and this, at a dimension the
-     caller can trade against latency;
-  2. the standalone fine-tuned MiniLM artifact (posting_encoder.pt), kept as
-     the fallback for hosts that cannot run the nomic backend.
+The standalone fine-tuned MiniLM artifact (posting_encoder.pt: piece head +
+BIO term head) is LEGACY. It loads only under SEMANTIC_LEGACY_MINILM=1
+(services.semantic.legacy); otherwise a host without the nomic backend keeps
+the text whole (fail open) and extract_posting_terms returns nothing.
 
-They do NOT share a threshold. Measured over the same 9,332-piece gold split
+The two heads do NOT share a threshold. Measured over the same 9,332-piece gold split
 (.resume_lab/boilerplate/test_split.jsonl) that produced eval_report.json:
 
     head           thr   boilerplate removed   content char loss
@@ -38,6 +38,7 @@ from typing import Any
 
 from services import capacity
 from services.resumes.posting_segments import split_description, split_spans
+from services.semantic.legacy import legacy_minilm_enabled
 
 LABELS = ("SKILL_DUTY", "ROLE_FACTS", "COMPANY_CONTEXT", "BOILERPLATE")
 BOILERPLATE_LABEL = "BOILERPLATE"
@@ -68,8 +69,19 @@ def _model_dir() -> Path:
     return ROOT / ".resume_lab" / "boilerplate" / "posting_encoder"
 
 
-@lru_cache(maxsize=1)
 def load_posting_classifier() -> tuple[Any, Any, tuple[str, ...], int] | None:
+    """The legacy MiniLM heads -- None unless SEMANTIC_LEGACY_MINILM is set.
+
+    Checked on every call (the flag is cheap, the load is cached), so turning
+    the flag on or off takes effect without clearing a cache.
+    """
+    if not legacy_minilm_enabled():
+        return None
+    return _load_legacy_minilm()
+
+
+@lru_cache(maxsize=1)
+def _load_legacy_minilm() -> tuple[Any, Any, tuple[str, ...], int] | None:
     """Load the fine-tuned MiniLM head and tokenizer, if this host has one."""
     directory = _model_dir()
     weights, meta = directory / "posting_encoder.pt", directory / "meta.json"
@@ -140,7 +152,7 @@ def _nomic_boilerplate_mask(pieces: list[str], threshold: float) -> list[bool] |
             for label, probability in predictions
         ]
     except Exception as exc:
-        print(f"Nomic posting head unavailable ({exc}); falling back to MiniLM")
+        print(f"Nomic posting head unavailable ({exc}); keeping the posting text whole")
         return None
 
 
@@ -154,9 +166,10 @@ def retain_resume_relevant_text(
     """Return content pieces; omit only high-confidence boilerplate.
 
     The nomic head decides when it is available (`use_engine`, on by
-    default); the MiniLM artifact is the fallback. `threshold` applies to
-    MiniLM and `nomic_threshold` to nomic -- one number for both would mean
-    whichever head happened to load silently changed how much was cut.
+    default); the MiniLM artifact is a fallback only under the legacy flag.
+    `threshold` applies to MiniLM and `nomic_threshold` to nomic -- one
+    number for both would mean whichever head happened to load silently
+    changed how much was cut.
 
     What survives is the posting's OWN text, cut from the original by offset.
     Rejoining `split_description`'s pieces instead was quietly rewriting every
@@ -213,7 +226,7 @@ def retain_resume_relevant_text(
         if mask is not None:
             return _rebuild(mask)
 
-    # Fallback: the standalone fine-tuned MiniLM artifact.
+    # Legacy fallback: the MiniLM artifact, only under SEMANTIC_LEGACY_MINILM.
     loaded = load_posting_classifier()
     if loaded is not None:
         try:
@@ -254,7 +267,12 @@ def _snap_to_word_boundary(text: str, a: int, b: int) -> str:
 
 
 def extract_posting_terms(text: str) -> list[str]:
-    """Extract key resume-relevant terms using the fine-tuned MiniLM term head."""
+    """Key terms from the LEGACY MiniLM BIO term head; [] unless the legacy flag is set.
+
+    The nomic replacement is score_skill_terms below: nomic has no token-level
+    head, so it scores candidate terms the caller already extracted instead
+    of tagging spans itself.
+    """
     text = str(text or "").strip()
     loaded = load_posting_classifier()
     if not text or loaded is None:
@@ -316,8 +334,33 @@ def extract_posting_terms(text: str) -> list[str]:
 
 
 def extract_resume_skills(text: str) -> list[str]:
-    """Extract candidate tools, skills, and systems directly from resume text.
-    Uses the fine-tuned MiniLM term head with word-boundary snapping."""
+    """Candidate tools and skills from resume text (legacy MiniLM term head)."""
     return extract_posting_terms(text)
+
+
+# Margin (skill anchor - generic anchor, nomic @768) at which a candidate term
+# counts as a skill. Held-out: passes 40% of real skills, 4% of generic words.
+SKILL_TERM_MARGIN = 0.02
+
+
+def score_skill_terms(terms: list[str]) -> dict[str, float] | None:
+    """{term: skill margin} from the nomic engine, or None when it cannot run.
+
+    Batched in one encode; the engine caches nothing for lists, so a caller
+    scoring the same posting twice pays twice -- keep the candidate list short.
+    """
+    unique = list(dict.fromkeys(t for t in (str(x).strip() for x in terms) if t))
+    if not unique:
+        return {}
+    try:
+        from services.semantic.engine import get_semantic_engine
+
+        margins = get_semantic_engine().score_skill_terms(unique)
+    except Exception as exc:
+        print(f"Skill-term scoring unavailable: {exc}")
+        return None
+    if margins is None:
+        return None
+    return dict(zip(unique, margins))
 
 

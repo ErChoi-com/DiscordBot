@@ -48,6 +48,7 @@ from ui.views import (
     format_scrape_settings_summary,
 )
 from watchers.manager import WatcherManager
+from services.semantic.thresholds import DEFAULT_SEMANTIC_THRESHOLD
 
 MessageHandler = Callable[[discord.Message], Awaitable[bool]]
 
@@ -2075,9 +2076,9 @@ class CommandRouter:
         country_indeed = str(settings.get("country_indeed") or "AUTO")
         allow_na = bool(settings.get("allow_north_america", False))
         try:
-            sem_threshold = float(settings.get("semantic_threshold") or 0.30)
+            sem_threshold = float(settings.get("semantic_threshold") or DEFAULT_SEMANTIC_THRESHOLD)
         except (TypeError, ValueError):
-            sem_threshold = 0.30
+            sem_threshold = DEFAULT_SEMANTIC_THRESHOLD
 
         status_msg = await message.channel.send(
             f"Running full pipeline test: `{keywords}` in `{location}` "

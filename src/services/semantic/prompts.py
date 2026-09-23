@@ -1,4 +1,4 @@
-"""Prompts, prefixes, and anchor texts for the Pure Nomic Semantic Architecture."""
+"""Model identity, task prefixes and anchor texts for the nomic semantic engine."""
 from __future__ import annotations
 
 # ============================================================================
@@ -6,7 +6,12 @@ from __future__ import annotations
 # ============================================================================
 MODEL_ID = "nomic-embed-text-v1.5"
 HF_MODEL_ID = "nomic-ai/nomic-embed-text-v1.5"
-GGUF_MODEL_FILE = "nomic-embed-text-v1.5.f16.gguf"
+# Pinned: the trained heads in models/*/master_matryoshka_weights.pt were fit
+# on embeddings from exactly this snapshot (live encode reproduces the
+# training cache at cosine 1.0). An unpinned load follows the hub's main
+# branch, and a silent upstream change would move every head's inputs.
+# Checked 2026-09-22: this is still the head of main on the hub.
+HF_MODEL_REVISION = "e9b6763023c676ca8431644204f50c2b100d9aab"
 
 # Matryoshka dimension scaling (Nomic natively supports 768 down to 64)
 MATRYOSHKA_DIMS: tuple[int, ...] = (768, 512, 384, 256, 128, 64)
@@ -21,7 +26,10 @@ TASK_SEARCH_QUERY = "search_query"
 TASK_CLASSIFICATION = "classification"
 TASK_CLUSTERING = "clustering"
 
-# Fallback string prefixes (used when running via raw transformers / sentence-transformers)
+# nomic-embed-text-v1.5 is trained with these prefixes; an unprefixed text
+# is out of distribution. search_query/search_document are the asymmetric
+# retrieval pair, classification feeds the trained heads, clustering is
+# nomic's recommended task for grouping and semantic de-duplication.
 PREFIX_SEARCH_DOC = "search_document: "
 PREFIX_SEARCH_QUERY = "search_query: "
 PREFIX_CLASSIFY = "classification: "
@@ -56,7 +64,17 @@ DUTY_ANCHOR = (
 # ============================================================================
 # Technical Skill Extraction Concept Anchors
 # ============================================================================
+# Scored as a CONTRAST, never alone: measured on 100 held-out terms the skill
+# anchor by itself separates skills from generic posting words at AUC ~0.6,
+# while (skill - generic) reaches 0.77. The skill side names every discipline
+# the channels watch, not only software -- the old software-only anchor
+# ranked "Altium" and "GD&T" below "opportunity".
 SKILL_ANCHOR = (
-    "Core software engineering technical skill, programming language, database, "
-    "cloud infrastructure, developer framework, or software library"
+    "Technical skill, tool, or technology named in an engineering job posting: programming language, "
+    "software framework, database, cloud platform, CAD or simulation software, lab instrument, "
+    "hardware platform, circuit or PCB design tool, protocol, or engineering standard"
+)
+GENERIC_TERM_ANCHOR = (
+    "Common English word from a job advertisement: company, team, benefits, location, "
+    "soft skill, or application instruction"
 )

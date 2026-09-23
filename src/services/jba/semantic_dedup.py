@@ -1,4 +1,8 @@
-"""Semantic job deduplication using local MiniLM embeddings.
+"""Semantic job deduplication on nomic-embed-text-v1.5 clustering vectors (128-d).
+
+The MiniLM encoder below is LEGACY: it loads only under
+SEMANTIC_LEGACY_MINILM=1, and without it a host that cannot run nomic gets
+no vectors (so no semantic dedup) rather than vectors from a second model.
 
 Catches cross-ATS reposts and session-URL duplicates that bypass exact URL hashes
 (e.g., Oracle Cloud, Workday, Greenhouse URLs with transient session tokens).
@@ -15,6 +19,7 @@ import numpy as np
 
 from services import capacity
 from services.resumes.posting_classifier import retain_resume_relevant_text
+from services.semantic.legacy import legacy_minilm_enabled
 
 ROOT = Path(__file__).resolve().parents[3]
 MODEL_DIR = ROOT / "models" / "sentence-transformers_all-MiniLM-L6-v2"
@@ -69,20 +74,26 @@ def compute_job_embeddings(
     max_length: int = 128,
     dim: int = 128,
 ) -> np.ndarray | None:
-    """Compute normalized L2 embeddings for a list of job dicts using SemanticEngine (default 128-d Matryoshka)."""
+    """Unit vectors for job dicts: nomic clustering task at `dim` (Matryoshka, default 128).
+
+    Both paths embed job_text_for_embedding's boilerplate-stripped text, so
+    two postings are compared on their duties rather than on a shared EEO
+    paragraph.
+    """
     if not jobs:
         return None
 
     try:
         from services.semantic.engine import get_semantic_engine
         engine = get_semantic_engine()
-        engine_vecs = engine.compute_job_embeddings(jobs, dims=dim)
+        engine_vecs = engine.compute_job_embeddings(jobs, dims=dim, text_for=job_text_for_embedding)
         if engine_vecs is not None:
             return engine_vecs
     except Exception:
         pass
 
-    # Fallback to local MiniLM encoder if SemanticEngine is unavailable
+    if not legacy_minilm_enabled():
+        return None
     loaded = load_dedup_encoder()
     if not loaded:
         return None

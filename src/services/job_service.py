@@ -176,6 +176,15 @@ SEMANTIC_PLUGIN_MODEL_NAME: str = "nomic-ai/nomic-embed-text-v1.5"
 SEMANTIC_PLUGIN_THRESHOLD: float = 0.55
 SEMANTIC_MATCH_TARGET: str = "description"
 SEMANTIC_DESCRIPTION_CHAR_LIMIT: int = 2200
+# Process-default Matryoshka width for engine callers that name none
+# (settings: semantic.dimension / SEMANTIC_DIMENSION).
+SEMANTIC_DEFAULT_DIMENSION: int = 384
+# The watcher filter's width. Fixed rather than configurable because the
+# per-channel thresholds are calibrated at it: the same pair of texts scores
+# differently at 384 than at 768, so changing this silently moves every
+# channel's bar. Width costs nothing at encode time -- the encoder always
+# runs at 768 and a Matryoshka slice only shortens the dot product.
+SEMANTIC_WATCHER_DIM: int = 768
 # Texts per model call. Thirty candidates is a typical channel; the cap only
 # matters for the odd channel that asks for hundreds.
 SEMANTIC_ENCODE_BATCH: int = 32
@@ -183,8 +192,9 @@ SEMANTIC_ENCODE_BATCH: int = 32
 # the HF tokenizers to a pool of the same size, so one channel's filter
 # claimed all twelve and two channels' filters fought each other for them
 # alongside five hundred scrape threads: measured at 2,800s per channel for
-# about thirty short texts. MiniLM over thirty texts is well under a second
-# on four uncontended threads -- and with this bound, they are uncontended.
+# about thirty short texts. With the bound, nomic takes ~0.3s per 2,200-char
+# description on this box -- ten to twenty-five seconds for a channel's
+# cycle, all of it off the event loop.
 SEMANTIC_INFERENCE_THREADS_MAX: int = 4
 # One inference at a time. The model already parallelises inside a call;
 # two channels calling it at once only thrash the same cores.
@@ -2510,7 +2520,7 @@ def configure_job_service(config: Any) -> None:
     Call once from app.py after load_config().
     """
     global SEMANTIC_PLUGIN_ENABLED, SEMANTIC_PLUGIN_MODEL_NAME, SEMANTIC_PLUGIN_THRESHOLD, SEMANTIC_MATCH_TARGET
-    global SEMANTIC_DESCRIPTION_CHAR_LIMIT
+    global SEMANTIC_DESCRIPTION_CHAR_LIMIT, SEMANTIC_DEFAULT_DIMENSION
     global DEDUP_MAX_FIFO_FILES, DEDUP_MAX_ENTRIES_PER_FILE, DEDUP_MONTHS_THRESHOLD, DEDUP_SEEN_LINKS_CAP
     global HTTP_REQUEST_TIMEOUT, SUBPROCESS_SCRAPE_TIMEOUT
     global SITE_CONCURRENCY_LIMIT, SITE_SEMAPHORE_TIMEOUT
@@ -2520,6 +2530,7 @@ def configure_job_service(config: Any) -> None:
     SEMANTIC_PLUGIN_THRESHOLD = float(getattr(config, "semantic_threshold", SEMANTIC_PLUGIN_THRESHOLD))
     SEMANTIC_MATCH_TARGET = str(getattr(config, "semantic_match_target", SEMANTIC_MATCH_TARGET)).strip().lower()
     SEMANTIC_DESCRIPTION_CHAR_LIMIT = int(getattr(config, "semantic_description_char_limit", SEMANTIC_DESCRIPTION_CHAR_LIMIT))
+    SEMANTIC_DEFAULT_DIMENSION = int(getattr(config, "semantic_dimension", SEMANTIC_DEFAULT_DIMENSION))
     DEDUP_MAX_FIFO_FILES = int(getattr(config, "dedup_max_fifo_files", DEDUP_MAX_FIFO_FILES))
     DEDUP_MAX_ENTRIES_PER_FILE = int(getattr(config, "dedup_max_entries_per_file", DEDUP_MAX_ENTRIES_PER_FILE))
     DEDUP_MONTHS_THRESHOLD = int(getattr(config, "dedup_months_threshold", DEDUP_MONTHS_THRESHOLD))
@@ -2546,15 +2557,29 @@ def configure_job_service(config: Any) -> None:
     semantic_plugin_available.cache_clear()
 
 
-# The MiniLM weights are ~90 MB, but the torch runtime around them pushes real
-# RSS to several hundred MB. On a 1 GB VPS that is the difference between the
-# bot running and the OOM killer taking it, so below this the semantic path
-# stays off and matching falls back to keywords.
+# nomic-embed-text-v1.5 is ~550 MB of weights and the torch runtime around it
+# more. On a 1 GB VPS that is the difference between the bot running and the
+# OOM killer taking it, so below this the semantic path stays off and
+# matching falls back to keywords.
 SEMANTIC_MIN_MEMORY_GB: float = 2.0
+
+
+def _semantic_uses_nomic() -> bool:
+    """The engine serves every configured model except an explicit legacy one."""
+    from services.semantic.legacy import legacy_minilm_enabled
+
+    return "nomic" in SEMANTIC_PLUGIN_MODEL_NAME.lower() or not legacy_minilm_enabled()
 
 
 @lru_cache(maxsize=1)
 def semantic_plugin_available() -> bool:
+    """Whether this interpreter could run the model -- checked without importing it.
+
+    find_spec, not import: importing torch here costs seconds and hundreds of
+    MB on hosts that then decide not to use it. The verdict is printed once
+    (the cache) so a bot on an interpreter without torch says so at startup
+    instead of silently watching with the filter off.
+    """
     if not SEMANTIC_PLUGIN_ENABLED:
         return False
     if not capacity.can_afford(SEMANTIC_MIN_MEMORY_GB):
@@ -2563,16 +2588,25 @@ def semantic_plugin_available() -> bool:
             f"host has {capacity.describe()}. Falling back to keyword matching."
         )
         return False
-    try:
-        from services.semantic.engine import get_semantic_engine
-        return True
-    except Exception:
-        pass
-    try:
-        import sentence_transformers  # noqa: F401
-        return True
-    except Exception:
+    import importlib.util
+
+    def _present(name: str) -> bool:
+        # Already imported counts; find_spec raises on a module with no spec.
+        if name in sys.modules:
+            return True
+        try:
+            return importlib.util.find_spec(name) is not None
+        except (ImportError, ValueError):
+            return False
+
+    missing = [name for name in ("torch", "sentence_transformers") if not _present(name)]
+    if missing:
+        print(
+            f"Semantic matching disabled: {', '.join(missing)} not installed for "
+            f"{sys.executable}. Install requirements-semantic.txt for this interpreter."
+        )
         return False
+    return True
 
 
 @lru_cache(maxsize=1)
@@ -2581,20 +2615,35 @@ def load_semantic_plugin_model() -> Any | None:
         return None
     # Before the import: the tokenizers' thread pool is sized at import time.
     os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
-    _bound_inference_threads()
-    if "nomic" in SEMANTIC_PLUGIN_MODEL_NAME.lower():
+    if _semantic_uses_nomic():
+        if "nomic" not in SEMANTIC_PLUGIN_MODEL_NAME.lower():
+            print(
+                f"Semantic model {SEMANTIC_PLUGIN_MODEL_NAME!r} ignored: nomic-embed-text-v1.5 is the "
+                "only supported model (set SEMANTIC_LEGACY_MINILM=1 to load another)."
+            )
         try:
             from services.semantic.engine import get_semantic_engine
-            return get_semantic_engine()
-        except Exception:
-            pass
+
+            engine = get_semantic_engine()
+            engine.set_inference_threads(semantic_inference_threads())
+            try:
+                engine.set_global_default_dimension(SEMANTIC_DEFAULT_DIMENSION)
+            except ValueError as exc:
+                print(f"semantic.dimension ignored: {exc}")
+            if engine.available():
+                return engine
+            print(f"Semantic plugin disabled: {engine.unavailable_reason()}")
+        except Exception as exc:
+            print(f"Semantic plugin disabled (engine failed): {exc}")
+        return None
+    # Legacy: a plain SentenceTransformer by name, only under the explicit flag.
+    _bound_inference_threads()
     try:
         from sentence_transformers import SentenceTransformer
-        model = SentenceTransformer(SEMANTIC_PLUGIN_MODEL_NAME)
+        return SentenceTransformer(SEMANTIC_PLUGIN_MODEL_NAME)
     except Exception as exc:
         print(f"Semantic plugin disabled (model load failed): {exc}")
         return None
-    return model
 
 
 def _bound_inference_threads() -> None:
@@ -2605,6 +2654,25 @@ def _bound_inference_threads() -> None:
         torch.set_num_threads(semantic_inference_threads())
     except Exception:
         pass
+
+
+def _is_engine(model: Any) -> bool:
+    return hasattr(model, "score_resume_fit")
+
+
+def _encode_query_and_docs(model: Any, query: str, docs: list[str], batch_size: int = 32) -> list[Any] | None:
+    """[query_vec, *doc_vecs], unit length, from whichever model is loaded.
+
+    The engine gets nomic's asymmetric retrieval prefixes and the watcher
+    width; a legacy SentenceTransformer gets the old symmetric encode.
+    """
+    if _is_engine(model):
+        q = model.encode(query, dim=SEMANTIC_WATCHER_DIM, task_type="search_query")
+        d = model.encode(docs, dim=SEMANTIC_WATCHER_DIM, task_type="search_document", batch_size=batch_size)
+        if q is None or d is None:
+            return None
+        return [q, *d]
+    return list(model.encode([query, *docs], normalize_embeddings=True, batch_size=batch_size))
 
 
 def listing_text_for_semantic_match(job_data: dict[str, Any]) -> str:
@@ -2650,53 +2718,26 @@ def _title_chunk_texts(title_text: str) -> list[str]:
 
 
 def semantic_similarity_score(text_a: str, text_b: str) -> float:
-    model = load_semantic_plugin_model()
-    if model is None:
-        return 1.0
-
-    try:
-        if hasattr(model, "score_resume_fit"):
-            import numpy as np
-            vec_a = model.encode(text_a, dim=384, task_type="search_query")
-            vec_b = model.encode(text_b, dim=384, task_type="search_document")
-            if vec_a is not None and vec_b is not None:
-                return float(np.dot(vec_a, vec_b))
-
-        from sentence_transformers import util
-
-        embeddings = model.encode([text_a, text_b], normalize_embeddings=True)
-        score = float(util.cos_sim(embeddings[0], embeddings[1]).item())
-        return score
-    except Exception as exc:
-        print(f"Semantic plugin scoring failed: {exc}")
-        return 1.0
+    """Cosine of text_a (as the query) against text_b (as the document); 1.0 when no model."""
+    return semantic_similarity_score_max([text_b], text_a)
 
 
 def semantic_similarity_score_max(texts: list[str], search_text: str) -> float:
-    """Batch-encode all texts + search_text in one pass, return the max cosine similarity."""
+    """Best cosine of any of `texts` against the search text, in one encode."""
     if not texts:
         return 0.0
-    if len(texts) == 1:
-        return semantic_similarity_score(search_text, texts[0])
     model = load_semantic_plugin_model()
     if model is None:
         return 1.0
     try:
-        if hasattr(model, "score_resume_fit"):
-            import numpy as np
-            q_vec = model.encode(search_text, dim=384, task_type="search_query")
-            d_vecs = model.encode(texts, dim=384, task_type="search_document")
-            if q_vec is not None and d_vecs is not None:
-                return float(np.max(np.dot(d_vecs, q_vec)))
-
-        from sentence_transformers import util
-        all_texts = [search_text] + texts
-        embeddings = model.encode(all_texts, normalize_embeddings=True)
-        search_emb = embeddings[0]
-        scores = [float(util.cos_sim(search_emb, embeddings[i + 1]).item()) for i in range(len(texts))]
-        return max(scores)
+        with _SEMANTIC_INFERENCE_LOCK:
+            vecs = _encode_query_and_docs(model, search_text, list(texts))
+        if vecs is None:
+            return 1.0
+        query = vecs[0]
+        return max(float(sum(x * y for x, y in zip(row, query))) for row in vecs[1:])
     except Exception as exc:
-        print(f"Semantic max-chunk scoring failed: {exc}")
+        print(f"Semantic plugin scoring failed: {exc}")
         return 1.0
 
 
@@ -2786,17 +2827,11 @@ def semantic_filter_items(
         # no business of the one call at a time this lock exists to enforce.
         batch = semantic_encode_batch()
         with _SEMANTIC_INFERENCE_LOCK:
-            if hasattr(model, "score_resume_fit"):
-                query_vec = model.encode(texts[0], dim=384, task_type="search_query")
-                doc_vecs = model.encode(texts[1:], dim=384, task_type="search_document", batch_size=batch)
-                if query_vec is not None and doc_vecs is not None:
-                    embeddings = [query_vec] + list(doc_vecs)
-                else:
-                    embeddings = model.encode(texts, normalize_embeddings=True, batch_size=batch)
-            else:
-                embeddings = model.encode(texts, normalize_embeddings=True, batch_size=batch)
+            embeddings = _encode_query_and_docs(model, texts[0], texts[1:], batch_size=batch)
+        if embeddings is None:
+            return items
         # Normalised, so cosine is the dot product. Spelled out rather than
-        # through numpy: it is thirty rows of 384 floats, and numpy is a
+        # through numpy: it is thirty rows of 768 floats, and numpy is a
         # dependency of the optional model rather than of this module.
         query = list(embeddings[0])
         scores = [float(sum(x * y for x, y in zip(row, query))) for row in embeddings[1:]]

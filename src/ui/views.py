@@ -14,6 +14,12 @@ from services.priority_scheduler import INTERACTIVE, PriorityWorkScheduler
 from services.resumes.resume import compile_latex_to_pdf
 from state.store import MODE_DESCRIPTIONS, RuntimeStore
 from watchers.manager import WatcherManager
+from services.semantic.thresholds import (
+    DEFAULT_ATS_SEMANTIC_THRESHOLD,
+    DEFAULT_SEMANTIC_THRESHOLD,
+    format_display,
+    from_display,
+)
 
 
 DISCORD_MODAL_TEXT_LIMIT = 4000
@@ -96,8 +102,8 @@ def format_job_settings_summary(store: RuntimeStore, channel_id: int) -> str:
         f"- Date window: last `{settings['hours_old']}` hours\n"
         f"- Results per check: `{settings['results_wanted']}`\n"
         f"- Refresh rate: every `{settings['refresh_seconds']}` seconds\n"
-        f"- Match threshold: `{settings.get('semantic_threshold', 0.30)}`\n"
-        f"- ATS match threshold: `{settings.get('ats_semantic_threshold', settings.get('semantic_threshold', 0.30))}`"
+        f"- Match threshold: `{format_display(settings.get('semantic_threshold', DEFAULT_SEMANTIC_THRESHOLD), 'semantic_threshold')}`\n"
+        f"- ATS match threshold: `{format_display(settings.get('ats_semantic_threshold', DEFAULT_ATS_SEMANTIC_THRESHOLD), 'ats_semantic_threshold')}`"
     )
     log_panel_output("job_settings", channel_id, summary)
     return summary
@@ -588,7 +594,7 @@ class JobThresholdModal(discord.ui.Modal, title="Edit Match Threshold"):
 
         self.semantic_threshold = discord.ui.TextInput(
             label="Match threshold (0.0 – 1.0)",
-            placeholder="0.30  — lower = more results, higher = stricter",
+            placeholder="0.5 = default — lower = more results, higher = stricter",
             required=True,
             max_length=5,
         )
@@ -596,15 +602,20 @@ class JobThresholdModal(discord.ui.Modal, title="Edit Match Threshold"):
 
         self.ats_semantic_threshold = discord.ui.TextInput(
             label="ATS match threshold (0.0 – 1.0)",
-            placeholder="0.30  — separate threshold for ATS sources",
+            placeholder="0.5 = default — separate threshold for ATS sources",
             required=False,
             max_length=5,
         )
         self.add_item(self.ats_semantic_threshold)
 
         current = self.store.get_job_settings(channel_id)
-        self.semantic_threshold.default = str(current.get("semantic_threshold", 0.30))
-        self.ats_semantic_threshold.default = str(current.get("ats_semantic_threshold", current.get("semantic_threshold", 0.30)))
+        # Shown and typed on the display scale (default = 0.5); stored raw.
+        self.semantic_threshold.default = format_display(
+            current.get("semantic_threshold", DEFAULT_SEMANTIC_THRESHOLD), "semantic_threshold"
+        )
+        self.ats_semantic_threshold.default = format_display(
+            current.get("ats_semantic_threshold", DEFAULT_ATS_SEMANTIC_THRESHOLD), "ats_semantic_threshold"
+        )
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
         await interaction.response.defer(ephemeral=True)
@@ -629,8 +640,12 @@ class JobThresholdModal(discord.ui.Modal, title="Edit Match Threshold"):
                 return
 
         try:
-            self.store.update_job_setting(self.channel_id, "semantic_threshold", value)
-            self.store.update_job_setting(self.channel_id, "ats_semantic_threshold", ats_value)
+            self.store.update_job_setting(
+                self.channel_id, "semantic_threshold", from_display(value, "semantic_threshold")
+            )
+            self.store.update_job_setting(
+                self.channel_id, "ats_semantic_threshold", from_display(ats_value, "ats_semantic_threshold")
+            )
             if self.panel_message is not None:
                 try:
                     await self.panel_message.edit(

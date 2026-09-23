@@ -11,8 +11,12 @@ torch
 
 # Added 2026-09-22: imported by name but declared nowhere, so they worked only
 # on hosts that happened to have them already (test_requirements_declared).
-# Imported by services/semantic/engine.py for the local nomic weights.
-nomic
+# nomic-embed-text-v1.5 loads through sentence-transformers with
+# trust_remote_code; its nomic-bert modelling code imports einops.
+# (The `nomic` SDK is NOT a dependency: its GGUF path layer-norms before
+# Matryoshka truncation, a different distribution from the one the task
+# heads were trained on, so services/semantic/engine.py never uses it.)
+einops
 # Both imported directly by services/jba/semantic_dedup.py. transformers is
 # pulled in by sentence-transformers anyway, but an import by name is a
 # dependency whether or not something else happens to supply it.

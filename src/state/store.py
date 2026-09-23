@@ -4,6 +4,13 @@ import json
 from pathlib import Path
 from typing import Any
 
+from services.semantic.thresholds import (
+    DEFAULT_ATS_SEMANTIC_THRESHOLD,
+    DEFAULT_SEMANTIC_THRESHOLD,
+    SEMANTIC_SCALE,
+    migrate_channel_thresholds,
+)
+
 MODE_DESCRIPTIONS = {
     "normal": "Default behavior for general use.",
     "build": "Build-oriented workflow.",
@@ -30,8 +37,9 @@ JOB_DEFAULTS: dict[str, Any] = {
     "refresh_seconds": 900,
     "country_indeed": "AUTO",
     "allow_north_america": False,
-    "semantic_threshold": 0.30,
-    "ats_semantic_threshold": 0.20,
+    # nomic @768 scale (services.semantic.thresholds): MiniLM's 0.30 / 0.20.
+    "semantic_threshold": DEFAULT_SEMANTIC_THRESHOLD,
+    "ats_semantic_threshold": DEFAULT_ATS_SEMANTIC_THRESHOLD,
     "enabled": False,
 }
 
@@ -189,6 +197,7 @@ class RuntimeStore:
             "channel_job_seen": {str(k): list(v) for k, v in self.channel_job_seen.items()},
             "channel_cheatsheet_ids": dict(self.channel_cheatsheet_ids),
             "guild_quotas": {str(k): v for k, v in self.guild_quotas.items()},
+            "semantic_scale": SEMANTIC_SCALE,
         }
         try:
             self.state_path.write_text(json.dumps(payload, ensure_ascii=True, indent=2), encoding="utf-8")
@@ -215,6 +224,14 @@ class RuntimeStore:
                 continue
         self.channel_scrape_settings = {int(k): dict(v) for k, v in payload.get("channel_scrape_settings", {}).items()}
         self.channel_job_settings = {int(k): dict(v) for k, v in payload.get("channel_job_settings", {}).items()}
+        # Thresholds written before the nomic switch are MiniLM cosines. Move
+        # them once, onto the equal-keep nomic value, and record the scale
+        # so a later load leaves them alone.
+        needs_scale_migration = payload.get("semantic_scale") != SEMANTIC_SCALE
+        if needs_scale_migration:
+            for channel_id, settings in self.channel_job_settings.items():
+                for key, (old, new) in migrate_channel_thresholds(settings).items():
+                    print(f"[state] channel {channel_id} {key}: {old} (MiniLM) -> {new} (nomic)")
         reddit_raw = payload.get("channel_reddit_settings", {})
         migrated_reddit: dict[int, dict[str, Any]] = {}
         for k, v in reddit_raw.items():
@@ -234,3 +251,5 @@ class RuntimeStore:
             str(k): int(v)
             for k, v in payload.get("channel_cheatsheet_ids", {}).items()
         }
+        if needs_scale_migration:
+            self.save()

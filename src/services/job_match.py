@@ -1746,8 +1746,10 @@ def judge_jobs_neural(
     try:
         from services.semantic.engine import get_semantic_engine
         engine = get_semantic_engine()
+        # No auto-scaling: the fit score is combined with the level score at
+        # fixed weights, and a narrower slice shifts the cosine scale.
         target_dim = engine.resolve_dynamic_dimension(
-            workload="neural_judge", batch_size=len(jobs), requested_dim=dim
+            workload="neural_judge", batch_size=len(jobs), requested_dim=dim, auto_scale=False
         )
     except Exception as exc:
         return None, f"failed: {exc}"

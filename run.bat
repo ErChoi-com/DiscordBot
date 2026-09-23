@@ -76,7 +76,7 @@ echo [run.bat] Syncing ATS company lists...
 if defined PYTHON_EXE (
   "%PYTHON_EXE%" sync_ats_companies.py
 ) else (
-  py -3.11 sync_ats_companies.py
+  py -3 sync_ats_companies.py
 )
 
 if not defined PYTHON_EXE (
@@ -117,10 +117,10 @@ if defined PYTHON_EXE (
     timeout /t 1 /nobreak >nul
   )
 ) else (
-  echo [run.bat] Starting bot with: py -3.11 src\app.py
+  echo [run.bat] Starting bot with: py -3 src\app.py
   if "%ARG_SCHEDULER%"=="1" (
     echo [run.bat] Scheduler mode: running bot in foreground so Task Scheduler can enforce single instance.
-    py -3.11 src\app.py >> "%~dp0logs\bot_console.log" 2>&1
+    py -3 src\app.py >> "%~dp0logs\bot_console.log" 2>&1
   ) else (
     set "BOT_LAUNCH_CMD=cmd /c "py -3 src\app.py >> "%~dp0logs\bot_console.log" 2>&1"
     call :launch_hidden

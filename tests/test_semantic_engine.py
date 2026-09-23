@@ -1,260 +1,230 @@
-"""Unit tests for the Pure Nomic SemanticEngine (nomic-embed-text-v1.5)."""
+"""SemanticEngine: nomic-embed-text-v1.5 through sentence-transformers.
+
+Two layers. The first patches only `_backend_encode` (the one call into the
+model), so task prefixing, Matryoshka slicing, normalisation, caching,
+anchors and the heads all run for real on known vectors. The second loads the
+pinned checkpoint and checks the behaviour callers rely on; it skips on a host
+where the model cannot load.
+"""
 from __future__ import annotations
 
 import unittest
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import numpy as np
 
-from services.semantic.engine import (
-    SemanticEngine,
-    get_semantic_engine,
-    is_nomic_weight_cached,
-)
+from services.semantic.engine import SemanticEngine, get_semantic_engine, task_prefix
 from services.semantic.prompts import (
     DEFAULT_EMBEDDING_DIM,
-    MODEL_ID,
+    HF_MODEL_REVISION,
     SENIORITY_LABELS,
+    TASK_CLASSIFICATION,
+    TASK_CLUSTERING,
+    TASK_SEARCH_DOC,
+    TASK_SEARCH_QUERY,
 )
 
 
-class TestPureNomicSemanticEngine(unittest.TestCase):
-    """Test suite verifying multi-task pure Nomic semantic engine functionality."""
+def _fake_backend(calls: list[list[str]]):
+    """A deterministic 768-d 'model' that records the prefixed texts it saw."""
+
+    def encode(prefixed, batch_size):
+        calls.append(list(prefixed))
+        rows = []
+        for text in prefixed:
+            rng = np.random.default_rng(abs(hash(text)) % (2**32))
+            rows.append(rng.standard_normal(768).astype(np.float32) * 3.0)
+        return np.vstack(rows)
+
+    return encode
+
+
+class EngineMechanics(unittest.TestCase):
+    def setUp(self):
+        self.engine = SemanticEngine()
+        self.calls: list[list[str]] = []
+        patcher = patch.object(self.engine, "_backend_encode", side_effect=_fake_backend(self.calls))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_singleton_accessor(self):
+        self.assertIs(get_semantic_engine(), get_semantic_engine())
+
+    def test_revision_is_pinned_to_a_commit(self):
+        # A branch name would let a silent upstream push change every vector
+        # the heads and thresholds were calibrated on.
+        self.assertRegex(HF_MODEL_REVISION, r"^[0-9a-f]{40}$")
+
+    def test_each_task_gets_its_documented_prefix(self):
+        for task, prefix in (
+            (TASK_SEARCH_QUERY, "search_query: "),
+            (TASK_SEARCH_DOC, "search_document: "),
+            (TASK_CLASSIFICATION, "classification: "),
+            (TASK_CLUSTERING, "clustering: "),
+        ):
+            self.assertEqual(task_prefix(task), prefix)
+            self.engine.encode(["Backend engineer"], dim=768, task_type=task)
+            self.assertEqual(self.calls[-1], [f"{prefix}Backend engineer"])
+
+    def test_matryoshka_slice_then_normalise(self):
+        full = self.engine.encode(["Firmware intern", "Data analyst"], dim=768, normalize=False)
+        for dim in (512, 384, 256, 128, 64):
+            vecs = self.engine.encode(["Firmware intern", "Data analyst"], dim=dim)
+            self.assertEqual(vecs.shape, (2, dim))
+            np.testing.assert_allclose(np.linalg.norm(vecs, axis=-1), 1.0, atol=1e-5)
+            # The slice of the raw vector, renormalised -- not a re-projection.
+            expected = full[:, :dim] / np.linalg.norm(full[:, :dim], axis=-1, keepdims=True)
+            np.testing.assert_allclose(vecs, expected, atol=1e-5)
+
+    def test_rejects_unsupported_width(self):
+        with self.assertRaises(ValueError):
+            self.engine.encode(["x"], dim=300)
+
+    def test_single_text_cache_is_keyed_by_task_and_dim(self):
+        a = self.engine.encode("Unique cache probe", dim=384)
+        b = self.engine.encode("Unique cache probe", dim=384)
+        self.assertEqual(len(self.calls), 1)
+        np.testing.assert_array_equal(a, b)
+        self.engine.encode("Unique cache probe", dim=256)
+        self.engine.encode("Unique cache probe", dim=384, task_type=TASK_SEARCH_QUERY)
+        self.assertEqual(len(self.calls), 3)
+
+    def test_unavailable_model_returns_none(self):
+        with patch.object(self.engine, "_backend_encode", return_value=None):
+            self.assertIsNone(self.engine.encode(["x"], dim=768))
+            self.assertIsNone(self.engine.score_skill_terms(["python"]))
+            self.assertEqual(self.engine.score_resume_fit("a", "b"), 0.5)
+
+    def test_anchors_embedded_once_and_sliced_per_width(self):
+        wide = self.engine._get_bp_anchors_for_dim(768)
+        encodes_after_first = len(self.calls)
+        narrow = self.engine._get_bp_anchors_for_dim(128)
+        self.assertEqual(len(self.calls), encodes_after_first, "a narrower width must not re-encode")
+        self.assertTrue(all(t.startswith("classification: ") for t in self.calls[0]))
+        self.assertEqual(narrow.shape, (2, 128))
+        np.testing.assert_allclose(np.linalg.norm(narrow, axis=-1), 1.0, atol=1e-5)
+        raw = self.engine._master_anchors["bp"][0]
+        np.testing.assert_allclose(
+            narrow, raw[:, :128] / np.linalg.norm(raw[:, :128], axis=-1, keepdims=True), atol=1e-5
+        )
+        self.assertEqual(wide.shape, (2, 768))
+
+    def test_dedup_uses_clustering_task_and_caller_text(self):
+        jobs = [{"title": "Dev", "description": "EEO boilerplate"}, {"title": "QA"}]
+        vecs = self.engine.compute_job_embeddings(jobs, dims=128, text_for=lambda j: f"core:{j['title']}")
+        self.assertEqual(vecs.shape, (2, 128))
+        self.assertEqual(self.calls[-1], ["clustering: core:Dev", "clustering: core:QA"])
+
+    def test_resume_fit_is_query_against_document(self):
+        self.engine.score_resume_fit("my resume", "the job", dim=768)
+        flat = [t for call in self.calls for t in call]
+        self.assertIn("search_query: my resume", flat)
+        self.assertIn("search_document: the job", flat)
+
+    def test_resume_fit_batch_matches_single(self):
+        jobs = ["Python backend role", "Nursing shift lead"]
+        batch = self.engine.score_resume_fit_batch("Python developer", jobs, dim=768)
+        single = [self.engine.score_resume_fit("Python developer", j, dim=768) for j in jobs]
+        np.testing.assert_allclose(batch, single, atol=1e-5)
+
+    def test_skill_terms_are_anchor_margins(self):
+        margins = self.engine.score_skill_terms(["kubernetes", "benefits"], dim=768)
+        anchors = self.engine._get_skill_anchors_for_dim(768)
+        vecs = self.engine.encode(["kubernetes", "benefits"], dim=768, task_type=TASK_CLASSIFICATION)
+        np.testing.assert_allclose(margins, vecs @ anchors[0] - vecs @ anchors[1], atol=1e-6)
+
+    def test_scoring_workloads_do_not_auto_scale(self):
+        # Thresholds are calibrated at 768; a big batch must not narrow them.
+        for workload in ("watcher", "neural_judge", "skill_terms"):
+            self.assertEqual(
+                self.engine.resolve_dynamic_dimension(workload, batch_size=100_000, auto_scale=False), 768
+            )
+
+    def test_dimension_context_restores(self):
+        self.assertEqual(self.engine.get_dimension(), DEFAULT_EMBEDDING_DIM)
+        with self.engine.using_dimension(64):
+            self.assertEqual(self.engine.get_dimension(), 64)
+        self.assertEqual(self.engine.get_dimension(), DEFAULT_EMBEDDING_DIM)
+
+    def test_inference_threads_bounded(self):
+        self.engine.set_inference_threads(0)
+        self.assertEqual(self.engine.inference_threads(), 1)
+        self.engine.set_inference_threads(3)
+        self.assertEqual(self.engine.inference_threads(), 3)
+
+
+class TrainedHeads(unittest.TestCase):
+    """The shipped heads: registered, sliceable, and wired through predict_task."""
 
     def setUp(self):
         self.engine = SemanticEngine()
+        if not {"seniority", "posting"} <= set(self.engine.get_registered_tasks()):
+            self.skipTest("trained head weights not present in models/")
 
-    def test_singleton_accessor(self):
-        engine1 = get_semantic_engine()
-        engine2 = get_semantic_engine()
-        self.assertIs(engine1, engine2)
+    def test_heads_slice_to_every_width(self):
+        for dim in (768, 384, 128):
+            w, b, labels = self.engine.get_task_weights("seniority", dim=dim)
+            self.assertEqual(w.shape, (6, dim))
+            self.assertEqual(labels, list(SENIORITY_LABELS))
+            w, b, labels = self.engine.get_task_weights("posting", dim=dim)
+            self.assertEqual(w.shape, (4, dim))
+            self.assertEqual(labels, ["SKILL_DUTY", "BOILERPLATE", "ROLE_FACTS", "COMPANY_CONTEXT"])
 
-    def test_weight_cache_status(self):
-        """Verify that local weight cache check accurately detects verified GGUF weights."""
-        is_cached = is_nomic_weight_cached()
-        self.assertTrue(is_cached, "nomic-embed-text-v1.5.f16.gguf should be cached in ~/.cache/gpt4all")
+    def test_predict_task_defaults_to_active_task(self):
+        calls: list[list[str]] = []
+        with patch.object(self.engine, "_backend_encode", side_effect=_fake_backend(calls)):
+            with self.engine.using_task("posting", dim=128):
+                label, prob = self.engine.predict_task("Build Python services")
+            self.assertIn(label, ["SKILL_DUTY", "BOILERPLATE", "ROLE_FACTS", "COMPANY_CONTEXT"])
+            self.assertTrue(0.0 <= prob <= 1.0)
+            self.assertTrue(calls[-1][0].startswith("classification: "))
 
-    def test_matryoshka_dimension_slicing(self):
-        """Verify that embeddings can be sliced to 384 and 256 dimensions natively."""
-        mock_vec = np.random.randn(2, 768).astype(np.float32)
-        with patch.object(self.engine, "_encode_via_nomic_sdk", return_value=mock_vec[:, :384]):
-            vecs = self.engine.encode(["Software Engineer", "Staff Architect"], dim=384)
-            self.assertIsNotNone(vecs)
-            self.assertEqual(vecs.shape, (2, 384))
 
-            # Check normalization
-            norms = np.linalg.norm(vecs, axis=-1)
-            np.testing.assert_allclose(norms, [1.0, 1.0], atol=1e-5)
+class RealModel(unittest.TestCase):
+    """Behaviour on the pinned checkpoint itself."""
 
-    def test_seniority_classification(self):
-        """Verify seniority tier prediction logic against anchor embeddings."""
-        # Preload fake anchors
-        anchor_vecs = np.zeros((6, 384), dtype=np.float32)
-        anchor_vecs[0, 0] = 1.0  # intern
-        anchor_vecs[1, 3] = 1.0  # newgrad
-        anchor_vecs[2, 3] = 1.0  # junior
-        anchor_vecs[3, 3] = 1.0  # mid
-        anchor_vecs[4, 1] = 1.0  # senior
-        anchor_vecs[5, 2] = 1.0  # staff
-        self.engine._cached_seniority_anchors = (anchor_vecs, list(SENIORITY_LABELS))
+    @classmethod
+    def setUpClass(cls):
+        cls.engine = get_semantic_engine()
+        if not cls.engine.available():
+            raise unittest.SkipTest(f"nomic model unavailable: {cls.engine.unavailable_reason()}")
 
-        def fake_encode(texts, **kwargs):
-            texts_list = [texts] if isinstance(texts, str) else texts
-            result = []
-            for t in texts_list:
-                vec = np.zeros(384, dtype=np.float32)
-                t_lower = t.lower()
-                if "intern" in t_lower:
-                    vec[0] = 1.0
-                elif "senior" in t_lower:
-                    vec[1] = 1.0
-                elif "staff" in t_lower or "principal" in t_lower:
-                    vec[2] = 1.0
-                else:
-                    vec[3] = 1.0
-                result.append(vec)
-            arr = np.array(result, dtype=np.float32)
-            return arr[0] if isinstance(texts, str) else arr
+    def test_backend_is_the_transformer(self):
+        self.assertEqual(self.engine.active_backend(), "nomic-transformer")
 
-        with patch.object(self.engine, "encode", side_effect=fake_encode):
-            tier, conf = self.engine.classify_seniority("Software Engineer Intern (Summer 2026)")
-            self.assertEqual(tier, "intern")
-            self.assertGreater(conf, 0.90)
-
-            tier, conf = self.engine.classify_seniority("Senior Backend Systems Engineer")
-            self.assertEqual(tier, "senior")
-            self.assertGreater(conf, 0.90)
-
-    def test_boilerplate_filtering(self):
-        """Verify boilerplate chunks are detected and removed while core duties are kept."""
-        bp_vec = np.zeros(384, dtype=np.float32)
-        bp_vec[0] = 1.0
-        duty_vec = np.zeros(384, dtype=np.float32)
-        duty_vec[1] = 1.0
-        self.engine._cached_bp_anchors = np.array([bp_vec, duty_vec])
-
-        def fake_encode(texts, **kwargs):
-            texts_list = [texts] if isinstance(texts, str) else texts
-            result = []
-            for t in texts_list:
-                vec = np.zeros(384, dtype=np.float32)
-                if "equal opportunity" in t.lower() or "401k" in t.lower():
-                    vec[0] = 1.0  # matches bp
-                else:
-                    vec[1] = 1.0  # matches duty
-                result.append(vec)
-            return np.array(result, dtype=np.float32)
-
-        with patch.object(self.engine, "encode", side_effect=fake_encode):
-            chunks = [
-                "We are an Equal Opportunity Employer offering comprehensive 401k plans.",
-                "Design and implement high-throughput REST APIs using Python and FastAPI.",
-                "Maintain PostgreSQL database clusters and Kubernetes deployments.",
-            ]
-            kept = self.engine.filter_boilerplate(chunks)
-            self.assertEqual(len(kept), 2)
-            self.assertIn("Design and implement high-throughput REST APIs using Python and FastAPI.", kept)
-            self.assertNotIn("We are an Equal Opportunity Employer offering comprehensive 401k plans.", kept)
-
-    def test_dedup_job_embeddings(self):
-        """Verify job dict list is embedded into a 2D numpy array."""
-        jobs = [
-            {"title": "Dev 1", "company": "Co A", "location": "NYC", "description": "Writing code"},
-            {"title": "Dev 2", "company": "Co B", "location": "Remote", "description": "Writing tests"},
-            {"title": "Dev 3", "company": "Co C", "location": "SF", "description": "Deploying apps"},
+    def test_relevant_posting_outscores_irrelevant(self):
+        query = "software engineering intern python"
+        docs = [
+            "Software Developer Intern: build Python services and REST APIs with the platform team.",
+            "Registered Nurse, night shift, acute care unit. BScN required.",
         ]
-        mock_vecs = np.random.randn(3, 384).astype(np.float32)
-        with patch.object(self.engine, "encode", return_value=mock_vecs):
-            vecs = self.engine.compute_job_embeddings(jobs, dims=384)
-            self.assertIsNotNone(vecs)
-            self.assertEqual(vecs.shape, (3, 384))
+        q = self.engine.encode(query, dim=768, task_type=TASK_SEARCH_QUERY)
+        d = self.engine.encode(docs, dim=768, task_type=TASK_SEARCH_DOC)
+        rel, irrel = d @ q
+        self.assertGreater(rel, irrel + 0.05)
 
-    def test_resume_fit_scoring(self):
-        """Verify asymmetric scoring between resume and job description."""
-        r_vec = np.array([1.0, 0.0, 0.0], dtype=np.float32)
-        j_vec = np.array([0.8, 0.6, 0.0], dtype=np.float32)
+    def test_skill_margin_separates_skill_from_generic_word(self):
+        margins = dict(zip(
+            ["Kubernetes", "PostgreSQL", "benefits", "team"],
+            self.engine.score_skill_terms(["Kubernetes", "PostgreSQL", "benefits", "team"]),
+        ))
+        self.assertGreater(min(margins["Kubernetes"], margins["PostgreSQL"]),
+                           max(margins["benefits"], margins["team"]))
 
-        with patch.object(self.engine, "encode", side_effect=[r_vec, j_vec]):
-            score = self.engine.score_resume_fit("Python Kubernetes SWE", "Senior Python Infrastructure Role")
-            self.assertAlmostEqual(score, 0.8, places=3)
+    def test_boilerplate_head_drops_eeo_keeps_duty(self):
+        chunks = [
+            "We are an equal opportunity employer and value diversity. All qualified applicants "
+            "will receive consideration without regard to race, religion, or gender.",
+            "Design and implement high-throughput REST APIs using Python and FastAPI.",
+        ]
+        kept = self.engine.filter_boilerplate(chunks)
+        self.assertIn(chunks[1], kept)
+        self.assertNotIn(chunks[0], kept)
 
-
-    def test_dynamic_dimension_swapping(self):
-        """Verify dynamic dimension swapping via set_dimension and using_dimension."""
-        # Initial dimension should be DEFAULT_EMBEDDING_DIM (384)
-        self.assertEqual(self.engine.get_dimension(), 384)
-
-        # Swapping via set_dimension
-        self.engine.set_dimension(128)
-        self.assertEqual(self.engine.get_dimension(), 128)
-
-        # Context manager swapping
-        with self.engine.using_dimension(64):
-            self.assertEqual(self.engine.get_dimension(), 64)
-            # Anchor slicing works dynamically at 64
-            fake_768 = np.ones((6, 768), dtype=np.float32)
-            with patch.object(self.engine, "_get_master_seniority_anchors", return_value=(fake_768, list(SENIORITY_LABELS))):
-                sliced, labels = self.engine._get_seniority_anchors_for_dim(64)
-                self.assertEqual(sliced.shape, (6, 64))
-                np.testing.assert_allclose(np.linalg.norm(sliced, axis=-1), np.ones(6), atol=1e-5)
-
-        # Exiting context manager restores previous dimension (128)
-        self.assertEqual(self.engine.get_dimension(), 128)
-
-        # Restore to default
-        self.engine.set_dimension(384)
-        self.assertEqual(self.engine.get_dimension(), 384)
-
-    def test_all_functions_under_swapped_dimensions(self):
-        """Verify all engine functions execute cleanly with explicit dim= parameter."""
-        test_dims = [768, 512, 384, 256, 128, 64]
-
-        for d in test_dims:
-            # 1. Encoding at dimension d
-            mock_vec = np.ones((2, d), dtype=np.float32)
-            with patch.object(self.engine, "_encode_via_nomic_sdk", return_value=mock_vec):
-                vecs = self.engine.encode(["SWE", "Manager"], dim=d)
-                self.assertEqual(vecs.shape, (2, d))
-
-            # 2. Seniority classification at dimension d
-            with patch.object(self.engine, "encode", return_value=np.ones(d, dtype=np.float32) / np.sqrt(d)):
-                fake_anchors = (np.ones((6, d), dtype=np.float32) / np.sqrt(d), list(SENIORITY_LABELS))
-                with patch.object(self.engine, "_get_seniority_anchors_for_dim", return_value=fake_anchors):
-                    res = self.engine.classify_seniority("Staff Engineer", dim=d)
-                    self.assertIsNotNone(res)
-                    self.assertIn(res[0], SENIORITY_LABELS)
-
-            # 3. Boilerplate filtering at dimension d
-            with patch.object(self.engine, "encode", return_value=np.ones((2, d), dtype=np.float32) / np.sqrt(d)):
-                fake_bp = np.ones((2, d), dtype=np.float32) / np.sqrt(d)
-                with patch.object(self.engine, "_get_bp_anchors_for_dim", return_value=fake_bp):
-                    kept = self.engine.filter_boilerplate(["Chunk 1", "Chunk 2"], dim=d)
-                    self.assertIsInstance(kept, list)
-
-            # 4. Job embeddings at dimension d
-            jobs = [{"title": "Dev", "company": "Co", "location": "Remote", "description": "Python"}]
-            with patch.object(self.engine, "encode", return_value=np.ones((1, d), dtype=np.float32) / np.sqrt(d)):
-                job_vecs = self.engine.compute_job_embeddings(jobs, dims=d)
-                self.assertEqual(job_vecs.shape, (1, d))
-
-            # 5. Resume fit scoring at dimension d
-            v1 = np.ones(d, dtype=np.float32) / np.sqrt(d)
-            v2 = np.ones(d, dtype=np.float32) / np.sqrt(d)
-            with patch.object(self.engine, "encode", side_effect=[v1, v2]):
-                score = self.engine.score_resume_fit("Resume", "Job Description", dim=d)
-                self.assertAlmostEqual(score, 1.0, places=3)
-
-    def test_dual_task_weights_registration(self):
-        """Verify that converted weights from both datasets are registered and dynamically sliced."""
-        tasks = self.engine.get_registered_tasks()
-        self.assertIn("seniority", tasks)
-        self.assertIn("posting", tasks)
-
-        # Check seniority weights slicing
-        sen_data = self.engine.get_task_weights("seniority", dim=384)
-        self.assertIsNotNone(sen_data)
-        w_sen, b_sen, labels_sen = sen_data
-        self.assertEqual(w_sen.shape, (6, 384))
-        self.assertEqual(len(b_sen), 6)
-        self.assertEqual(labels_sen, ["intern", "newgrad", "junior", "mid", "senior", "staff"])
-
-        # Check posting weights slicing
-        post_data = self.engine.get_task_weights("posting", dim=256)
-        self.assertIsNotNone(post_data)
-        w_post, b_post, labels_post = post_data
-        self.assertEqual(w_post.shape, (4, 256))
-        self.assertEqual(len(b_post), 4)
-        self.assertEqual(labels_post, ["SKILL_DUTY", "BOILERPLATE", "ROLE_FACTS", "COMPANY_CONTEXT"])
-
-    def test_dynamic_task_swapping(self):
-        """Verify dynamic weight swapping using using_task context manager."""
-        with self.engine.using_task("posting", dim=128):
-            self.assertEqual(self.engine.get_dimension(), 128)
-            mock_vec = np.ones((1, 128), dtype=np.float32) / np.sqrt(128)
-            with patch.object(self.engine, "encode", return_value=mock_vec):
-                res = self.engine.predict_task("Build Python services", "posting")
-                self.assertIsNotNone(res)
-                self.assertIn(res[0], ["SKILL_DUTY", "BOILERPLATE", "ROLE_FACTS", "COMPANY_CONTEXT"])
-
-        # Reverts to default dimension
-        self.assertEqual(self.engine.get_dimension(), DEFAULT_EMBEDDING_DIM)
-
-    def test_lru_embedding_cache(self):
-        """Verify that identical single-text queries hit the LRU cache without re-encoding."""
-        text = "Unique Test Job Title for Cache Check"
-        mock_vec = np.ones(384, dtype=np.float32) / np.sqrt(384)
-
-        with patch.object(self.engine, "_encode_via_nomic_sdk", return_value=mock_vec[np.newaxis, :]) as mock_sdk:
-            v1 = self.engine.encode(text, dim=384)
-            self.assertEqual(mock_sdk.call_count, 1)
-
-            # Second call should hit in-memory cache directly
-            v2 = self.engine.encode(text, dim=384)
-            self.assertEqual(mock_sdk.call_count, 1)
-            np.testing.assert_array_equal(v1, v2)
+    def test_marked_titles_classify(self):
+        self.assertEqual(self.engine.classify_seniority("Software Engineering Intern")[0], "intern")
+        self.assertIn(self.engine.classify_seniority("Senior Staff Software Engineer")[0], {"senior", "staff"})
 
 
 if __name__ == "__main__":
     unittest.main()
-
-

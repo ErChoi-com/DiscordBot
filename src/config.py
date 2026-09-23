@@ -33,7 +33,7 @@ class AppConfig:
     # ── Semantic plugin ───────────────────────────────────────────────────────
     semantic_enabled: bool = True
     semantic_model: str = "nomic-ai/nomic-embed-text-v1.5"
-    semantic_threshold: float = 0.55
+    semantic_threshold: float = 0.69  # nomic @768 (MiniLM's 0.55); see services.semantic.thresholds
     semantic_dimension: int = 384
     semantic_match_target: str = "description"
     semantic_description_char_limit: int = 2200
@@ -257,7 +257,7 @@ def load_config(base_dir: Path | None = None) -> AppConfig:
         # semantic
         semantic_enabled=bool(sem.get("enabled", True)),
         semantic_model=str(sem.get("model", "nomic-ai/nomic-embed-text-v1.5")),
-        semantic_threshold=float(sem.get("threshold", 0.55)),
+        semantic_threshold=float(sem.get("threshold", 0.69)),
         semantic_dimension=int(os.environ.get("SEMANTIC_DIMENSION") or sem.get("dimension", 384)),
         semantic_match_target=str(sem.get("match_target", "description")),
         semantic_description_char_limit=int(sem.get("description_char_limit", 2200)),

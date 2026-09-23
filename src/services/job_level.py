@@ -176,123 +176,22 @@ def extract_term(title: str) -> tuple[str, str] | None:
     return None
 
 
-# Seniority classification is Nomic-only by decision. Both constants exist so
-# the loader can check the checkpoint itself rather than trusting meta.json,
-# which shipped a Nomic label over a bge checkpoint.
+# Seniority classification runs on the nomic engine's trained Matryoshka head
+# (models/seniority_encoder/master_matryoshka_weights.pt, fit on this
+# engine's own embeddings). models/seniority_encoder/seniority_encoder.pt is
+# NOT read: it is a fine-tuned BAAI/bge-small-en-v1.5 whose meta.json claims
+# nomic, and loading it only ever raised a size mismatch that a bare except
+# turned into a silent fallback.
 SENIORITY_BACKBONE = "nomic-ai/nomic-embed-text-v1.5"
-NOMIC_HIDDEN_SIZE = 768
-
-_SENIORITY_MODEL_CACHE = None
-_SENIORITY_MODEL_LOADED = False
 
 
-def _get_fine_tuned_seniority_model():
-    global _SENIORITY_MODEL_CACHE, _SENIORITY_MODEL_LOADED
-    if _SENIORITY_MODEL_LOADED:
-        return _SENIORITY_MODEL_CACHE
-
-    _SENIORITY_MODEL_LOADED = True
-    try:
-        import json
-        from pathlib import Path
-        import torch
-        import torch.nn as nn
-        from transformers import AutoModel, AutoTokenizer
-
-        root = Path(__file__).resolve().parents[2]
-        model_dir = root / "models" / "seniority_encoder"
-        pt_path = model_dir / "seniority_encoder.pt"
-        meta_path = model_dir / "meta.json"
-        if not pt_path.is_file() or not meta_path.is_file():
-            return None
-
-        meta = json.loads(meta_path.read_text(encoding="utf-8"))
-        labels = meta.get("labels", [INTERN, NEWGRAD, JUNIOR, MID, SENIOR, STAFF])
-        base_model = meta.get("backbone") or meta.get("base") or SENIORITY_BACKBONE
-
-        # Seniority runs on Nomic. A checkpoint trained on anything else is
-        # refused here rather than left to fail deeper in load_state_dict.
-        #
-        # This is not hypothetical: the shipped seniority_encoder.pt is a
-        # fine-tuned BAAI/bge-small-en-v1.5 (word_embeddings [30522, 384] over
-        # 12 layers) while its meta.json claims Nomic ([30528, 768]). The
-        # mismatch raised a size error on every single call, the bare except
-        # below turned that into None, and seniority silently ran on the
-        # SemanticEngine fallback -- correct backbone, but by accident, and
-        # with no way to tell from the outside that 133MB of weights were
-        # being loaded and thrown away every process start.
-        # Checked against the WEIGHTS, not the label. The label is the thing
-        # that was wrong: meta.json claims Nomic over a bge checkpoint, so
-        # trusting it is exactly how this failed silently for so long.
-        probe_state = torch.load(pt_path, map_location="cpu", weights_only=True)
-        embed = probe_state.get("encoder.embeddings.word_embeddings.weight")
-        shape = tuple(embed.shape) if embed is not None else None
-        if shape is not None and shape[-1] != NOMIC_HIDDEN_SIZE:
-            print(
-                f"[seniority] ignoring {pt_path.name}: word_embeddings {shape} "
-                f"is not Nomic (expected hidden size {NOMIC_HIDDEN_SIZE}); "
-                f"meta.json says '{base_model}'. Using the Nomic SemanticEngine."
-            )
-            return None
-        prefix = meta.get("prefix", "")
-        feature_dim = int(meta.get("embedding_dim", 384))
-        max_len = int(meta.get("max_len", 64))
-
-        tokenizer = AutoTokenizer.from_pretrained(base_model, trust_remote_code=True)
-
-        class DualSeniorityClassifier(nn.Module):
-            def __init__(self, base: str, num_classes: int, feat_dim: int):
-                super().__init__()
-                self.feat_dim = feat_dim
-                self.encoder = AutoModel.from_pretrained(base, trust_remote_code=True)
-                self.drop = nn.Dropout(0.1)
-                self.classifier = nn.Linear(self.feat_dim, num_classes)
-
-            def forward(self, input_ids, attention_mask):
-                hidden = self.encoder(input_ids=input_ids, attention_mask=attention_mask).last_hidden_state
-                mask = attention_mask.unsqueeze(-1).float()
-                pooled = (hidden * mask).sum(dim=1) / mask.sum(dim=1).clamp(min=1e-9)
-                if pooled.shape[-1] > self.feat_dim:
-                    pooled = pooled[:, :self.feat_dim]
-                pooled = nn.functional.normalize(pooled, p=2, dim=-1)
-                return self.classifier(self.drop(pooled))
-
-        model = DualSeniorityClassifier(base_model, len(labels), feature_dim)
-        state = torch.load(pt_path, map_location="cpu", weights_only=True)
-        model.load_state_dict(state, strict=False)
-        model.eval()
-
-        _SENIORITY_MODEL_CACHE = (model, tokenizer, labels, prefix, max_len)
-        return _SENIORITY_MODEL_CACHE
-    except Exception:
-        return None
-
-
-def classify_title_neural(title: str) -> tuple[str, float] | None:
-    """Classify title level using fine-tuned seniority encoder or pure Nomic SemanticEngine."""
+def classify_title_neural(title: str, dim: int | None = None) -> tuple[str, float] | None:
+    """(level, confidence) from the nomic seniority head, or None when it cannot run."""
     if not title or not title.strip():
         return None
-
-    # 1. Try fine-tuned seniority model if available
-    ft = _get_fine_tuned_seniority_model()
-    if ft is not None:
-        try:
-            import torch
-            model, tokenizer, labels, prefix, max_len = ft
-            inp = f"{prefix}{title.strip()}"
-            enc = tokenizer(inp, return_tensors="pt", truncation=True, max_length=max_len)
-            with torch.no_grad():
-                logits = model(enc["input_ids"], enc["attention_mask"])
-                probs = torch.softmax(logits, dim=-1)[0]
-                idx = int(torch.argmax(probs))
-                return labels[idx], float(probs[idx])
-        except Exception:
-            pass
-
-    # 2. Fall back to pure Nomic SemanticEngine
     try:
         from services.semantic.engine import get_semantic_engine
-        return get_semantic_engine().classify_seniority(title)
+        return get_semantic_engine().classify_seniority(title, dim=dim)
     except Exception:
         return None
 
