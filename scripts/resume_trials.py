@@ -32,6 +32,8 @@ import functools
 import hashlib
 import copy
 import json
+import math
+import os
 import random
 import re
 import statistics
@@ -46,7 +48,10 @@ from pathlib import Path
 print = functools.partial(builtins.print, flush=True)  # noqa: A001
 
 ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT / "src"))
+# RESUME_TRIALS_SRC points the pipeline at another checkout's src (e.g. a
+# worktree of the commit before a change) so an old-code arm can be run at
+# any sample size while outputs, corpus and sandboxes stay in this tree.
+sys.path.insert(0, os.environ.get("RESUME_TRIALS_SRC") or str(ROOT / "src"))
 
 TRIALS = ROOT / ".resume_lab" / "trials"
 CORPUS = TRIALS / "corpus.json"
@@ -609,6 +614,7 @@ def cmd_report(args) -> int:
         print(f"\n--- {args.compare} (before) vs {args.tag} (after), matched by file")
         _print_summary(other, "before")
         _print_summary([r for r in rows if r["file"] in {o["file"] for o in other}], "after")
+        _print_paired(other, rows)
     else:
         _print_summary(rows, args.tag)
     return 0
@@ -617,6 +623,34 @@ def cmd_report(args) -> int:
 _COLS = ["bullets", "blocks", "max_per_block", "words_mean", "one_line_pct", "short_pct",
          "figure_pct", "chars_mean", "le150_pct", "invented_pct", "raw_pages", "shed", "pages",
          "tailored_pct", "llm_calls", "prompt_chars"]
+
+
+def _sign_test_p(up: int, down: int) -> float:
+    """Exact two-sided sign test: how often a fair coin splits at least this
+    unevenly. Ties are dropped, as the test requires."""
+    n = up + down
+    if n == 0:
+        return 1.0
+    tail = sum(math.comb(n, k) for k in range(min(up, down) + 1)) / 2 ** n
+    return min(1.0, 2 * tail)
+
+
+def _print_paired(before: list[dict], after: list[dict]) -> None:
+    """Per-metric paired comparison over builds present in both arms. Arms that
+    replay the same pairs differ only by code and LLM sampling, so a metric
+    whose builds move one way far more often than the other is a real effect;
+    identical arms have swung tailored% 20-40 points on means alone."""
+    by_file = {r["file"]: r for r in before if "bullets" in r}
+    matched = [(by_file[r["file"]], r) for r in after if "bullets" in r and r["file"] in by_file]
+    print(f"\npaired over {len(matched)} builds: metric  mean_diff  up/down/tie  sign_p")
+    for col in _COLS:
+        diffs = [a[col] - b[col] for b, a in matched
+                 if isinstance(a.get(col), (int, float)) and isinstance(b.get(col), (int, float))]
+        if not diffs:
+            continue
+        up, down = sum(d > 0 for d in diffs), sum(d < 0 for d in diffs)
+        print(f"  {col:14} {statistics.mean(diffs):+9.1f}  {up:>3}/{down:<3}/{len(diffs) - up - down:<3}"
+              f"  {_sign_test_p(up, down):.3f}")
 
 
 def _print_table(rows: list[dict]) -> None:
