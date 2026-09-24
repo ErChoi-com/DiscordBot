@@ -1498,7 +1498,7 @@ def build_resume_rewrite_prompt(
     location_text = scraped_job.location or "Unknown location"
     # Most profiles are legacy (non-structured), so without this the ``(...)``
     # argument would be accepted and silently do nothing for nearly everyone.
-    directive_section = _build_user_request_block(user_directive, "the rules in <task> and <output_format>")
+    directive_section = _build_user_request_block(user_directive, "a compilable LaTeX document as <output_format> specifies")
 
     return (
         "<task>\n"
@@ -2071,6 +2071,7 @@ def _inject_metrics(
     job_title: str,
     selection: Any,
     client_factory: Callable[[str], Any] | None,
+    user_directive: str = "",
 ) -> tuple[str, list[str]]:
     """One batched call that adds a figure to every bullet that lacks one.
 
@@ -2087,7 +2088,7 @@ def _inject_metrics(
     if not items:
         return "skipped", []
 
-    prompt = metric_injection_prompt(job_title, items)
+    prompt = metric_injection_prompt(job_title, items, user_directive)
     errors: list[str] = []
     candidates = sorted(
         _provider_switch_candidates(settings),
@@ -2429,7 +2430,7 @@ def _generate_structured_rewrite(
         and _within_time_budget()
     ):
         metric_injection_status, metric_injection_notes = _inject_metrics(
-            settings, catalog, job.title, selection, client_factory
+            settings, catalog, job.title, selection, client_factory, user_directive
         )
 
 

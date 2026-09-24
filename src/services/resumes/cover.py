@@ -299,9 +299,12 @@ def build_cover_letter_prompt(
         else ""
     )
 
-    # Free-form ``(...)`` steer from the command. Rule 1 below still owns
-    # truth, so this can reorder and reframe but never widen what may be said.
-    directive_section = _build_user_request_block(user_directive, "<rules>")
+    # Free-form ``(...)`` steer from the command. It outranks the style rules,
+    # but rules 1, 2 and 9 own truth, so it can reorder and reframe but never
+    # widen what may be said.
+    directive_section = _build_user_request_block(
+        user_directive, "rules 1, 2 and 9 and the JSON shape in <output_format>"
+    )
 
     return (
         "<task>\n"

@@ -259,6 +259,8 @@ def cmd_run(args) -> int:
     real_iter = listing._iter_provider_responses
 
     def recording_iter(settings_, prompt, *i_args, **i_kwargs):
+        if not captured.prompts:  # the first call is the main rewrite prompt
+            captured.main_sections = prompt_sections(prompt)
         captured.prompts.append(len(prompt))
         return real_iter(settings_, prompt, *i_args, **i_kwargs)
 
@@ -306,6 +308,7 @@ def cmd_run(args) -> int:
         captured.inputs = None
         captured.pre_audit = None
         captured.prompts = []
+        captured.main_sections = {}
         baseinfo = pdir / "baseinfo.txt"
         instructions = pdir / "instructions.txt"
         try:
@@ -317,15 +320,17 @@ def cmd_run(args) -> int:
                 template_path=pdir / "template.tex",
                 scraper=lambda _u, _s=scraped: _s,
                 aggressive=args.mode in ("aggressive", "strong"),
-                strong_aggressive=args.mode == "strong")
+                strong_aggressive=args.mode == "strong",
+                user_directive=args.directive)
             rec = {"status": result.status, "message": result.message,
                    "provider": result.used_provider, "latex": result.latex_document,
                    "rewritten_resume": result.rewritten_resume,
                    "llm_calls": len(captured.prompts), "prompt_chars": sum(captured.prompts),
-                   "prompt_chars_max": max(captured.prompts, default=0)}
+                   "prompt_chars_max": max(captured.prompts, default=0),
+                   "main_prompt_sections": captured.main_sections}
         except Exception as exc:
             rec = {"status": "error", "message": repr(exc)[:500]}
-        rec.update({"index": index, "profile": profile, "title": item["title"],
+        rec.update({"index": index, "profile": profile, "title": item["title"], "directive": args.directive,
                     "posting_url": item["posting_url"], "depth": _depth_bucket(item),
                     "description_chars": len(item["description"]), "mode": args.mode,
                     "elapsed_s": round(time.time() - started, 1)})
@@ -340,6 +345,46 @@ def cmd_run(args) -> int:
     with ThreadPoolExecutor(args.workers) as pool:
         for line in pool.map(build, enumerate(pairs, start=1)):
             print(line)
+    return 0
+
+
+def prompt_sections(prompt: str) -> dict[str, int]:
+    """Characters per top-level <tag> block of a prompt, for context-cost work."""
+    sizes = {name: len(body) for name, body in
+             re.findall(r"^<([a-z_]+)>\n(.*?)^</\1>", prompt, flags=re.S | re.M)}
+    sizes["total"] = len(prompt)
+    return sizes
+
+
+def cmd_prompt(args) -> int:
+    """Build the main prompt for a run's pinned pairs with no LLM call: its size
+    per section, and the text itself under runs/<tag>/prompts/ to read."""
+    from services.resumes.structured import build_structured_prompt, load_structured_profile
+
+    corpus = {c["posting_url"]: c for c in json.loads(CORPUS.read_text(encoding="utf-8"))}
+    run_dir = TRIALS / "runs" / args.tag
+    pairs = json.loads((run_dir / "pairs.json").read_text(encoding="utf-8"))
+    out = run_dir / "prompts"
+    out.mkdir(exist_ok=True)
+    totals: list[dict[str, int]] = []
+    for index, (url, profile) in enumerate(pairs, start=1):
+        item = corpus[url]
+        pdir = sandbox_profile(profile)
+        catalog = load_structured_profile(pdir / "template.tex", pdir / "baseinfo.txt")
+        if catalog is None:
+            continue
+        catalog.render_config.aggressive = args.mode in ("aggressive", "strong")
+        catalog.render_config.strong_aggressive = args.mode == "strong"
+        prompt = build_structured_prompt(item["title"], item["description"], item.get("highlights") or [],
+                                         catalog, extra_guidance=catalog.guidance,
+                                         user_directive=args.directive)
+        (out / f"{index:03d}-{_slug(profile)}.txt").write_text(prompt, encoding="utf-8")
+        sizes = prompt_sections(prompt)
+        totals.append(sizes)
+        print(f"[{index:03d}] {profile:18} " + " ".join(f"{k}={v}" for k, v in sizes.items()))
+    if totals:
+        keys = sorted({k for t in totals for k in t})
+        print("mean: " + " ".join(f"{k}={statistics.mean(t.get(k, 0) for t in totals):.0f}" for k in keys))
     return 0
 
 
@@ -450,6 +495,39 @@ def measure_pdf(pdf: Path) -> dict:
     }
 
 
+_NUMBER = re.compile(r"(?<![A-Za-z0-9.])\d+(?:[.,]\d+)*")
+
+
+def _profile_numbers(catalog) -> set[str]:
+    """Every figure the candidate's own profile states, comma-free."""
+    text = " ".join([*(b for e in catalog.entries for b in e.bullets), *(e.header for e in catalog.entries),
+                     *catalog.baseinfo_blocks.values(), catalog.baseinfo_profile or ""])
+    return {n.replace(",", "") for n in _NUMBER.findall(text)}
+
+
+def directive_metrics(texts: list[str], profile: str) -> dict:
+    """What a length/figure directive can be checked against: bullet length as
+    rendered, and the share of bullets carrying a figure the profile never
+    states (years excluded)."""
+    from services.resumes.structured import load_structured_profile
+
+    out = {"chars_mean": round(statistics.mean(len(t) for t in texts)) if texts else 0,
+           "le150_pct": round(100 * sum(len(t) <= 150 for t in texts) / len(texts)) if texts else 0}
+    pdir = sandbox_profile(profile)
+    catalog = load_structured_profile(pdir / "template.tex", pdir / "baseinfo.txt")
+    if catalog is not None:
+        # The template's own text too: education and award lines (GPA, years)
+        # are rendered but belong to no entry.
+        template_text = (pdir / "template.tex").read_text(encoding="utf-8", errors="replace")
+        known = _profile_numbers(catalog) | {n.replace(",", "") for n in _NUMBER.findall(template_text)}
+        invented = [t for t in texts if any(
+            n.replace(",", "") not in known and not re.fullmatch(r"(19|20)\d\d", n)
+            for n in _NUMBER.findall(t))]
+        out["invented_pct"] = round(100 * len(invented) / len(texts)) if texts else 0
+        out["invented_texts"] = invented
+    return out
+
+
 def _render_inputs(run_dir: Path, rec: dict, stem: str):
     src = TRIALS / "runs" / rec["rerendered_from"] if rec.get("rerendered_from") else run_dir
     pkl = src / f"{stem}.render.pkl"
@@ -512,6 +590,7 @@ def cmd_report(args) -> int:
                 row["raw_pages"], row["shed"] = fit["raw_pages"], fit["shed"]
             if pdf.exists():
                 row.update(measure_pdf(pdf))
+                row.update(directive_metrics(row["bullet_texts"], rec["profile"]))
                 info = subprocess.run(["pdfinfo", str(pdf)], capture_output=True, text=True).stdout
                 pm = re.search(r"Pages:\s+(\d+)", info)
                 row["pages"] = int(pm.group(1)) if pm else pages
@@ -521,6 +600,10 @@ def cmd_report(args) -> int:
         rows.append(row)
     _write_json(run_dir / "metrics.json", rows)
     _print_table(rows)
+    if args.show_invented:
+        for row in rows:
+            for text in row.get("invented_texts", []):
+                print(f"{row['file'][:30]}  {text}")
     if args.compare:
         other = json.loads((TRIALS / "runs" / args.compare / "metrics.json").read_text(encoding="utf-8"))
         print(f"\n--- {args.compare} (before) vs {args.tag} (after), matched by file")
@@ -532,7 +615,8 @@ def cmd_report(args) -> int:
 
 
 _COLS = ["bullets", "blocks", "max_per_block", "words_mean", "one_line_pct", "short_pct",
-         "figure_pct", "raw_pages", "shed", "pages", "tailored_pct", "llm_calls", "prompt_chars"]
+         "figure_pct", "chars_mean", "le150_pct", "invented_pct", "raw_pages", "shed", "pages",
+         "tailored_pct", "llm_calls", "prompt_chars"]
 
 
 def _print_table(rows: list[dict]) -> None:
@@ -576,15 +660,23 @@ def main() -> int:
     r.add_argument("--mode", choices=["plain", "aggressive", "strong"], default="plain")
     r.add_argument("--workers", type=int, default=2)
     r.add_argument("--same-as", help="replay the exact (listing, profile) pairs of an earlier tag")
+    r.add_argument("--directive", default="", help='the ".resumebuild (...)" steer to build with')
+    pr = sub.add_parser("prompt", help="build a run's main prompts offline and size each section")
+    pr.add_argument("tag")
+    pr.add_argument("--mode", choices=["plain", "aggressive", "strong"], default="plain")
+    pr.add_argument("--directive", default="")
     rr = sub.add_parser("rerender", help="replay recorded render inputs through current code")
     rr.add_argument("source")
     rr.add_argument("tag")
     p = sub.add_parser("report")
     p.add_argument("tag")
     p.add_argument("--png", action="store_true")
+    p.add_argument("--show-invented", action="store_true",
+                   help="print each bullet whose figure the profile never states")
     p.add_argument("--compare")
     args = ap.parse_args()
-    return {"harvest": cmd_harvest, "run": cmd_run, "rerender": cmd_rerender, "report": cmd_report}[args.cmd](args)
+    return {"harvest": cmd_harvest, "run": cmd_run, "prompt": cmd_prompt, "rerender": cmd_rerender,
+            "report": cmd_report}[args.cmd](args)
 
 
 if __name__ == "__main__":

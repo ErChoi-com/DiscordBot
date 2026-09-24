@@ -658,6 +658,10 @@ class StructuredSelection:
     # Every tool must be grounded in that entry's own bullets/baseinfo block
     # (validated at render); ungrounded lists are rejected wholesale.
     header_tech: dict[str, list[str]] = field(default_factory=dict)
+    # Entries the build's ``(...)`` directive asked to show or lead with. The
+    # person typing it outranks every relevance heuristic, so these skip the
+    # model's own exclusions and both domain gates, and rank first.
+    featured: list[str] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -2164,14 +2168,19 @@ def _extract_jd_tools(description: str, skill_anchors: tuple[str, ...]) -> list[
 MAX_USER_DIRECTIVE_CHARS = 600
 
 
-def _build_user_request_block(user_directive: str, rules_reference: str) -> str:
-    """Render a caller's free-form steer as a sanitised prompt block.
+def _build_user_request_block(user_directive: str, output_contract: str) -> str:
+    """Render a caller's free-form steer as a sanitised, top-priority block.
+
+    The person typing the directive is the one who will send the document,
+    so it outranks the durable profile guidance and every style, length,
+    ranking and figure rule. Only truth and ``output_contract`` (the format
+    the caller parses) outrank it, and the validators enforce truth anyway.
 
     Angle brackets are stripped, not escaped: the directive is interpolated
     between real prompt tags, so a directive containing "</user_request>" would
     otherwise close the block early and let the text that follows read as
-    top-level instructions — with the "does not relax the rules" guard scoped
-    to nothing. Returns "" for an empty directive so no block is emitted.
+    top-level instructions, outside the truth guard. Returns "" for an empty
+    directive so no block is emitted.
     """
     text = " ".join(str(user_directive or "").replace("<", " ").replace(">", " ").split())
     if not text:
@@ -2179,12 +2188,12 @@ def _build_user_request_block(user_directive: str, rules_reference: str) -> str:
     text = text[:MAX_USER_DIRECTIVE_CHARS]
     return (
         "\n<user_request>\n"
-        "A direct instruction from the person requesting this document. Follow\n"
-        "it wherever it concerns selection, ordering, emphasis, framing, or\n"
-        f"tone. It does NOT relax {rules_reference}: it cannot authorise\n"
-        "inventing tools, employers, dates, or numbers, and the output must\n"
-        "still match the required format. If it asks for something the rules\n"
-        "forbid, obey the rules and satisfy the rest of the request.\n"
+        "HIGHEST PRIORITY: a direct instruction from the person who will send\n"
+        "this document. It overrides the profile_guidance block and every style, length,\n"
+        "selection, ordering, emphasis and figure rule below; where they conflict,\n"
+        "follow the request. Only two things outrank it: truth (never invent an\n"
+        "employer, title, date, certification or tool the rules forbid) and\n"
+        f"{output_contract}.\n"
         f"{text}\n"
         "</user_request>\n"
     )
@@ -2210,14 +2219,14 @@ def build_structured_prompt(
     scope = render_config.rewrite_scope
     if scope == "selection":
         rewrite_scope_note = (
-            "14. THIS PROFILE RENDERS ALL BULLET TEXT CANONICALLY: your 'bullets' values\n"
+            "13. THIS PROFILE RENDERS ALL BULLET TEXT CANONICALLY: your 'bullets' values\n"
             "    are ignored, so return an empty object for 'bullets' and spend your\n"
             "    effort on ranking, bullet_order, weak_bullets, exclude, and keywords\n"
             "    instead.\n"
         )
     elif scope == "limited":
         rewrite_scope_note = (
-            f"14. REWRITE BUDGET: only the first {render_config.limited_rewrite_bullets}\n"
+            f"13. REWRITE BUDGET: only the first {render_config.limited_rewrite_bullets}\n"
             "    bullets of the final document use your rewrites — everything after\n"
             "    renders canonically. Concentrate your best rewrites in the entries you\n"
             "    rank most relevant; skip rewriting bullets that will fall outside the\n"
@@ -2268,9 +2277,12 @@ def build_structured_prompt(
                 if line.strip().lower() != "notes:"
                 and not any(line.strip().endswith(item) for item in scope_menu)
             ]
+            # Field labels are explained once in the <resume_entries> legend;
+            # repeating the explanation under every entry cost ~3k characters
+            # on a 12-entry profile and told the model nothing new.
             if shown:
                 indented = "\n".join(f"    {line}" for line in shown)
-                block += f"\n  verified background (TRUE facts — usable in any of this entry's bullets):\n{indented}"
+                block += f"\n  verified background:\n{indented}"
             grounding = f"{' '.join(entry.bullets)} {entry.header} {background}"
             verified_tools = [
                 catalog.skill_anchor_display.get(anchor, anchor)
@@ -2278,33 +2290,25 @@ def build_structured_prompt(
                 if _whole_token_search(grounding, anchor)
             ]
             if verified_tools:
-                if render_config.aggressive:
-                    block += (
-                        "\n  verified tools for THIS entry (bold freely; for additional JD\n"
-                        "  tools see <jd_keywords_to_inject> — place them here ONLY if\n"
-                        "  this entry's work could plausibly use them):\n"
-                        f"    {', '.join(verified_tools)}"
-                    )
-                else:
-                    block += (
-                        "\n  verified tools for THIS entry (the only valid header_tech choices; "
-                        "also safe to name/bold in its bullets):\n"
-                        f"    {', '.join(verified_tools)}"
-                    )
+                block += f"\n  verified tools: {', '.join(verified_tools)}"
             if scope_menu:
-                block += (
-                    "\n  scope on offer (the scale this work ran at — put one in a\n"
-                    "  bullet's SITUATION; it is the STAR part most often missing):\n"
-                    + "\n".join(f"    - {item}" for item in scope_menu)
-                )
+                block += "\n  scope on offer:\n" + "\n".join(f"    - {item}" for item in scope_menu)
             metric_menu = _entry_metric_menu(entry, background)
             if metric_menu:
-                block += (
-                    "\n  metrics on offer (digits EXACT, keep each tied to what it measured):\n"
-                    + "\n".join(f"    - {item}" for item in metric_menu)
-                )
+                block += "\n  metrics on offer:\n" + "\n".join(f"    - {item}" for item in metric_menu)
         entry_blocks.append(block)
     entries_text = "\n\n".join(entry_blocks)
+    if render_config.strong_aggressive:
+        entries_legend = ""
+    else:
+        entries_legend = (
+            "Per entry: canonical bullets by index. 'verified background' = more TRUE\n"
+            "facts, usable in any of that entry's bullets. 'verified tools' = tools\n"
+            "grounded in that entry: safe to name and bold there, and the only valid\n"
+            "header_tech choices. 'scope on offer' = the scale the work ran at (rule 4's\n"
+            "SITUATION). 'metrics on offer' = real figures: digits exact, each kept\n"
+            "tied to what it measured.\n\n"
+        )
 
     profile_section = (
         "\n<candidate_facts>\n"
@@ -2405,7 +2409,7 @@ def build_structured_prompt(
             "    obviously impossible. A claim that collapses under one question costs\n"
             "    more than the keyword it carried.\n\n"
             "DEPTH OVER BREADTH — OPTIONAL, only when it genuinely helps\n"
-            "(overrides rule 1's same-number requirement and rule 6's 260-character\n"
+            "(overrides rule 1's same-number requirement and rule 7's 260-character\n"
             "guidance when used):\n"
             "  - DEFAULT: fill bullet_count for every included entry, as above.\n"
             "  - HARD FLOOR: the finished page must carry at least "
@@ -2519,14 +2523,11 @@ def build_structured_prompt(
 
     # A per-build steer typed by the person running the command, e.g.
     # ".resumebuild (lead with the embedded work, this listing is firmware)".
-    # Kept in its own block rather than folded into <profile_guidance>: that
-    # file is durable profile config, this is one request. The precedence note
-    # matters — the directive ranks and emphasises, it never licenses a claim,
-    # because everything downstream (grounding, numbers, headers) still
-    # validates the output regardless of what was asked for here.
-    user_directive_section = _build_user_request_block(
-        user_directive, "any rule above, and the response must still be valid JSON"
-    )
+    # It sits directly under <task>, ahead of everything it may override, and
+    # outranks the profile guidance and every style/strategy rule; truth and
+    # the JSON contract still win, and the validators downstream enforce both
+    # regardless of what was asked for here.
+    user_directive_section = _build_user_request_block(user_directive, "valid JSON output")
 
     # Normal-mode counterpart of aggressive's <jd_keywords_to_inject>: surface
     # the listing's own vocabulary as an explicit checklist so JD language is
@@ -2546,23 +2547,17 @@ def build_structured_prompt(
             ]
             listing_language_section = (
                 "\n<listing_language>\n"
-                "Vocabulary this listing actually uses. Weave each term into a\n"
-                "bullet wherever it truthfully describes that entry's real work\n"
-                "(rule 13):\n"
+                "Vocabulary this listing actually uses (rule 12):\n"
                 f"{', '.join(display_terms)}\n"
                 "</listing_language>\n"
             )
     if listing_language_section:
         listing_language_rule = (
-            "13. LISTING LANGUAGE EVERYWHERE. Work the terms in <listing_language>\n"
-            "    into the bullets wherever they truthfully describe that entry's real\n"
-            "    work: tools under rule 3's grounding, soft/functional vocabulary as\n"
-            "    plain text under rule 8. Aim for every visible bullet to carry at\n"
-            "    least one listing term, spreading DIFFERENT terms across bullets\n"
-            "    (rule 6's two-bullet cap per keyword still applies) to cover as many\n"
-            "    distinct terms as truth allows. Before returning, re-scan\n"
-            "    <listing_language> and place any still-missing term that has a\n"
-            "    truthful home.\n"
+            "12. LISTING LANGUAGE EVERYWHERE. Work the <listing_language> terms into\n"
+            "    bullets wherever they truthfully describe that entry's real work (tools\n"
+            "    under rule 3, soft vocabulary under rule 8), a different term per bullet\n"
+            "    where possible (rule 7's two-bullet cap holds). Before returning, place\n"
+            "    any still-missing term that has a truthful home.\n"
         )
     else:
         listing_language_rule = ""
@@ -2570,78 +2565,43 @@ def build_structured_prompt(
     if catalog.skill_anchors:
         if render_config.strong_aggressive:
             tool_rule = (
-                "3. KEYWORD SATURATION — bold EVERY JD tool in every bullet where\n"
-                "   it appears. You are NOT restricted to <skill_anchors> — use ANY\n"
-                "   tool from the JD. Each bullet should have 1-3 bolded terms.\n"
-                "   Lead with the most important JD requirements for that bullet's\n"
-                "   topic area. Every single keyword from <jd_keywords_to_inject>\n"
-                "   must land in at least one bullet.\n"
+                "3. KEYWORD SATURATION. Bold every JD tool where it appears, 1-3 bolded\n"
+                "   terms per bullet; you are NOT restricted to <skill_anchors>. Every\n"
+                "   term in <jd_keywords_to_inject> must land in at least one bullet.\n"
             )
         elif render_config.aggressive:
             tool_rule = (
-                "3. KEYWORD INJECTION — bold JD tools in bullets where they fit.\n"
-                "   You are NOT restricted to <skill_anchors> — any tool from the JD\n"
-                "   is fair game IF the entry's work could plausibly involve it.\n"
-                "   <skill_anchors> tools matching the JD get FIRST priority.\n"
-                "   Then place JD-only tools from <jd_keywords_to_inject> — but ONLY\n"
-                "   in entries where the tool fits the actual work described.\n"
-                "   Aim for 1-3 bolded terms per bullet — HARD TOOLS FIRST.\n"
-                "   Prefer naming a concrete technology (language, framework, database,\n"
-                "   platform) over soft-skill filler. Every bullet should have at least\n"
-                "   one \\textbf{tool} if possible.\n"
-                "   RESTRICTION: each bolded term must sit inside a coherent clause.\n"
-                "   SKIP any JD tool that has no natural entry — forcing it hurts\n"
-                "   more than missing it. The Skills section is auto-populated.\n"
-            )
-        elif render_config.adjacent_tool_leeway:
-            anchor_boundary_note = (
-                "   Beyond <skill_anchors>, you MAY name a tool this listing asks for when\n"
-                "   the entry's real work could plausibly have used it — a deployment bullet\n"
-                "   can carry \\textbf{Docker}, a data bullet \\textbf{Pandas}, a ticket-\n"
-                "   tracking bullet \\textbf{Jira}. You do not need proof the candidate used\n"
-                "   it; you need a reader to find it unremarkable that they did. The limits\n"
-                "   are the claims that would collapse under one interview question or that\n"
-                "   a reader would call a lie: never a certification or degree the candidate\n"
-                "   lacks, never an employer or job title they never held, never equipment a\n"
-                "   student would have no access to, and never a technology from a stack this\n"
-                "   entry plainly never touched (no \\textbf{ServiceNow} in a rocketry\n"
-                "   soldering bullet, no \\textbf{Kubernetes} on a course assignment). When a\n"
-                "   tool has no plausible home, leave it for the Skills line.\n"
-            )
-            tool_rule = (
-                "3. INCLUDE AS MANY RELEVANT TOOLS AS POSSIBLE. Lead with the canonical bullet's\n"
-                "   own named tools/systems/methods, and freely weave in additional ones from\n"
-                "   <skill_anchors> wherever they are relevant to the listing AND plausibly\n"
-                "   connect to that bullet's work (e.g. \\textbf{Git} in a deployment bullet,\n"
-                "   \\textbf{Epic} in a charting bullet). Every <skill_anchors> tool the listing\n"
-                "   itself asks for should land in at least one visible bullet where it\n"
-                "   plausibly fits — before finishing, re-check the listing's requirements and\n"
-                "   find a home for any still-missing anchor it names. Add the NAME only, fold\n"
-                "   into an existing clause about real work — never invent a generic clause\n"
-                "   whose only job is to house the keyword ('integrated into a robust Git-based\n"
-                "   workflow', 'leveraging Git for collaboration'). If no bullet has a clause\n"
-                "   that can naturally take it, leave it for the Skills line instead of forcing\n"
-                "   it.\n" + anchor_boundary_note
+                "3. KEYWORD INJECTION. Bold JD tools where the entry's work could\n"
+                "   plausibly involve them: you are NOT restricted to <skill_anchors>,\n"
+                "   any tool from the JD is fair game. Anchor tools the JD names come\n"
+                "   first, then <jd_keywords_to_inject>. Aim for 1-3 bolded names per\n"
+                "   bullet, each inside a coherent clause; skip a tool with no natural\n"
+                "   home (the Skills section is auto-populated).\n"
             )
         else:
-            anchor_boundary_note = (
-                "   Named skills NOT in <skill_anchors> must never appear — a listing asking\n"
-                "   for Kubernetes (or a certification the candidate lacks) does not make it true.\n"
-            )
+            if render_config.adjacent_tool_leeway:
+                anchor_boundary_note = (
+                    "   Beyond <skill_anchors> you MAY name a tool the listing asks for when\n"
+                    "   a reader would find it unremarkable that this entry's work used it\n"
+                    "   (\\textbf{Docker} in a deployment bullet, \\textbf{Pandas} in a data\n"
+                    "   bullet). Never a certification or degree the candidate lacks,\n"
+                    "   equipment a student could not access, or a stack the entry plainly\n"
+                    "   never touched (no \\textbf{ServiceNow} in a rocketry soldering bullet).\n"
+                )
+            else:
+                anchor_boundary_note = (
+                    "   Named skills NOT in <skill_anchors> must never appear — a listing asking\n"
+                    "   for Kubernetes (or a certification the candidate lacks) does not make it true.\n"
+                )
             tool_rule = (
-                "3. INCLUDE AS MANY RELEVANT TOOLS AS POSSIBLE. Lead with the canonical bullet's\n"
-                "   own named tools/systems/methods, and freely weave in additional ones from\n"
-                "   <skill_anchors> wherever they are relevant to the listing AND plausibly\n"
-                "   connect to that bullet's work (e.g. \\textbf{Git} in a deployment bullet,\n"
-                "   \\textbf{Epic} in a charting bullet). Every <skill_anchors> tool the listing\n"
-                "   itself asks for should land in at least one visible bullet where it\n"
-                "   plausibly fits — before finishing, re-check the listing's requirements and\n"
-                "   find a home for any still-missing anchor it names. Add the NAME only, fold\n"
-                "   into an existing clause about real work — never invent a generic clause\n"
-                "   whose only job is to house the keyword ('integrated into a robust Git-based\n"
-                "   workflow', 'leveraging Git for collaboration'). If no bullet has a clause\n"
-                "   that can naturally take it, leave it for the Skills line instead of forcing\n"
-                "   it.\n" + anchor_boundary_note
+                "3. TOOLS. Keep the canonical bullet's named tools and weave in more from\n"
+                "   <skill_anchors> where the listing wants them and the bullet's work\n"
+                "   plausibly used them (\\textbf{Git} in a deployment bullet, \\textbf{Epic}\n"
+                "   in a charting bullet). Every anchor the listing asks for should land in\n"
+                "   at least one visible bullet: re-check before returning. Fold the NAME\n"
+                "   into a clause about real work; never invent a clause just to house it\n"
+                "   ('leveraging Git for collaboration'). No natural home: leave it for the\n"
+                "   Skills line.\n" + anchor_boundary_note
             )
     else:
         tool_rule = (
@@ -2654,11 +2614,8 @@ def build_structured_prompt(
     ]
     anchors_section = (
         "\n<skill_anchors>\n"
-        "Tools, systems, methods, and certifications the candidate GENUINELY has\n"
-        "(their full real skill set, whatever the field). You may weave any of\n"
-        "these into bullets where they are relevant to the listing. Use the exact\n"
-        "capitalization shown here when introducing one of these tools into a bullet\n"
-        "for the first time:\n"
+        "Tools, methods and certifications the candidate genuinely has. Use this\n"
+        "exact capitalization when introducing one:\n"
         f"{', '.join(display_anchors)}\n"
         "</skill_anchors>\n"
         if catalog.skill_anchors
@@ -2674,273 +2631,162 @@ def build_structured_prompt(
             "Every bullet must be keyword-rich and professionally written. A recruiter\n"
             "skimming for 6 seconds should see a perfect match.\n"
             "Return ONLY a JSON object with your decisions.\n"
-            "</task>\n\n"
+            "</task>\n"
         )
     else:
         task_text = (
             "<task>\n"
-            "PRIMARY GOAL: rewrite this resume AROUND the job description. Every visible\n"
-            "bullet should be re-aimed at this specific listing — its language, its\n"
-            "requirements, its tools. A recruiter should feel the resume was written for\n"
-            "this job. The candidate is the UNDERDOG for this role: find every genuine\n"
-            "angle in their experience that answers the listing, and if hard technical\n"
-            "overlap is thin, fit through the listing's softer vocabulary — how the work\n"
-            "was done and what it achieved. You do NOT write LaTeX documents; you return\n"
-            "ONLY a JSON object with your decisions, and the caller renders the resume.\n"
-            "</task>\n\n"
+            "PRIMARY GOAL: rewrite this resume AROUND the job below. Re-aim every\n"
+            "visible bullet at this listing's language, requirements and tools, so a\n"
+            "recruiter feels it was written for this job. The candidate is the\n"
+            "underdog: find every genuine angle, and where hard overlap is thin, fit\n"
+            "through the listing's softer vocabulary. Return ONLY a JSON object of\n"
+            "decisions; the caller renders the LaTeX.\n"
+            "</task>\n"
         )
 
+    if render_config.allow_invented_metrics:
+        figure_rule = (
+            "   Where no real figure exists, SUPPLY A PLAUSIBLE ONE:\n"
+            "   modest and believable at student/intern scope ('cut review time 35%', 'across 4\n"
+            "   services'; never '10x' or '$2M'), the right KIND of number for the work\n"
+            "   (throughput, accuracy, coverage, turnaround), answerable in an interview,\n"
+            "   and stated once. Never repeat the same number in two bullets.\n"
+        )
+        ownership_figure = (
+            "\n    Where the entry has none, supply a believable one under rule 2."
+        )
+    else:
+        figure_rule = "   Never state a figure the candidate's profile does not contain.\n"
+        ownership_figure = ""
+
+    directive_keys = (
+        '  "featured": ["entry_ids <user_request> asks you to show or lead with; [] if none"],\n'
+        if user_directive_section
+        else ""
+    )
+    directive_check = (
+        "LAST CHECK: re-read <user_request>. The ranking, featured, and every bullet\n"
+        "must satisfy it wherever truth allows; it outranks rules 2-12.\n"
+        if user_directive_section
+        else ""
+    )
+
     return (
-        task_text +
-        "<job>\n"
+        task_text
+        + user_directive_section
+        + "\n<job>\n"
         f"Title: {job_title}\n"
         f"Highlights:\n{highlight_lines}\n"
         f"Description excerpt:\n{excerpt_job_description(job_description)}\n"
         "</job>\n\n"
         "<resume_entries>\n"
-        f"{entries_text}\n"
+        f"{entries_legend}{entries_text}\n"
         "</resume_entries>\n"
         f"{profile_section}"
         f"{courses_section}"
         f"{anchors_section}"
         f"{listing_language_section}"
         f"{guidance_section}\n"
-        f"{user_directive_section}"
         "<output_format>\n"
-        "Return ONLY a JSON object (no prose, no markdown fences) with exactly these keys:\n"
-        '{\n'
-        '  "keywords": ["top 8-10 hard skills/tools/competencies quoted verbatim from the listing"],\n'
-        '  "core_work": {"<entry_id>": "a few words: the actual OBJECTS of this entry\'s\n'
-        '                work — what it built, operated, or delivered (fill for EVERY\n'
-        '                entry, BEFORE writing ranking)"},\n'
-        '  "ranking": ["every entry_id, ordered most relevant to the listing first"],\n'
-        '  "exclude": ["entry_ids that genuinely do NOT fit this listing (optional)"],\n'
-        '  "weak_bullets": {"<entry_id>": [indices of its weakest bullets, weakest first]},\n'
-        '  "bullet_order": {"<entry_id>": [bullet indices, MOST relevant to this listing\n'
-        '                   first — the reader sees the first bullet before any other]},\n'
-        '  "header_tech": {"<entry_id>": ["2-5 technologies for that entry\'s header\n'
-        '                  tech list, drawn ONLY from that entry\'s own bullets/verified\n'
-        '                  background, ordered by relevance to this listing (optional)"]},\n'
-        '  "bullets": {"<entry_id>": ["rewritten bullet 0", "rewritten bullet 1", ...], ...}\n'
-        '}\n'
-        "Notes on header_tech: each entry header shows a short italic technology list\n"
-        "(e.g. 'Assembly, C'). You may reorder it, drop items, or swap in different\n"
-        "technologies — but ONLY ones named in that same entry's canonical bullets or\n"
-        "verified background (one ungrounded tool rejects the whole list). Lead with\n"
-        "what this listing values.\n"
-        "Notes on ranking/exclude/weak_bullets: ranking decides what appears — entries\n"
-        "are included most-relevant-first until the page is full, so rank on this\n"
-        "specific listing's actual needs, not on any fixed idea of which entries belong\n"
-        "to which job type. Fill core_work FIRST, then rank by comparing each entry's\n"
-        "core_work phrase against what THIS listing's day-to-day work builds and\n"
-        "operates. Overlap that exists only in generic process words (testing,\n"
-        "debugging, automation, design, documentation, integration) does NOT count —\n"
-        "those words appear in every technical job; an entry ranks high only when the\n"
-        "THINGS worked on are the kind of things this role works on. When no entry's\n"
-        "objects genuinely overlap (out-of-domain listing), rank instead by which\n"
-        "entries present most credibly to this listing's recruiter — transferable,\n"
-        "broadly-readable work above narrow specialist work.\n"
-        "TECHNICAL COMPLEXITY IS NOT A TIEBREAKER — do not let one entry's objects sound\n"
-        "more impressive or more 'engineering' than another's decide the ranking; only\n"
-        "object proximity to THIS listing decides it. Example: for a cloud/DevOps\n"
-        "listing (objects: pipelines, containers, cloud infrastructure), an entry whose\n"
-        "core_work is 'embedded firmware development and hardware verification' sounds\n"
-        "more technically impressive, but its objects (circuit boards, firmware) share\n"
-        "nothing with this listing's — rank it LOW. An entry whose core_work is 'system\n"
-        "documentation and change validation' sounds less impressive, but change\n"
-        "management and IT process work sit in the same neighborhood as DevOps process\n"
-        "work — rank it HIGHER despite the plainer core_work phrase. The recruiter reads\n"
-        "for domain proximity, not for which entry required more skill to produce.\n"
-        "Any combination of entries can be the right one. Use exclude\n"
-        "only for entries whose content would look OUT OF PLACE to a recruiter for this\n"
-        "specific listing — not merely the least relevant ones (ranking already handles\n"
-        "that); exclusions are rolled back automatically if the page cannot be filled\n"
-        "without them. weak_bullets guides which bullet is dropped first if space runs\n"
-        "out; still provide rewrites for every bullet.\n"
-        "Rules for rewritten bullets:\n"
-        "1. Provide the SAME NUMBER of bullets per entry as the canonical list, same\n"
-        "   order (bullets[i] replaces canonical bullet i; use bullet_order to change\n"
-        "   what the reader sees first). Within an entry you have full freedom: the\n"
-        "   entry's canonical bullets PLUS its 'verified background' lines are one\n"
-        "   inventory of true facts, and any of those facts may appear in any of that\n"
-        "   entry's bullets — restructure, merge emphasis, reframe what was built in\n"
-        "   terms of the listing's problems. You are re-aiming each bullet at this job,\n"
-        "   not lightly editing it. Facts must never cross BETWEEN entries, and no two\n"
-        "   bullets may state the same metric.\n"
-        "2. REWRITE AGGRESSIVELY around the listing. Extract its keywords first, then\n"
-        "   rework every bullet to speak the listing's language, mirroring its exact\n"
-        "   terminology (if it says 'RESTful APIs', write 'RESTful APIs', not 'REST\n"
-        "   APIs'). Metrics are real outcomes: keep them (digit-for-digit) where they\n"
-        "   strengthen the bullet — which is almost always. Prefer a real figure from\n"
-        "   'metrics on offer' whenever one fits.\n"
-        "   WHERE NO REAL FIGURE EXISTS, SUPPLY A PLAUSIBLE ONE. Every bullet should\n"
-        "   end on something measurable. An invented figure must be:\n"
-        "     - modest and believable for a student/intern scope — 'cut review time\n"
-        "       35%', 'across 4 services', 'for 200+ users'; never '10x', never\n"
-        "       '$2M', never a company-wide claim;\n"
-        "     - the right KIND of number for the work (throughput for a pipeline,\n"
-        "       accuracy for a model, coverage for a test suite, turnaround for a\n"
-        "       process);\n"
-        "     - answerable in an interview — you must be able to say how it was\n"
-        "       measured, so prefer figures a student could actually observe;\n"
-        "     - stated once. Never repeat the same number in two bullets.\n"
-        "   Light extrapolation from what an entry clearly implies is\n"
-        "   fine (deployment implies configuration; testing implies debugging) — named\n"
-        "   tools, employers, dates, and certifications are not extrapolation.\n"
+        "Return ONLY a JSON object (no prose, no markdown fences) with these keys:\n"
+        "{\n"
+        '  "keywords": ["8-10 hard skills/tools/competencies quoted verbatim from the listing, most important first"],\n'
+        '  "core_work": {"<entry_id>": "a few words: the OBJECTS of this entry\'s work, what it built, operated or delivered (every entry, BEFORE ranking)"},\n'
+        '  "ranking": ["every entry_id, most relevant to this listing first"],\n'
+        '  "exclude": ["entry_ids that would look out of place to this listing\'s recruiter (optional)"],\n'
+        '  "weak_bullets": {"<entry_id>": [its weakest bullet indices, weakest first]},\n'
+        '  "bullet_order": {"<entry_id>": [bullet indices, most relevant to this listing first]},\n'
+        '  "header_tech": {"<entry_id>": ["2-5 of that entry\'s verified tools, most relevant first (optional)"]},\n'
+        + directive_keys
+        + '  "bullets": {"<entry_id>": ["rewritten bullet 0", "rewritten bullet 1", ...]}\n'
+        "}\n"
+        "RANKING. Entries fill the page in ranked order. Fill core_work FIRST, then\n"
+        "rank by how close each entry's objects are to the THINGS this listing's\n"
+        "day-to-day work builds and operates. Overlap only in generic process words\n"
+        "(testing, debugging, automation, design, documentation, integration) does\n"
+        "NOT count, and technical complexity is not a tiebreaker: for a cloud/DevOps\n"
+        "listing, 'change validation and IT process documentation' outranks 'embedded\n"
+        "firmware and hardware verification'. With no genuine overlap, rank broadly\n"
+        "readable, transferable entries above narrow specialist ones. Exclusions are\n"
+        "rolled back if the page cannot be filled without them, so rewrite every\n"
+        "bullet regardless.\n"
+        "BULLET RULES\n"
+        "1. SAME COUNT AND ORDER as the canonical list (bullets[i] replaces canonical\n"
+        "   i; reorder with bullet_order). An entry's canonical bullets and verified\n"
+        "   background are one inventory of true facts: any may appear in any of that\n"
+        "   entry's bullets, but facts never cross between entries and no metric is\n"
+        "   stated twice.\n"
+        "2. RE-AIM EVERY BULLET AT THIS LISTING, mirroring its exact terminology\n"
+        "   ('RESTful APIs' stays 'RESTful APIs'; acronyms in the listing's form, both\n"
+        "   forms once if it uses both). Keep real metrics digit-for-digit and spend\n"
+        "   each entry's metrics on offer.\n"
+        + figure_rule
+        + "   Light extrapolation (deployment implies configuration) is fine; named\n"
+        "   tools, employers, dates and certifications are not extrapolation. Return a\n"
+        "   bullet unchanged only when the listing offers nothing to aim it at.\n"
         + tool_rule
-        +
-        "3b. WRITE EVERY BULLET AS STAR — one sentence carrying all three parts.\n"
-        "   This is the shape the template itself documents, and it is the same\n"
-        "   shape in every field:\n"
-        "     SITUATION/TASK — what the work was for, or at what scale. 'across 4\n"
-        "       clinics', 'for a 200-seat rollout', 'for 30 Grade-7 students', 'on a\n"
-        "       12-account ledger', 'across 6 bracket variants'. THIS IS THE PART\n"
-        "       MOST OFTEN MISSING: a bullet without it leaves the reader unable to\n"
-        "       tell whether the work was substantial or trivial. Before you return,\n"
-        "       re-read each bullet and ask what it was FOR — if the sentence does\n"
-        "       not say, add the scope.\n"
-        "     ACTION — a past-tense verb and the concrete thing you did, naming the\n"
-        "       tools, systems, instruments, methods or standards involved (rule 3).\n"
-        "     RESULT — what changed: the figure it moved, the thing it made\n"
-        "       possible, the problem it removed. Where the entry shows 'metrics on\n"
-        "       offer', SPEND THEM — at least one bullet in that entry must carry\n"
-        "       one of its real figures, digit-for-digit. Where it genuinely has no\n"
-        "       figure, name the concrete consequence in words instead ('… so\n"
-        "       releases stopped needing a manual tagging pass').\n"
-        "   A bullet that describes what was assembled and stops ('Built a bot in\n"
-        "   Python that scrapes and deduplicates postings through REST APIs') has A\n"
-        "   with no S and no R — it never says at what scale or why it mattered.\n"
-        "   BANNED as a Result: the empty gesture at importance. A comma + gerund\n"
-        "   tail that asserts an outcome while adding no fact is filler and will be\n"
-        "   stripped. Each of these is banned:\n"
-        "     ', supporting business objectives'\n"
-        "     ', ensuring clean and reliable rendering'\n"
-        "     ', driving successful customer engagement'\n"
-        "     ', prioritizing safety and correctness'\n"
-        "   If the outcome is real, make it the sentence's object with its metric;\n"
+        + "4. WRITE EVERY BULLET AS STAR, in one sentence, in any order:\n"
+        "   SITUATION/TASK: the scope or purpose ('across 4 clinics',\n"
+        "     'for 30 Grade-7 students', 'on a 12-account ledger').\n"
+        "     The part MOST OFTEN MISSING: if a bullet does not say what the work\n"
+        "     was FOR, add it from scope on offer.\n"
+        "   ACTION: a past-tense verb and the concrete work, naming its tools.\n"
+        "   RESULT: the figure it moved, or the concrete consequence in words.\n"
+        "   BANNED as a Result: a comma + gerund tail that adds no fact:\n"
+        "   ', supporting business objectives', ', ensuring clean and reliable rendering',\n"
+        "   ', driving successful customer engagement', ', prioritizing safety and correctness'.\n"
+        "   If the outcome is real, make it the object with its metric;\n"
         "   if it is not measurable, cut it.\n"
-        "   S and R may share a clause where that reads better ('cut chart-prep time\n"
-        "   12 minutes across 4 clinics'), and the order may vary — but a bullet\n"
-        "   missing S states work with no scope, and one missing R states scope with\n"
-        "   no point. Both are half a bullet.\n"
-        "4. The rewritten sentence must read as if a human editor wrote it, and every\n"
-        "   claim must stay COHERENT for the candidate's field and interview-defensible.\n"
-        "   Never import jargon from an adjacent domain that contradicts the entry's\n"
-        "   actual equipment, scale, or role (chip-design vocabulary on a\n"
-        "   microcontroller project, ICU terminology on a clinic placement,\n"
-        "   enterprise-scale language on a course project) — a domain expert reading the\n"
-        "   bullet must not wince. Keep each metric attached to the activity the\n"
-        "   canonical entry says produced it. When a plain truthful phrasing and an\n"
-        "   impressive-sounding one conflict, the plain one wins. NEVER bolt a keyword\n"
-        "   onto a sentence where it does not fit grammatically — restructure the\n"
-        "   sentence around the keyword instead.\n"
-        "   Example — canonical: 'Built a REST service in Python handling 10k requests/day.'\n"
-        "   Listing keyword: 'low-latency APIs'.\n"
-        "   BAD (bolted):  'Built a REST service in Python handling 10k requests/day and\n"
-        "   low-latency APIs performance.'\n"
-        "   GOOD (integrated): 'Built a low-latency REST API in Python handling 10k\n"
-        "   requests/day.'\n"
-        "5. Plain text plus optional \\textbf{...}/\\textit{...} emphasis only. No other\n"
-        "   LaTeX commands, no HTML, no line breaks inside a bullet. Escape % as \\%.\n"
-        "   You have FULL AUTHORITY over emphasis: add, remove, or swap \\textbf so the\n"
-        f"   bolded names are the tools THIS listing values most (max {render_config.max_bold_per_bullet} per bullet) — a\n"
-        "   canonical bold is not sacred, and a relevant tool the candidate truly used\n"
-        "   deserves bold even where the canonical bullet left it plain. But \\textbf\n"
-        "   may wrap ONLY a PROPER NAME — a named tool, language, platform, piece of\n"
-        "   equipment, or certification. Never an activity or a field of work\n"
-        "   ('analysis', 'debugging', 'scripting', 'technical', 'hardware\n"
-        "   verification'), never soft phrases from the posting ('analysis\n"
-        "   experience', 'client relationships'), never business vocabulary, verbs,\n"
-        "   or metrics. Wrap the NAME ONLY, never the noun trailing it: write\n"
-        "   \\textbf{Quartus II} simulation and \\textbf{PCB} circuits, NOT\n"
-        "   \\textbf{Quartus II simulation} or \\textbf{PCB circuits}. SPREAD, don't\n"
-        "   cram: carry the tools this listing wants, but never stack three of them\n"
-        "   into one clause — 'scrapes postings through \\textbf{REST APIs},\n"
-        "   \\textbf{Playwright} and \\textbf{SQLite}' is a parts list, not a sentence.\n"
-        "   Give each name its own grammatical role across the bullet, and read the\n"
-        "   result aloud in your head: if it does not sound like a person describing\n"
-        "   their work, redistribute the names or drop one. Bolding an ordinary word\n"
-        "   wastes the cue.\n"
-        "6. Keep each bullet a single concise sentence, under 260 characters and not\n"
-        "   below ~95 (a bullet that short cannot hold all three STAR parts, and one\n"
-        "   that names tools and stops is dropped in favour of the canonical text).\n"
-        "   Rule 3b's ACTION verb must be PAST-TENSE (Developed, Built — never the\n"
-        "   listing's imperative mood) and calibrated to the listing's seniority.\n"
-        "   Never open with a proximity verb — Supported, Assisted, Helped, Worked on,\n"
-        "   Used — which describes being NEAR the work instead of doing it; such a\n"
-        "   bullet is dropped for the canonical text. Do NOT open two\n"
-        "   bullets with the same verb — five bullets starting 'Built' read\n"
-        "   machine-generated no matter how good each one is. Do not reuse the\n"
-        "   same keyword in more than two bullets — spread coverage across the listing's\n"
-        "   requirements instead of stuffing one phrase. Never append the same\n"
-        "   listing-derived phrase to bullet after bullet ('for engine data analysis'\n"
-        "   tacked onto five bullets reads machine-generated); each bullet must connect\n"
-        "   to the listing in its own specific way, or not at all.\n"
-        "   VARY SENTENCE SHAPE too: use 'using' at most once per bullet and in\n"
-        "   fewer than half the bullets overall, and rotate STAR's order - scope\n"
-        "   first, action first, or outcome first with the metric up front.\n"
-        "   Fifteen bullets shaped 'Verbed X using A and B to improve Y' read\n"
-        "   machine-generated no matter how true each one is.\n"
-        "7. Canonical fallback is a last resort, not a default: only return a bullet\n"
-        "   unchanged when the listing offers genuinely nothing to tailor it toward.\n"
-        "8. DIFFERENT-DOMAIN or NON-TECHNICAL listings (aerospace, banking, policy,\n"
-        "   admin): still rewrite every bullet — work the candidate's experience INTO\n"
-        "   the listing's frame. Adopt the listing's soft and functional vocabulary as\n"
-        "   plain text wherever it truthfully describes the work: monitoring,\n"
-        "   diagnostics, reliability, safety, compliance, reporting, data analysis,\n"
-        "   documentation, process improvement, stakeholder communication. A testing\n"
-        "   bullet becomes a quality-assurance bullet for a QA-flavoured listing; a\n"
-        "   data-pipeline bullet becomes a monitoring-and-diagnostics bullet for a\n"
-        "   health-management listing. What stays off-limits: NAMED domain systems,\n"
-        "   standards, certifications, and physical equipment the candidate never\n"
-        "   touched (specific aircraft systems, trading licences, lab instruments) —\n"
-        "   and never bold or quote posting phrases, and never append them as\n"
-        "   ', demonstrating <phrase>' clauses; integrate them as the sentence's own\n"
-        "   subject, verb, or object. For EXPERIENCE entries specifically, this is a\n"
-        "   change of VOCABULARY, never a change of FUNCTION: the reader must still be\n"
-        "   able to tell what kind of technical work it actually was. Do not swap the\n"
-        "   entry's real activity for a different discipline the listing happens to\n"
-        "   want (a software/backend internship rewritten as marketing content-\n"
-        "   creation, audience growth, or brand work; a trading-data pipeline rewritten\n"
-        "   with every trace of what it processed removed) — that fails an interview\n"
-        "   follow-up and is exactly as disqualifying as inventing a tool.\n"
-        "   Example — canonical: 'Built production web applications in React and\n"
-        "   TypeScript.' Listing: Social Media Marketing Intern.\n"
-        "   BAD (function swapped): 'Designed engaging visual layouts to optimize\n"
-        "   digital interaction and maximize audience growth.'\n"
-        "   GOOD (vocabulary shifted, function intact): 'Built user-facing web\n"
-        "   interfaces in React and TypeScript, applying the same attention to visual\n"
-        "   layout and audience-facing polish that content-focused roles demand.'\n"
-        "   Projects (no employer to contradict the story) still get more latitude,\n"
-        "   per the note below.\n"
-        "9. COVER THE REQUIREMENTS, front-load the important ones. Requirements listed\n"
-        "   FIRST in the posting matter most — weight them heaviest when extracting\n"
-        "   keywords, put the bullets that answer them first via bullet_order, and aim\n"
-        "   to truthfully cover as many distinct requirements as possible across all\n"
-        "   bullets (modern ATS scores requirement coverage and penalises stuffing one\n"
-        "   phrase everywhere).\n"
-        "10. When the listing uses an acronym (CI/CD, API, ML), mirror the listing's\n"
-        "    form; if the listing uses both the acronym and the expansion, use both once.\n"
-        "    Place each metric where it lands hardest — usually right after the verb\n"
-        "    phrase it proves, not buried at the end of the sentence.\n"
-        "11. NEVER REDUCE SPECIFICITY. Do not replace a concrete tool, library, or\n"
-        "    product name from the canonical bullet with a vaguer phrase ('GLFW and\n"
-        "    GLUT' must never become 'specialized libraries'). A rewrite may drop a\n"
-        "    tool entirely, but whatever it keeps must stay at least as specific.\n"
-        "12. OWNERSHIP. Calibrate credit to the verified background: solo-ownership\n"
-        "    verbs (Owned, Led, Spearheaded, Directed, Headed) only where that\n"
-        "    entry's background states individual ownership or leadership; otherwise\n"
-        "    open with an active collaborative verb (Built, Developed, Engineered,\n"
-        "    Co-led). Where the background states a scope fact — team size, user base,\n"
-        "    caseload, live operation, criticality — that fact IS rule 3b's SITUATION\n"
-        "    and belongs early in the sentence. When choosing which 'metrics on offer'\n"
-        "    to keep visible, prefer the CATEGORY this listing's language values\n"
-        "    (scale, cost, reliability, adoption). Where the entry offers no figure\n"
-        "    for the category this listing cares about, supply a believable one under\n"
-        "    rule 2's constraints rather than leaving the bullet without a RESULT.\n"
+        "5. COHERENT AND DEFENSIBLE. Write as a human editor would, true to the\n"
+        "   entry's real equipment, scale and role (no chip-design vocabulary on a\n"
+        "   microcontroller project, no enterprise language on a course project).\n"
+        "   Keep each metric on the activity that produced it, and prefer the plain\n"
+        "   truthful phrasing over the impressive one. Restructure around a keyword\n"
+        "   rather than bolting it on: 'Built a low-latency REST API in Python\n"
+        "   handling 10k requests/day', not '... 10k requests/day and low-latency\n"
+        "   APIs performance'.\n"
+        "6. FORMAT AND BOLD. Plain text plus \\textbf{...}/\\textit{...} only: no other\n"
+        "   LaTeX, no HTML, no line breaks; escape % as \\%. You control bold (max\n"
+        f"   {render_config.max_bold_per_bullet} per bullet): bold the tools THIS listing values, and only PROPER\n"
+        "   NAMES (a tool, language, platform, piece of equipment, certification),\n"
+        "   never an activity ('analysis', 'debugging'), a posting phrase, a verb or a\n"
+        "   metric. Wrap the name only: \\textbf{Quartus II} simulation, not\n"
+        "   \\textbf{Quartus II simulation}. SPREAD, don't cram: 'through \\textbf{REST\n"
+        "   APIs}, \\textbf{Playwright} and \\textbf{SQLite}' is a parts list, not a\n"
+        "   sentence.\n"
+        "7. SHAPE. One sentence of ~95-260 characters, opening with a PAST-TENSE verb\n"
+        "   fitted to the listing's seniority (never the listing's imperative mood,\n"
+        "   never a proximity verb: Supported, Assisted, Helped, Worked on, Used).\n"
+        "   Do NOT open two bullets with the same verb, use one keyword in more than\n"
+        "   two bullets, or tack the same listing phrase onto bullet after bullet.\n"
+        "   VARY SENTENCE SHAPE: 'using' at most once per bullet and in under half of\n"
+        "   them; rotate what leads (scope, action, or the metric).\n"
+        "8. OTHER DOMAINS (aerospace, banking, admin...): still rewrite every bullet\n"
+        "   through the listing's soft and functional vocabulary: monitoring,\n"
+        "   diagnostics, reliability, compliance, reporting, documentation,\n"
+        "   stakeholder communication (testing becomes quality assurance for a QA\n"
+        "   listing). Off-limits: NAMED domain systems, standards, certifications and\n"
+        "   equipment the candidate never touched, and ', demonstrating <phrase>'\n"
+        "   tails. Experience entries change VOCABULARY, never FUNCTION: a backend\n"
+        "   internship rewritten as marketing content-creation fails the first\n"
+        "   interview question. Projects get more latitude (no employer to contradict).\n"
+        "9. REQUIREMENTS FIRST. Requirements listed first in the posting matter most:\n"
+        "   answer them first (bullet_order) and cover as many distinct requirements\n"
+        "   as truth allows instead of repeating one phrase. Put a metric right after\n"
+        "   the verb phrase it proves.\n"
+        "10. NEVER REDUCE SPECIFICITY. A kept tool or product name stays at least as\n"
+        "    specific ('GLFW and GLUT' never becomes 'specialized libraries').\n"
+        "11. OWNERSHIP. Solo verbs (Owned, Led, Spearheaded, Directed, Headed) only\n"
+        "    where the entry's background states individual ownership or leadership;\n"
+        "    otherwise Built, Developed, Engineered, Co-led. A background scope fact\n"
+        "    (team size, user base, caseload) is rule 4's SITUATION and goes early.\n"
+        "    Keep the metrics whose CATEGORY this listing values\n"
+        f"    (scale, cost, reliability, adoption).{ownership_figure}\n"
         + listing_language_rule
-        + rewrite_scope_note +
-        "</output_format>"
+        + rewrite_scope_note
+        + directive_check
+        + "</output_format>"
     )
 
 
@@ -3515,6 +3361,14 @@ def parse_structured_response(
     weak_bullets = _parse_index_map("weak_bullets")
     bullet_order = _parse_index_map("bullet_order")
 
+    featured: list[str] = []
+    featured_raw = payload.get("featured")
+    if isinstance(featured_raw, list):
+        for item in featured_raw:
+            resolved = _resolve_entry_id(item)
+            if resolved is not None and resolved not in featured:
+                featured.append(resolved)
+
     header_tech: dict[str, list[str]] = {}
     header_tech_raw = payload.get("header_tech")
     if isinstance(header_tech_raw, dict):
@@ -3537,6 +3391,7 @@ def parse_structured_response(
         weak_bullets=weak_bullets,
         bullet_order=bullet_order,
         header_tech=header_tech,
+        featured=featured,
     )
 
 
@@ -7829,11 +7684,18 @@ def render_structured_resume(
     template_order = [entry.entry_id for entry in catalog.entries]
     known_ids = set(template_order)
 
+    # Featured entries lead the ranking (stable sort keeps their relative
+    # order) so the budget loop places them before anything it could run out
+    # of room for.
+    featured_ids = {eid for eid in selection.featured if eid in known_ids}
     ranked_entries = sorted(
         catalog.entries,
-        key=lambda e: _rank_index(e.entry_id, selection.ranking, template_order),
+        key=lambda e: (
+            e.entry_id not in featured_ids,
+            _rank_index(e.entry_id, selection.ranking, template_order),
+        ),
     )
-    excluded_ids = {eid for eid in selection.exclusions if eid in known_ids}
+    excluded_ids = {eid for eid in selection.exclusions if eid in known_ids} - featured_ids
     ignored_exclusions: list[str] = []
 
     # Domain-fit gate: a specialist-tagged entry only earns ranking-eligibility
@@ -7859,6 +7721,7 @@ def render_structured_resume(
     # owner never configured. Reported through the same domain_gated_entries
     # field — both sources get the identical capacity-rollback safety net.
     domain_gated_ids |= {eid for eid in llm_domain_gated if eid in known_ids}
+    domain_gated_ids -= featured_ids
     excluded_ids |= domain_gated_ids
 
     # Bullet budget: entries by relevance until the minimum is reached (or all
@@ -9345,11 +9208,21 @@ def build_metric_injection_items(
     return items, id_map
 
 
-def metric_injection_prompt(job_title: str, items: list[dict]) -> str:
+def metric_injection_prompt(job_title: str, items: list[dict], user_directive: str = "") -> str:
+    # The build's (...) directive reaches this pass too: without it, "no
+    # made-up numbers" or "keep bullets short" was honoured by the main rewrite
+    # and then undone here, one invented closing clause per entry.
+    directive_section = _build_user_request_block(user_directive, "the JSON shape above")
+    if directive_section:
+        directive_section += (
+            "Omit every item whose added figure would break <user_request>, and\n"
+            "return {} if it rules out added figures altogether.\n"
+        )
     return (
         METRIC_INJECTION_PROMPT_HEADER
         + f"Target role: {job_title}\n\n"
         + json.dumps(items, ensure_ascii=False, indent=1)
+        + ("\n" + directive_section if directive_section else "")
     )
 
 

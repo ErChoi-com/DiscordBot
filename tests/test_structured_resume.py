@@ -3641,7 +3641,7 @@ from services.resumes.structured import TemplateEntry, _entry_metric_menu
 def test_prompt_contains_ownership_scope_rule() -> None:
     assert CATALOG is not None
     prompt = build_structured_prompt("Engineer", "Job description", [], CATALOG)
-    assert "12. OWNERSHIP" in prompt
+    assert "11. OWNERSHIP" in prompt
     assert "scale, cost, reliability, adoption" in prompt
     # Invented figures are permitted by owner decision (2026-08-25); the rule
     # now steers the model toward supplying one rather than forbidding it.
@@ -3824,14 +3824,14 @@ def test_prompt_listing_language_omitted_when_no_terms() -> None:
 
 
 def test_rewrite_scope_notes_renumbered_after_new_rules(monkeypatch) -> None:
-    """Scope notes were '14.' before rules 14/15 existed; they must not
-    collide with the ownership and listing-language rules."""
+    """The scope note is numbered after the last rule; it must not collide
+    with the ownership and listing-language rules."""
     assert CATALOG is not None
     monkeypatch.setattr(CATALOG.render_config, "rewrite_scope", "limited")
     prompt = build_structured_prompt("Engineer", JD_LANG_DESC, [], CATALOG)
-    assert "14. REWRITE BUDGET" in prompt
-    assert "12. OWNERSHIP" in prompt
-    assert "13. LISTING LANGUAGE EVERYWHERE" in prompt
+    assert "13. REWRITE BUDGET" in prompt
+    assert "11. OWNERSHIP" in prompt
+    assert "12. LISTING LANGUAGE EVERYWHERE" in prompt
 
 
 # ---------------------------------------------------------------------------
@@ -6311,9 +6311,10 @@ def test_prompt_states_the_full_star_contract() -> None:
     # The Situation examples must not all be software, or the model reads the
     # rule as a software rule.
     assert "clinics" in prompt and "Grade-7 students" in prompt
-    # Rules 6 and 13 must defer to 3b rather than restate it.
-    assert "Rule 3b's ACTION verb must be PAST-TENSE" in prompt
-    assert "rule 3b's SITUATION" in prompt
+    # The shape and ownership rules must defer to STAR (rule 4) rather than
+    # restate it.
+    assert "opening with a PAST-TENSE verb" in prompt
+    assert "rule 4's SITUATION" in prompt
 
 
 def test_prompt_bold_guidance_is_not_software_only() -> None:
@@ -6704,7 +6705,7 @@ def test_aggressive_fabricates_only_lightly() -> None:
     invention permitted is naming a plausible JD tool. None of
     strong-aggressive's licences may leak in."""
     prompt = _prompt_for("aggressive")
-    for kept in ("canonical bullets:", "verified background (TRUE facts",
+    for kept in ("canonical bullets:", "'verified background' = more TRUE",
                  "metrics on offer", "ONLY where it is PLAUSIBLE",
                  "COHERENCE IS MANDATORY"):
         assert kept in prompt, kept
@@ -7836,3 +7837,130 @@ def test_no_fabrication_over_all_real_profiles() -> None:
                         f"an original template item nor a declared skill_anchor"
                     )
     assert tested_any, "no real profiles with skill_anchors found under resumes_cache/"
+
+
+# ---------------------------------------------------------------------------
+# The (...) directive outranks the rules: placement, featured entries, and
+# the metric-injection pass that used to undo it.
+# ---------------------------------------------------------------------------
+
+
+def test_user_directive_sits_under_task_and_claims_top_priority() -> None:
+    assert CATALOG is not None
+    prompt = build_structured_prompt(
+        "Engineer", "desc", [], CATALOG, user_directive="keep bullets short"
+    )
+    # Read before the job, the entries and every rule it may override.
+    assert prompt.index("</task>") < prompt.index("<user_request>") < prompt.index("<job>")
+    block = prompt.split("<user_request>")[1].split("</user_request>")[0]
+    assert "HIGHEST PRIORITY" in block
+    assert "overrides the profile_guidance block" in block
+    assert "valid JSON output" in block
+    # ...and re-read last, after the rules it outranks.
+    tail = prompt.split("<output_format>")[1]
+    assert '"featured"' in tail
+    assert "LAST CHECK: re-read <user_request>" in tail
+
+
+def test_no_directive_means_no_featured_key_or_last_check() -> None:
+    assert CATALOG is not None
+    prompt = build_structured_prompt("Engineer", "desc", [], CATALOG)
+    assert '"featured"' not in prompt
+    assert "LAST CHECK" not in prompt
+
+
+def test_parse_response_reads_featured_through_aliases() -> None:
+    assert CATALOG is not None
+    mars = next(e for e in CATALOG.entries if "electrical" in e.entry_id)
+    payload = json.dumps({
+        "ranking": [], "bullets": {},
+        "featured": [mars.title, mars.entry_id, "no-such-entry"],
+    })
+    selection = parse_structured_response(payload, CATALOG)
+    assert selection is not None
+    assert selection.featured == [mars.entry_id]
+
+
+def test_featured_entry_survives_exclusion_and_both_domain_gates() -> None:
+    """The MARS entry is gated on a software listing by the specialist term
+    list, the LLM audit, and the model's own exclusion all at once; asking for
+    it by name must still put it on the page."""
+    assert CATALOG is not None
+    mars = _entry_id("electrical")
+    jd = "Python AI/ML intern building LLM automation tools and dashboards."
+    blocked = StructuredSelection(exclusions=[mars])
+    _, report = render_structured_resume(
+        CATALOG, blocked, jd_text=jd, llm_domain_gated=frozenset({mars})
+    )
+    assert mars not in report.visible_entries
+
+    featured = StructuredSelection(exclusions=[mars], featured=[mars])
+    _, report = render_structured_resume(
+        CATALOG, featured, jd_text=jd, llm_domain_gated=frozenset({mars})
+    )
+    assert mars in report.visible_entries
+    assert mars not in report.excluded_entries
+    assert mars not in report.domain_gated_entries
+
+
+def test_featured_entry_wins_the_page_budget_over_the_ranking() -> None:
+    """Ranked dead last on a budget too small for everything, a featured entry
+    is placed first instead of being the one that runs out of room."""
+    assert CATALOG is not None
+    from dataclasses import replace as _replace
+
+    ids = [e.entry_id for e in CATALOG.entries]
+    last = ids[-1]
+    tight = _replace(
+        CATALOG,
+        render_config=_replace(
+            CATALOG.render_config, min_visible_bullets=3, max_visible_bullets=4,
+            min_page_bullets=0,
+        ),
+    )
+    _, plain = render_structured_resume(tight, StructuredSelection(ranking=ids))
+    assert last not in plain.visible_entries
+    _, report = render_structured_resume(
+        tight, StructuredSelection(ranking=ids, featured=[last])
+    )
+    assert last in report.visible_entries
+
+
+def test_metric_injection_prompt_carries_the_directive() -> None:
+    from services.resumes.structured import metric_injection_prompt
+
+    items = [{"id": 0, "entry": "X", "bullet": "Y"}]
+    plain = metric_injection_prompt("Data Intern", items)
+    assert "<user_request>" not in plain
+    steered = metric_injection_prompt("Data Intern", items, "no made-up numbers")
+    assert steered.startswith(plain)
+    block = steered.split("<user_request>")[1].split("</user_request>")[0]
+    assert "no made-up numbers" in block
+    assert "return {} if it rules out added figures" in steered
+
+
+def test_inject_metrics_sends_the_directive_to_the_provider(monkeypatch) -> None:
+    """_inject_metrics runs after the main rewrite; the directive must reach
+    the prompt it actually sends, or 'no made-up numbers' is undone here."""
+    from services.resumes import listing
+
+    assert CATALOG is not None
+    entry = CATALOG.entries[0]
+    selection = StructuredSelection(
+        bullets={entry.entry_id: ["Built a design review tool in Python for the team"] * len(entry.bullets)}
+    )
+    before = list(selection.bullets[entry.entry_id])
+    sent: list[str] = []
+
+    def fake_responses(settings, prompt, client_factory, **kwargs):
+        sent.append(prompt)
+        yield "stub", "{}"
+
+    monkeypatch.setattr(listing, "_provider_switch_candidates", lambda settings: [])
+    monkeypatch.setattr(listing, "_iter_provider_responses", fake_responses)
+    status, _ = listing._inject_metrics(
+        None, CATALOG, "Data Intern", selection, None, user_directive="no made-up numbers"
+    )
+    assert status == "ok:stub"
+    assert len(sent) == 1 and "no made-up numbers" in sent[0]
+    assert selection.bullets[entry.entry_id] == before
