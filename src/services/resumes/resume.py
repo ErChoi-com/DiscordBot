@@ -26,8 +26,8 @@ EXAMPLE_PROFILE_KEY = "example"
 # "gemini" is a reference, not one model: it expands to GEMINI_MODEL_FAMILY
 # (configured model first), and each model gets its own rate-limit cooldown,
 # so a quota 429 on one model falls to the next Gemini model before the chain
-# leaves Google for OpenRouter/Groq.
-LLM_PROVIDER_SWITCH_ORDER = ("gemini", "openrouter", "groq")
+# leaves Google for NVIDIA NIM, OpenRouter, the DeepSeek web chat, then Groq.
+LLM_PROVIDER_SWITCH_ORDER = ("gemini", "nvidia", "openrouter", "deepseek-web", "groq")
 # Probed on the free-tier key 2026-09-17. The tested model leads; the newer
 # flashes are overflow capacity, then the older flash, then the lites.
 # gemini-2.5-flash-lite and gemini-2.5-pro now 404 for new users; the pro
@@ -43,7 +43,6 @@ GEMINI_MODEL_FAMILY = (
 # Call sites that want the cheap model first sort on this slot name.
 GEMINI_LITE_SLOT = ("gemini-flash", "gemini-3.1-flash-lite")
 MAX_PROFILE_NAME_PART_LEN = 80
-MAX_PROFILE_ID_PART_LEN = 80
 
 
 def _bounded_env_int(name: str, default: int, *, minimum: int, maximum: int) -> int:
@@ -134,10 +133,26 @@ PROVIDER_CAPABILITIES: dict[str, LLMProviderCapabilities] = {
 		max_prompt_chars=120_000,
 		request_timeout_seconds=45,
 	),
+	# DeepSeek web chat (chat.deepseek.com): 128 k token context, so 120 000
+	# chars as for OpenRouter. The timeout bounds the whole reply -- session,
+	# PoW, stream and any continue rounds -- and allows for queueing behind
+	# the one-in-flight pacing in deepseek_web.RateGovernor.
+	"deepseek-web": LLMProviderCapabilities(
+		supports_context_cache=False,
+		max_prompt_chars=120_000,
+		request_timeout_seconds=180,
+	),
 	"groq": LLMProviderCapabilities(
 		supports_context_cache=False,
 		max_prompt_chars=24_000,
 		request_timeout_seconds=30,
+	),
+	# NVIDIA NIM free tier queues every request: a one-line prompt took
+	# 30-100s on kimi-k3/glm-5.3/deepseek-v4.1-flash (probed 2026-10-13).
+	"nvidia": LLMProviderCapabilities(
+		supports_context_cache=False,
+		max_prompt_chars=120_000,
+		request_timeout_seconds=240,
 	),
 }
 
@@ -321,40 +336,9 @@ def _sanitize_profile_key_component(value: str | None) -> str:
 	return sanitized[:MAX_PROFILE_NAME_PART_LEN]
 
 
-def _sanitize_profile_id_component(value: int | str) -> str:
-	text = str(value).strip()
-	if not text:
-		return "0"
-	sanitized = PROFILE_KEY_SANITIZE_PATTERN.sub("-", text).strip("-._")
-	if not sanitized:
-		return "0"
-	return sanitized[:MAX_PROFILE_ID_PART_LEN]
-
-
 def discord_profile_key(user_id: int | str, username: str | None) -> str:
 	name_part = _sanitize_profile_key_component(username).lower()
 	return name_part
-
-
-def _legacy_name_from_id_suffixed_key(key: str, user_id: int | str) -> str | None:
-	id_suffix = f"-{_sanitize_profile_id_component(user_id)}"
-	if not key.endswith(id_suffix):
-		return None
-	base = key[: -len(id_suffix)].strip("-._")
-	if not base:
-		return None
-	return _sanitize_profile_key_component(base).lower()
-
-
-def _existing_profile_dirs_for_id(user_id: int | str, cache_root: Path) -> list[Path]:
-	if not cache_root.exists() or not cache_root.is_dir():
-		return []
-	id_suffix = f"-{_sanitize_profile_id_component(user_id)}"
-	return [
-		path
-		for path in sorted(cache_root.iterdir())
-		if path.is_dir() and path.name.endswith(id_suffix)
-	]
 
 
 def resolve_discord_profile_key(
@@ -562,6 +546,13 @@ def extract_template_requirements(template_text: str) -> list[str]:
 	return sorted(dict.fromkeys(required))
 
 
+def _timeout_text(value: str | bytes | None) -> str:
+	"""A TimeoutExpired's captured output as str: it is bytes even under text=True."""
+	if isinstance(value, bytes):
+		return value.decode("utf-8", "replace")
+	return value or ""
+
+
 def _run_command(command: list[str]) -> subprocess.CompletedProcess[str]:
 	try:
 		return subprocess.run(
@@ -579,8 +570,8 @@ def _run_command(command: list[str]) -> subprocess.CompletedProcess[str]:
 		return subprocess.CompletedProcess(
 			command,
 			124,
-			exc.stdout or "",
-			exc.stderr or f"Command timed out after {exc.timeout} seconds.",
+			_timeout_text(exc.stdout),
+			_timeout_text(exc.stderr) or f"Command timed out after {exc.timeout} seconds.",
 		)
 	except OSError as exc:
 		return subprocess.CompletedProcess(command, 1, "", str(exc))
@@ -785,7 +776,13 @@ def _normalize_escaped_latex_document(latex_document: str) -> str:
 	normalized = re.sub(r"\\\\(?=[A-Za-z@])", marker, normalized)
 
 	# Decode JSON-style escaped control characters.
-	normalized = normalized.replace("\\r\\n", "\n").replace("\\n", "\n").replace("\\t", "\t")
+	if looks_fully_escaped:
+		normalized = normalized.replace("\\r\\n", "\n").replace("\\n", "\n").replace("\\t", "\t")
+	else:
+		# A mixed payload still has real commands (\textbf, \noindent): decode
+		# only escapes not followed by a letter, as the detection above counts.
+		normalized = re.sub(r"\\r\\n(?![A-Za-z@])|\\n(?![A-Za-z@])", "\n", normalized)
+		normalized = re.sub(r"\\t(?![A-Za-z@])", "\t", normalized)
 
 	# Collapse remaining double backslashes (line breaks, escaped literals).
 	normalized = normalized.replace("\\\\", "\\")
@@ -1717,6 +1714,105 @@ def _strip_font_packages_for_failed_font(
 	return updated, [f"dropped unavailable font packages: {removed_label}"]
 
 
+PDFMAPFILE_PATTERN = re.compile(r"\\pdfmapfile\s*\{\s*[+=]?\s*([^}\s]+)\s*\}")
+#: font file -> installed map that declares it (None: looked, no map).
+_FONT_MAP_LOOKUPS: dict[str, str | None] = {}
+#: font-package match key -> map file, learned from a compile that needed it,
+#: so later compiles of the same template load it up front instead of paying
+#: for a failed attempt (MiKTeX tries to build PK bitmaps first, ~3 s) again.
+_LEARNED_FONT_MAPS: dict[str, str] = {}
+
+
+def _installed_map_for_font(font_file: str) -> str | None:
+	"""The name of an installed ``.map`` file that declares ``font_file``.
+
+	A font package can be installed complete -- metrics, Type 1 outlines and a
+	map file -- while its map was never registered with pdfTeX (MiKTeX only
+	merges maps listed in its updmap config, and a package installed on demand
+	is not always added).  pdfTeX then cannot find the outlines, falls back to
+	building a PK bitmap, and fails.  The map sits next to the metrics in the
+	TeX Directory Structure: fonts/tfm/<supplier>/<typeface>/ pairs with
+	fonts/map/{dvips,pdftex}/<typeface>/.
+	"""
+	if font_file in _FONT_MAP_LOOKUPS:
+		return _FONT_MAP_LOOKUPS[font_file]
+	found: str | None = None
+	kpsewhich = _find_latex_executable("kpsewhich")
+	if kpsewhich:
+		result = _run_command([kpsewhich, f"{font_file}.tfm"])
+		lines = (result.stdout or "").strip().splitlines() if result.returncode == 0 else []
+		tfm = Path(lines[0].strip()) if lines else None
+		parts = [part.lower() for part in tfm.parts] if tfm else []
+		if tfm and "tfm" in parts:
+			at = len(parts) - 1 - parts[::-1].index("tfm")
+			fonts_root = Path(*tfm.parts[:at])
+			typeface = tfm.parent.name
+			for map_path in sorted(fonts_root.glob(f"map/*/{typeface}/*.map")):
+				try:
+					text = map_path.read_text(encoding="utf-8", errors="replace")
+				except OSError:
+					continue
+				if re.search(rf"^{re.escape(font_file)}\s", text, re.MULTILINE):
+					found = map_path.name
+					break
+	_FONT_MAP_LOOKUPS[font_file] = found
+	return found
+
+
+def _insert_font_maps(latex_document: str, map_files: list[str]) -> str:
+	"""Prepend ``\\pdfmapfile{+map}`` lines, guarded so a non-pdfTeX engine
+	reads them as nothing."""
+	lines = "".join(f"\\ifdefined\\pdfmapfile\\pdfmapfile{{+{name}}}\\fi\n" for name in map_files)
+	return lines + latex_document
+
+
+def _register_installed_font_maps(
+	latex_document: str,
+	stdout_text: str,
+	stderr_text: str,
+) -> tuple[str, list[str]]:
+	"""Load the installed-but-unregistered map for each font the engine could
+	not find, keeping the author's typeface.
+
+	Preferred over `_strip_font_packages_for_failed_font`: dropping the package
+	falls back to OT1 Computer Modern, where a text ``|`` prints as an em dash,
+	``\\$`` comes from a bitmap TS1 font, and the template's measured spacing no
+	longer matches its typeface.  A map already loaded is never added twice, so a
+	font that still fails after its map is in place falls through to the strip.
+	"""
+	combined = "\n".join(part for part in (stderr_text, stdout_text) if part)
+	loaded = {name.lower() for name in PDFMAPFILE_PATTERN.findall(latex_document)}
+	declared = _declared_usepackage_names(latex_document)
+	maps: list[str] = []
+	for match in LATEX_FONT_FILE_PATTERN.finditer(combined):
+		font_file = match.group(1).strip()
+		map_name = _installed_map_for_font(font_file)
+		if not map_name or map_name.lower() in loaded or map_name in maps:
+			continue
+		maps.append(map_name)
+		key = _font_match_key(re.split(r"[-_.]", font_file)[0])
+		if len(key) >= 4 and any(key in _font_match_key(name) for name in declared):
+			_LEARNED_FONT_MAPS[key] = map_name
+	if not maps:
+		return latex_document, []
+	return _insert_font_maps(latex_document, maps), [f"loaded installed font maps: {', '.join(maps)}"]
+
+
+def _apply_learned_font_maps(latex_document: str) -> str:
+	"""Up-front load of every map an earlier compile showed this document's font
+	packages need (see `_register_installed_font_maps`)."""
+	if not _LEARNED_FONT_MAPS:
+		return latex_document
+	loaded = {name.lower() for name in PDFMAPFILE_PATTERN.findall(latex_document)}
+	declared = [_font_match_key(name) for name in _declared_usepackage_names(latex_document)]
+	maps = [
+		# A snapshot: another compile thread may be learning a map right now.
+		map_name for key, map_name in list(_LEARNED_FONT_MAPS.items())
+		if map_name.lower() not in loaded and any(key in name for name in declared)
+	]
+	return _insert_font_maps(latex_document, list(dict.fromkeys(maps))) if maps else latex_document
+
+
 FONTENC_T1_PATTERN = re.compile(r"^[^%\n]*\\usepackage\s*\[[^\]]*\bT1\b[^\]]*\]\s*\{fontenc\}", re.MULTILINE)
 LMODERN_PATTERN = re.compile(r"^[^%\n]*\\usepackage(?:\s*\[[^\]]*\])?\s*\{lmodern\}", re.MULTILINE)
 
@@ -1777,6 +1873,31 @@ def _ensure_type1_fallback_font(latex_document: str) -> tuple[str, list[str]]:
 	if updated == latex_document:
 		return latex_document, []
 	return updated, ["loaded lmodern so T1 text renders as Type 1 instead of bitmaps"]
+
+
+FONTENC_ANY_PATTERN = re.compile(r"^[^%\n]*\\usepackage\s*(?:\[[^\]]*\])?\s*\{fontenc\}", re.MULTILINE)
+DOCUMENTCLASS_LINE_PATTERN = re.compile(r"^[^%\n]*\\documentclass\b[^\n]*\n", re.MULTILINE)
+
+
+def _ensure_t1_default_font(latex_document: str) -> tuple[str, list[str]]:
+	"""After a font package is dropped, fall back to T1 Latin Modern rather
+	than the engine's OT1 Computer Modern.
+
+	OT1 has no bar or dollar of its own: a text ``|`` (the usual contact-line
+	separator) prints as an em dash, and ``\\$`` is drawn from a TS1 bitmap
+	(Type 3) font.  T1 Latin Modern has both as Type 1 glyphs and otherwise looks
+	the same.  A document that already chose an encoding is left alone.
+	"""
+	if FONTENC_ANY_PATTERN.search(latex_document):
+		return latex_document, []
+	match = DOCUMENTCLASS_LINE_PATTERN.search(latex_document)
+	if match is None:
+		return latex_document, []
+	insertion = "\\usepackage[T1]{fontenc}\n" + (
+		"" if LMODERN_PATTERN.search(latex_document) else "\\usepackage{lmodern}\n"
+	)
+	updated = latex_document[: match.end()] + insertion + latex_document[match.end():]
+	return updated, ["fell back to T1 Latin Modern"]
 
 
 def _apply_targeted_latex_auto_fix(
@@ -1854,11 +1975,15 @@ def _apply_targeted_latex_auto_fix(
 		return updated, [f"stripped missing style packages: {removed_label}"]
 
 	if failure_kind == "font-unavailable":
+		updated, repairs = _register_installed_font_maps(latex_document, stdout_text, stderr_text)
+		if repairs:
+			return updated, repairs
 		updated, repairs = _strip_font_packages_for_failed_font(
 			latex_document, stdout_text, stderr_text
 		)
 		if repairs:
-			return updated, repairs
+			updated, encoding_repairs = _ensure_t1_default_font(updated)
+			return updated, repairs + encoding_repairs
 		return _apply_general_latex_repairs(latex_document)
 
 	if failure_kind == "generic-latex-error":
@@ -2055,6 +2180,8 @@ def compile_latex_to_pdf(
 		repair_attempts = 0
 		deadline = time.monotonic() + LATEX_TOTAL_TIMEOUT_SECONDS
 		stop_all_engines = False
+		salvage_fallback: tuple[str, bytes, int | None, object, list[str]] | None = None
+		repairs_before_salvage: list[str] = []
 		bounded_retries = max(0, min(max_auto_fix_retries, 4))
 		for engine_name, engine_path in engines:
 			if time.monotonic() >= deadline:
@@ -2064,6 +2191,7 @@ def compile_latex_to_pdf(
 			engine_tex, removed_engine_tokens = _sanitize_engine_specific_latex(sanitized_tex, engine_name)
 			if engine_name == "pdflatex":
 				engine_tex = _ensure_interword_spaces(engine_tex)
+				engine_tex = _apply_learned_font_maps(engine_tex)
 			if removed_engine_tokens:
 				removed_label = ", ".join(sorted(set(removed_engine_tokens)))
 				attempt_logs.append(
@@ -2092,8 +2220,8 @@ def compile_latex_to_pdf(
 				try:
 					result = runner(command, workdir)
 				except subprocess.TimeoutExpired as exc:
-					stderr_text = exc.stderr or f"{engine_name} timed out after {exc.timeout} seconds."
-					stdout_text = exc.stdout or ""
+					stderr_text = _timeout_text(exc.stderr) or f"{engine_name} timed out after {exc.timeout} seconds."
+					stdout_text = _timeout_text(exc.stdout)
 					attempt_logs.append(f"[{attempt_tag}]\n{stdout_text}\n{stderr_text}".strip())
 					last_excerpt = (stderr_text or stdout_text)[-1500:] if (stderr_text or stdout_text) else None
 					stop_all_engines = True
@@ -2122,14 +2250,14 @@ def compile_latex_to_pdf(
 					try:
 						second_pass = runner(command, workdir)
 					except subprocess.TimeoutExpired as exc:
-						stderr_text_2 = exc.stderr or f"{engine_name} second pass timed out after {exc.timeout} seconds."
-						stdout_text_2 = exc.stdout or ""
-						attempt_logs.append(f"[{attempt_tag}:pass2]\\n{stdout_text_2}\\n{stderr_text_2}".strip())
+						stderr_text_2 = _timeout_text(exc.stderr) or f"{engine_name} second pass timed out after {exc.timeout} seconds."
+						stdout_text_2 = _timeout_text(exc.stdout)
+						attempt_logs.append(f"[{attempt_tag}:pass2]\n{stdout_text_2}\n{stderr_text_2}".strip())
 						last_excerpt = (stderr_text_2 or stdout_text_2)[-1500:] if (stderr_text_2 or stdout_text_2) else None
 						stop_all_engines = True
 						break
 					except OSError as exc:
-						attempt_logs.append(f"[{attempt_tag}:pass2]\\n{exc}".strip())
+						attempt_logs.append(f"[{attempt_tag}:pass2]\n{exc}".strip())
 						last_excerpt = str(exc)[-1500:]
 						break
 
@@ -2220,6 +2348,7 @@ def compile_latex_to_pdf(
 						salvaged_tex, lmodern_repairs = _ensure_type1_fallback_font(salvaged_tex)
 						salvage_repairs = list(salvage_repairs) + lmodern_repairs
 						if salvage_repairs and salvaged_tex != engine_tex:
+							repairs_before_salvage = list(repairs_applied)
 							unreadable_fallback = (
 								pdf_bytes, page_count, ats_audit, list(salvage_repairs)
 							)
@@ -2279,8 +2408,27 @@ def compile_latex_to_pdf(
 				)
 				engine_tex = fixed_tex
 
+			if unreadable_fallback is not None and salvage_fallback is None:
+				# The salvage recompile failed; keep the render before it in case no later engine compiles.
+				salvage_fallback = (engine_name, *unreadable_fallback[:3], repairs_before_salvage)
+
 			if stop_all_engines:
 				break
+
+		if salvage_fallback is not None:
+			# Every engine failed after a salvage, but one engine's render before
+			# it compiled: a resume in bitmap fonts beats no resume at all.
+			fb_engine, fb_bytes, fb_pages, fb_audit, fb_repairs = salvage_fallback
+			attempt_logs.append(f"[{fb_engine}:ats] font-package salvage did not compile; keeping the original render")
+			_write_compile_log(resolved_log_path, "\n\n".join(attempt_logs), "")
+			return LatexCompileResult(
+				status="ok", message=f"Compiled LaTeX resume to PDF using {fb_engine}.",
+				pdf_bytes=fb_bytes, pdf_name=f"{pdf_stem}.pdf", log_path=resolved_log_path,
+				repairs_applied=fb_repairs, repair_attempts=repair_attempts, lint_findings=lint_findings,
+				page_count=fb_pages, ats_status=getattr(fb_audit, "status", "unknown"),
+				ats_findings=list(getattr(fb_audit, "findings", []) or []),
+				ats_degradations=list(getattr(fb_audit, "degradations", []) or []),
+			)
 
 		_write_compile_log(resolved_log_path, "\n\n".join(attempt_logs), "")
 		failure_message = "LaTeX compilation failed across all available engines."
@@ -2327,8 +2475,8 @@ def _run_latex_command(command: list[str], cwd: Path) -> subprocess.CompletedPro
 		return subprocess.CompletedProcess(
 			command,
 			124,
-			exc.stdout or "",
-			exc.stderr or f"LaTeX compile timed out after {exc.timeout} seconds.",
+			_timeout_text(exc.stdout),
+			_timeout_text(exc.stderr) or f"LaTeX compile timed out after {exc.timeout} seconds.",
 		)
 	except OSError as exc:
 		return subprocess.CompletedProcess(command, 1, "", str(exc))

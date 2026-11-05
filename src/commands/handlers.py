@@ -21,10 +21,12 @@ from services import scheduler_labels
 from services.resumes.configkey import GeminiSettings, load_gemini_settings
 from services.resumes.cache import ResumeExplicitCacheManager, ResumeExplicitCacheStatus
 from services.resumes.cover import generate_cover_letter
+from services.resumes.deepseek_web import MODEL_LABEL as DEEPSEEK_WEB_MODEL_LABEL
 from services.resumes.listing import (
     JobContext,
     condense_latex_if_overflowing,
     extract_job_context_from_message,
+    fit_structured_to_pages,
     generate_resume_rewrite,
     repair_latex_until_compiles,
 )
@@ -1119,6 +1121,10 @@ class CommandRouter:
         source_names = ", ".join(path.name for path in cache_status.source_files) or "none"
         if used_provider == "openrouter":
             model_label = settings.openrouter_model
+        elif used_provider == "nvidia":
+            model_label = settings.nvidia_model
+        elif used_provider == "deepseek-web":
+            model_label = DEEPSEEK_WEB_MODEL_LABEL
         elif used_provider == "groq":
             model_label = settings.groq_model
         else:
@@ -1320,6 +1326,17 @@ class CommandRouter:
         compile_log_dir = self.config.resume_cache_dir / "compile_logs"
         template_log_path = compile_log_dir / f"{profile_dir.name}.log"
 
+        # Before the cache: creating a Gemini context cache is billed, and a
+        # member without quota must not spend it on a request that stops here.
+        allowance = self._member_allowance(message)
+        if allowance.blocked:
+            await message.channel.send(
+                f"Resume generation is not available on your quota. "
+                f"Ask the server owner for a share: `{CMD_QUOTA} user @you 0.5`.",
+                **reply_send_kwargs,
+            )
+            return True
+
         # Use a user-specific ResumeExplicitCacheManager for this request
         user_resume_cache_manager = ResumeExplicitCacheManager(
             profiles_dir=profile_dir,
@@ -1347,15 +1364,6 @@ class CommandRouter:
                 status="skipped",
                 message="Gemini cache skipped: no Gemini API key configured.",
             )
-
-        allowance = self._member_allowance(message)
-        if allowance.blocked:
-            await message.channel.send(
-                f"Resume generation is not available on your quota. "
-                f"Ask the server owner for a share: `{CMD_QUOTA} user @you 0.5`.",
-                **reply_send_kwargs,
-            )
-            return True
 
         rewrite_result = await self._run_interactive(
             generate_resume_rewrite,
@@ -1425,6 +1433,25 @@ class CommandRouter:
         # the least-relevant bullets; the original PDF is kept unless the
         # condensed one compiles with fewer pages.
         llm_condense_provider: str | None = None
+        refit_bullets_shed = 0
+        if compile_result.status == "ok" and rewrite_result.refit is not None:
+            # Structured builds are fitted by re-rendering (no LLM) in both
+            # directions: an overflowing page sheds its lowest-ranked bullets,
+            # and a page short of its template's text area (fill_targets)
+            # gets bullets back, then is spread. The
+            # condense pass below then only runs if that could not fit.
+            refit_latex, compile_result, refit_bullets_shed = await self._run_interactive(
+                fit_structured_to_pages,
+                rewrite_result.latex_document,
+                compile_result,
+                self.config.resume_max_pages,
+                rewrite_result.refit,
+                _recompile,
+                label=scheduler_labels.RESUME_CONDENSE_LATEX,
+            )
+            # Unconditional: a spread-only fit (no bullets moved) still changed
+            # the document that compile_result now holds the PDF of.
+            rewrite_result.latex_document = refit_latex
         if compile_result.status == "ok":
             condensed_latex, compile_result, llm_condense_provider = await self._run_interactive(
                 condense_latex_if_overflowing,
@@ -1456,6 +1483,10 @@ class CommandRouter:
                 used_provider = rewrite_result.used_provider or "gemini"
                 if used_provider == "openrouter":
                     used_model = settings.openrouter_model
+                elif used_provider == "nvidia":
+                    used_model = settings.nvidia_model
+                elif used_provider == "deepseek-web":
+                    used_model = DEEPSEEK_WEB_MODEL_LABEL
                 elif used_provider == "groq":
                     used_model = settings.groq_model
                 else:
@@ -1480,6 +1511,13 @@ class CommandRouter:
                 content = f"{content} Auto-fixed LaTeX: {repair_note}."
             if llm_repair_provider:
                 content = f"{content} LLM-repaired a compile error via `{llm_repair_provider}`."
+            if refit_bullets_shed > 0:
+                content = (
+                    f"{content} Dropped {refit_bullets_shed} lowest-ranked bullet(s) to fit "
+                    f"{self.config.resume_max_pages} page(s)."
+                )
+            elif refit_bullets_shed < 0:
+                content = f"{content} Added {-refit_bullets_shed} bullet(s) to fill the page."
             if llm_condense_provider:
                 content = (
                     f"{content} LLM-condensed to fit {self.config.resume_max_pages} page(s) "
@@ -1650,12 +1688,19 @@ class CommandRouter:
                 return True
 
             profile_key = discord_profile_key(target_user_id, target_profile_name)
-            profile_dir = await self._run_interactive(
-                ensure_profile_cache,
-                profile_key,
-                cache_root,
-                label=scheduler_labels.RESUME_ENSURE_PROFILE_CACHE,
-            )
+            try:
+                profile_dir = await self._run_interactive(
+                    ensure_profile_cache,
+                    profile_key,
+                    cache_root,
+                    label=scheduler_labels.RESUME_ENSURE_PROFILE_CACHE,
+                )
+            except FileNotFoundError as exc:
+                await message.channel.send(
+                    f"Resume cache setup failed: {exc}",
+                    **quiet_reply_kwargs(message),
+                )
+                return True
             try:
                 profile_key = resolve_discord_profile_key(
                     target_user_id,
@@ -1722,8 +1767,9 @@ class CommandRouter:
     @command_handler(CMD_CLEAR_REDDIT_SEEN, CMD_RESET_REDDIT_SEEN, normalize=True)
     async def handle_clear_reddit_seen(self, message: discord.Message) -> bool:
 
-        state_file = self.config.base_dir / f".reddit_seen_{message.channel.id}.json"
-        state_file.write_text(json.dumps({"seen_ids": []}, ensure_ascii=True), encoding="utf-8")
+        from services.reddit_service import clear_channel_seen_files
+
+        clear_channel_seen_files(self.config.base_dir, message.channel.id)
         await message.channel.send("Cleared reddit seen list for this channel.")
         return True
 
@@ -1806,7 +1852,7 @@ class CommandRouter:
                 enrich_candidates=allowance.scale(job_match.ENRICH_CANDIDATES, minimum=2),
                 role_filters=job_settings["role_filters"],
                 exclusion_terms=job_settings["exclusion_terms"],
-                allow_north_america=bool(job_settings.get("allow_north_america", False)),
+                location=str(job_settings.get("location") or ""),
                 neural_dim=neural_dim,
                 label=scheduler_labels.BEST_JOBS_RANK,
             )
@@ -1929,8 +1975,12 @@ class CommandRouter:
         # The child's output used to go to DEVNULL, so the one process that
         # knew why a restart failed wrote its reason nowhere -- and this process
         # is about to be killed by it, taking the question with it.
+        # .restart.log keeps the launcher's own lines; the bot's output goes to
+        # the console log run.bat writes, so there is one place to read it
+        # however the bot was started.
+        bot_log = self.config.base_dir / "logs" / "bot_console.log"
         ok, detail = platform_support.spawn_detached(
-            [sys.executable, str(run_py), "--forcerun"],
+            [sys.executable, str(run_py), "--forcerun", "--log", str(bot_log)],
             cwd=self.config.base_dir,
             log_path=self.config.base_dir / ".restart.log",
         )
@@ -2074,7 +2124,7 @@ class CommandRouter:
         hours_old = max(1, int(settings.get("hours_old") or 72))
         radius_miles = max(0, int(settings.get("radius_miles") or 25))
         country_indeed = str(settings.get("country_indeed") or "AUTO")
-        allow_na = bool(settings.get("allow_north_america", False))
+        allow_repeats = job_service.repeats_allowed(settings)
         try:
             sem_threshold = float(settings.get("semantic_threshold") or DEFAULT_SEMANTIC_THRESHOLD)
         except (TypeError, ValueError):
@@ -2098,7 +2148,7 @@ class CommandRouter:
             radius_miles,
             country_indeed,
             "command:jobtest",
-            allow_na,
+            allow_repeats=allow_repeats,
             label=scheduler_labels.JOB_PIPELINE_TEST_SCRAPE,
         )
         t_scrape = _time.perf_counter()
@@ -2151,12 +2201,12 @@ class CommandRouter:
 
         # Layer 2: FIFO title-signature dedup — read-only check against listing files
         listing_file = self.watcher_manager._attached_listing_file(message.channel.id, "job")
-        months_threshold = self.watcher_manager.dedup_months_threshold()
         count_fifo_dedup = 0
         after_fifo_dedup: list[dict[str, Any]] = []
         for item in after_url_dedup:
             formatted = self.watcher_manager.format_job_watcher_message(item)
-            if job_service.is_message_duplicate(formatted, listing_file, months_threshold):
+            dedup_key, cross_key = self.watcher_manager.job_dedup_keys(item, formatted, allow_repeats=allow_repeats)
+            if job_service.is_job_message_duplicate(dedup_key, cross_key, listing_file):
                 count_fifo_dedup += 1
                 continue
             after_fifo_dedup.append(item)
@@ -2454,7 +2504,11 @@ class CommandRouter:
             )
         except Exception as exc:
             import traceback
-            await message.channel.send(f"Error loading job settings: {exc}\n```\n{traceback.format_exc()}\n```")
+            # Discord refuses a message over 2000 characters, which would hide
+            # the error behind a second one; the end of the trace is the useful part.
+            await message.channel.send(
+                f"Error loading job settings: {str(exc)[:300]}\n```\n{traceback.format_exc()[-1500:]}\n```"
+            )
         return True
 
     @command_handler(CMD_REDDIT_SETTINGS, CMD_REDDIT_SETTINGS_ALIAS, normalize=True)

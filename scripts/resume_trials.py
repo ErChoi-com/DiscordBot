@@ -21,8 +21,11 @@ Usage:
   python scripts/resume_trials.py harvest [--per-channel 300] [--workers 8]
   python scripts/resume_trials.py run <tag> [--n 14] [--seed 1] [--profiles a,b|all]
                                          [--mode plain|aggressive|strong] [--workers 2]
+                                         [--url <posting> ...]
   python scripts/resume_trials.py rerender <source_tag> <new_tag>
   python scripts/resume_trials.py report <tag> [--png] [--compare <other_tag>]
+  python scripts/resume_trials.py argcheck <tag> [--workers 3] [--score-only]
+  python scripts/resume_trials.py layout <tag> [--fill] [--limit N] [--profile p]
 """
 from __future__ import annotations
 
@@ -55,6 +58,7 @@ sys.path.insert(0, os.environ.get("RESUME_TRIALS_SRC") or str(ROOT / "src"))
 
 TRIALS = ROOT / ".resume_lab" / "trials"
 CORPUS = TRIALS / "corpus.json"
+OPUS_PIECES = ROOT / ".resume_lab" / "boilerplate" / "pieces_opus.jsonl"
 
 #: Bucket edges on scraped description length. A "thin" listing is the case
 #: where tailoring has little to work with, and it has to be sampled on purpose
@@ -241,6 +245,30 @@ def _slug(text: str) -> str:
     return re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")[:50] or "job"
 
 
+def _freeze_urls(corpus: list[dict], urls: list[str]) -> list[dict]:
+    """Scrape and freeze each URL the corpus lacks, as harvest would."""
+    from services.resumes.listing import scrape_job_posting
+
+    known = {item["posting_url"] for item in corpus}
+    added = False
+    for url in urls:
+        if url in known:
+            continue
+        s = scrape_job_posting(url, allow_browser=False)
+        if not (s.description or "").strip():
+            raise SystemExit(f"no description scraped from {url}")
+        corpus.append({"posting_url": url, "channel": "manual", "title": s.title or url,
+                       "source_message": s.title or url, "scraped_title": s.title,
+                       "company": s.company, "location": s.location,
+                       "description": s.description, "highlights": s.highlights})
+        known.add(url)
+        added = True
+        print(f"froze {url}: {len(s.description)} description chars")
+    if added:
+        _write_json(CORPUS, corpus)
+    return corpus
+
+
 def cmd_run(args) -> int:
     from config import load_config
     from services.resumes.configkey import load_gemini_settings
@@ -251,14 +279,17 @@ def cmd_run(args) -> int:
     # Record the exact render inputs (catalog, LLM selection, JD tools) of each
     # build so `rerender` can replay them through changed render code with no
     # new LLM call -- the only comparison free of provider/sampling noise.
+    # Recorded at structured_refit, the one render entry point listing calls:
+    # patching listing.render_structured_resume recorded nothing once listing
+    # stopped calling it directly, and every run since lost rerender and page fit.
     captured = threading.local()
-    real_render = listing.render_structured_resume
+    real_refit = listing.structured_refit
 
-    def recording_render(*r_args, **r_kwargs):
+    def recording_refit(*r_args, **r_kwargs):
         captured.inputs = (r_args, r_kwargs)
-        return real_render(*r_args, **r_kwargs)
+        return real_refit(*r_args, **r_kwargs)
 
-    listing.render_structured_resume = recording_render
+    listing.structured_refit = recording_refit
 
     # Context cost: every LLM call a build makes, and its prompt size.
     real_iter = listing._iter_provider_responses
@@ -281,6 +312,46 @@ def cmd_run(args) -> int:
 
     listing._audit_selection_grounding = recording_audit
 
+    # What the nomic engine decided on each build: posting pieces the
+    # boilerplate head cut, JD keyword margins, owned-skill cosines. Without
+    # this a run shows only the final page, not whether the model fed it sense.
+    import services.resumes.posting_classifier as posting_classifier
+    import services.resumes.structured as structured
+
+    def _trace(key: str, value) -> None:
+        trace = getattr(captured, "semantic", None)
+        if trace is not None:
+            trace.setdefault(key, []).append(value)
+
+    real_mask = posting_classifier._nomic_boilerplate_mask
+
+    def recording_mask(pieces, threshold, company_context_threshold=None):
+        mask = real_mask(pieces, threshold, company_context_threshold)
+        # The bullet prompt's excerpt also drops company copy; trace it apart
+        # from the boilerplate cut every other caller makes.
+        key = "boilerplate" if company_context_threshold is None else "prompt_excerpt"
+        _trace(key, {"kept": None if mask is None else sum(mask), "pieces": len(pieces),
+                     "dropped": [p for p, k in zip(pieces, mask or []) if not k]})
+        return mask
+
+    posting_classifier._nomic_boilerplate_mask = recording_mask
+    real_terms = structured.score_skill_terms
+
+    def recording_terms(terms):
+        margins = real_terms(terms)
+        _trace("skill_terms", margins and {t: round(m, 3) for t, m in margins.items()})
+        return margins
+
+    structured.score_skill_terms = recording_terms
+    real_skill_scores = structured._semantic_skill_scores
+
+    def recording_skill_scores(items, jd_text):
+        scores = real_skill_scores(items, jd_text)
+        _trace("owned_skills", scores and {t: round(s, 3) for t, s in scores.items()})
+        return scores
+
+    structured._semantic_skill_scores = recording_skill_scores
+
     corpus = json.loads(CORPUS.read_text(encoding="utf-8"))
     out = TRIALS / "runs" / args.tag
     out.mkdir(parents=True, exist_ok=True)
@@ -288,17 +359,27 @@ def cmd_run(args) -> int:
     # comparison arm replays the exact pairs instead of re-sampling.
     pinned = out / "pairs.json"
     source = TRIALS / "runs" / args.same_as / "pairs.json" if args.same_as else pinned
-    if source.exists():
+    # A pinned pair may carry its own [mode, directive] (the argcheck suite
+    # does); a plain [url, profile] pair builds with --mode/--directive.
+    if args.url:
+        # Named postings: freeze any not yet in the corpus, then build each one
+        # for every requested profile.
+        corpus = _freeze_urls(corpus, args.url)
         by_url = {c["posting_url"]: c for c in corpus}
-        pairs = [(by_url[u], p) for u, p in json.loads(source.read_text(encoding="utf-8"))]
+        profiles = distinct_profiles() if args.profiles == "all" else args.profiles.split(",")
+        pairs = [(by_url[u], p) for u in args.url for p in profiles]
+    elif source.exists():
+        by_url = {c["posting_url"]: c for c in corpus}
+        pairs = [(by_url[u], p, *rest) for u, p, *rest in json.loads(source.read_text(encoding="utf-8"))]
     else:
         profiles = distinct_profiles() if args.profiles == "all" else args.profiles.split(",")
         pairs = sample_pairs(corpus, profiles, args.n, args.seed)
-    _write_json(pinned, [(item["posting_url"], p) for item, p in pairs])
+    _write_json(pinned, [(item["posting_url"], p, *rest) for item, p, *rest in pairs])
     settings = load_gemini_settings(load_config())
 
     def build(index_pair):
-        index, (item, profile) = index_pair
+        index, (item, profile, *rest) = index_pair
+        mode, directive = rest if rest else (args.mode, args.directive)
         dest = out / f"{index:03d}-{_slug(profile)}-{_slug(item['title'])}.json"
         if dest.exists():
             return f"[{index}] skip {dest.name}"
@@ -314,6 +395,7 @@ def cmd_run(args) -> int:
         captured.pre_audit = None
         captured.prompts = []
         captured.main_sections = {}
+        captured.semantic = {}
         baseinfo = pdir / "baseinfo.txt"
         instructions = pdir / "instructions.txt"
         try:
@@ -324,20 +406,21 @@ def cmd_run(args) -> int:
                 support_paths=[instructions] if instructions.exists() else [],
                 template_path=pdir / "template.tex",
                 scraper=lambda _u, _s=scraped: _s,
-                aggressive=args.mode in ("aggressive", "strong"),
-                strong_aggressive=args.mode == "strong",
-                user_directive=args.directive)
+                aggressive=mode in ("aggressive", "strong"),
+                strong_aggressive=mode == "strong",
+                user_directive=directive)
             rec = {"status": result.status, "message": result.message,
                    "provider": result.used_provider, "latex": result.latex_document,
                    "rewritten_resume": result.rewritten_resume,
                    "llm_calls": len(captured.prompts), "prompt_chars": sum(captured.prompts),
                    "prompt_chars_max": max(captured.prompts, default=0),
-                   "main_prompt_sections": captured.main_sections}
+                   "main_prompt_sections": captured.main_sections,
+                   "semantic": captured.semantic}
         except Exception as exc:
             rec = {"status": "error", "message": repr(exc)[:500]}
-        rec.update({"index": index, "profile": profile, "title": item["title"], "directive": args.directive,
+        rec.update({"index": index, "profile": profile, "title": item["title"], "directive": directive,
                     "posting_url": item["posting_url"], "depth": _depth_bucket(item),
-                    "description_chars": len(item["description"]), "mode": args.mode,
+                    "description_chars": len(item["description"]), "mode": mode,
                     "elapsed_s": round(time.time() - started, 1)})
         if captured.inputs is not None:
             dest.with_suffix(".render.pkl").write_bytes(pickle.dumps(captured.inputs))
@@ -346,10 +429,330 @@ def cmd_run(args) -> int:
         _write_json(dest, rec)
         return f"[{index}] {rec['status']} {rec['elapsed_s']}s {profile} | {item['title'][:60]}"
 
-    print(f"{len(pairs)} pairs over {len(set(p for _, p in pairs))} profiles -> {out}")
+    print(f"{len(pairs)} pairs over {len(set(p for _, p, *_ in pairs))} profiles -> {out}")
     with ThreadPoolExecutor(args.workers) as pool:
         for line in pool.map(build, enumerate(pairs, start=1)):
             print(line)
+    return 0
+
+
+def cmd_boilerplate(args) -> int:
+    """Score every posting piece the nomic boilerplate head sees in a build.
+
+    Runs strip_listing_plumbing with the head switched off, so what is scored is
+    exactly the text that reaches retain_resume_relevant_text after the regex
+    scrubs. Writes one record per piece (full class probabilities) to
+    trials/boilerplate/<tag>.jsonl and prints how much each threshold would cut.
+    """
+    import numpy as np
+
+    import services.resumes.structured as structured
+    from services.resumes.posting_classifier import BOILERPLATE_LABEL, NOMIC_DIM, NOMIC_THRESHOLD
+    from services.resumes.posting_segments import split_description
+    from services.semantic.engine import get_semantic_engine
+    from services.semantic.prompts import TASK_CLASSIFICATION
+
+    corpus = [c for c in json.loads(CORPUS.read_text(encoding="utf-8"))
+              if (c.get("description") or "").strip() and not c.get("scrape_error")]
+    random.Random(args.seed).shuffle(corpus)
+    corpus = corpus[:args.n]
+    engine = get_semantic_engine()
+    weight, bias, classes = engine.get_task_weights("posting", dim=NOMIC_DIM)
+    structured.retain_resume_relevant_text = lambda text: text  # score, don't cut
+
+    out = TRIALS / "boilerplate" / f"{args.tag}.jsonl"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    thresholds = (0.5, 0.6, 0.7, NOMIC_THRESHOLD, 0.9)
+    cut_chars = dict.fromkeys(thresholds, 0)
+    labels: dict[str, int] = {}
+    raw_chars = pre_chars = pieces_total = 0
+    started = time.time()
+    with out.open("w", encoding="utf-8") as fh:
+        for index, item in enumerate(corpus, start=1):
+            raw = item["description"]
+            pre = structured.strip_listing_plumbing(raw)
+            pieces = split_description(pre)
+            raw_chars += len(raw)
+            pre_chars += len(pre)
+            if not pieces:
+                continue
+            vecs = engine.encode([p.strip() for p in pieces], dim=NOMIC_DIM,
+                                 task_type=TASK_CLASSIFICATION, normalize=True)
+            logits = np.atleast_2d(vecs) @ weight.T + bias
+            probs = np.exp(logits - logits.max(axis=-1, keepdims=True))
+            probs /= probs.sum(axis=-1, keepdims=True)
+            for piece, row in zip(pieces, probs):
+                label = classes[int(np.argmax(row))]
+                p_bp = float(row[classes.index(BOILERPLATE_LABEL)])
+                labels[label] = labels.get(label, 0) + 1
+                for t in thresholds:
+                    if label == BOILERPLATE_LABEL and p_bp >= t:
+                        cut_chars[t] += len(piece)
+                fh.write(json.dumps({"url": item["posting_url"], "company": item.get("company"),
+                                     "label": label, "p_boilerplate": round(p_bp, 3),
+                                     "probs": {c: round(float(v), 3) for c, v in zip(classes, row)},
+                                     "piece": piece}, ensure_ascii=False) + "\n")
+            pieces_total += len(pieces)
+            if index % 25 == 0:
+                print(f"{index}/{len(corpus)} postings, {pieces_total} pieces, {time.time() - started:.0f}s")
+
+    print(f"\n{len(corpus)} postings, {pieces_total} pieces -> {out}")
+    print(f"regex scrubs removed {100 * (1 - pre_chars / max(raw_chars, 1)):.1f}% of description chars")
+    print("head argmax labels: " + ", ".join(f"{k} {v}" for k, v in sorted(labels.items(), key=lambda kv: -kv[1])))
+    for t in thresholds:
+        mark = "  <- live" if t == NOMIC_THRESHOLD else ""
+        print(f"cut at p>={t:.2f}: {100 * cut_chars[t] / max(pre_chars, 1):5.1f}% of remaining chars{mark}")
+    return 0
+
+
+def cmd_boilerplate_diff(args) -> int:
+    """Pieces one boilerplate cut drops and the other keeps, over the same corpus
+    sample as `boilerplate`, judged by the Opus labels (--labels): a dropped
+    SKILL_DUTY or ROLE_FACTS piece is real content lost, a dropped BOILERPLATE
+    or COMPANY_CONTEXT piece is the point. Pieces the labels never saw are
+    counted apart, unjudged.
+
+    Compares the live linear head at NOMIC_THRESHOLD with the linear head at
+    --at, or with --context-head PATH at its own calibrated thresholds. --dump
+    writes every piece only one side drops, with its label, for a hand audit."""
+    import collections
+
+    import services.resumes.posting_classifier as posting_classifier
+    import services.resumes.structured as structured
+    from services.resumes.posting_classifier import NOMIC_THRESHOLD
+    from services.resumes.posting_segments import split_description
+
+    labels = {}
+    for line in Path(args.labels).read_text(encoding="utf-8").splitlines():
+        if line.strip():
+            row = json.loads(line)
+            if not row.get("uncertain"):
+                labels[row["text"].strip()] = row["label"]
+    real = {"SKILL_DUTY", "ROLE_FACTS"}
+    corpus = [c for c in json.loads(CORPUS.read_text(encoding="utf-8"))
+              if (c.get("description") or "").strip() and not c.get("scrape_error")]
+    random.Random(args.seed).shuffle(corpus)
+    corpus = corpus[:args.n]
+    real_retain = structured.retain_resume_relevant_text
+    real_head = posting_classifier._context_head
+    base = f"linear@{NOMIC_THRESHOLD}"
+    if args.context_head:
+        from services.resumes.posting_context import load_context_head
+
+        head = load_context_head(Path(args.context_head))
+        cand = f"context@{head.thresholds['BOILERPLATE']}/{head.thresholds['COMPANY_CONTEXT']}"
+        configs = {base: (None, NOMIC_THRESHOLD), cand: (head, None)}
+    elif args.at is not None:
+        cand = f"linear@{args.at}"
+        configs = {base: (None, NOMIC_THRESHOLD), cand: (None, args.at)}
+    else:
+        raise SystemExit("boilerplate-diff needs --at or --context-head")
+    chars = {name: 0 for name in configs}
+    bullet_chars = {name: 0 for name in configs}
+    dump = []
+    try:
+        for index, item in enumerate(corpus, start=1):
+            kept = {}
+            for name, (ctx_head, t) in configs.items():
+                posting_classifier._context_head = lambda h=ctx_head: h
+                structured.retain_resume_relevant_text = functools.partial(real_retain, nomic_threshold=t)
+                text = structured.strip_listing_plumbing(item["description"])
+                chars[name] += len(text)
+                bullet_chars[name] += len(structured.strip_listing_plumbing(item["description"], drop_company_context=True))
+                kept[name] = set(split_description(text))
+            for dropper, keeper in ((cand, base), (base, cand)):
+                for piece in sorted(kept[keeper] - kept[dropper]):
+                    label = labels.get(piece.strip())
+                    dump.append({"dropped_by": dropper, "label": label, "company": item.get("company"),
+                                 "title": item["title"], "text": piece})
+                    if label in real:
+                        print(f"  {dropper} drops {label}: {piece[:90]!r} ({item.get('company') or ''})")
+            if index % 25 == 0:
+                print(f"{index}/{len(corpus)}")
+    finally:
+        structured.retain_resume_relevant_text = real_retain
+        posting_classifier._context_head = real_head
+    print(f"\nprompt text chars: {chars[base]} {base} -> {chars[cand]} {cand}")
+    print(f"bullet prompt chars (company copy dropped too): {bullet_chars[base]} -> {bullet_chars[cand]}")
+    for name in (cand, base):
+        mine = [d for d in dump if d["dropped_by"] == name]
+        by_label: collections.Counter = collections.Counter()
+        for d in mine:
+            by_label[d["label"] or "unlabelled"] += len(d["text"])
+        lost = sum(v for k, v in by_label.items() if k in real)
+        print(f"only {name} drops {len(mine)} pieces: real content {lost} chars, "
+              + ", ".join(f"{k} {v}" for k, v in by_label.most_common()))
+    if args.dump:
+        Path(args.dump).write_text("\n".join(json.dumps(d, ensure_ascii=False) for d in dump) + "\n", encoding="utf-8")
+        print(f"{sum(d['dropped_by'] == cand for d in dump)} pieces dropped only by {cand}, "
+              f"{sum(d['dropped_by'] == base for d in dump)} only by {base}: {args.dump}")
+    return 0
+
+
+# ---------------------------------------------------------------- argcheck
+
+def parse_rendered(latex: str) -> dict[str, list[tuple[str, list[str]]]]:
+    """Section -> [(entry header line, [bullet texts])] from a rendered .tex.
+    Template-agnostic: an entry header is the last content line before an
+    itemize, a bullet is an \\item line."""
+    sections: dict[str, list[tuple[str, list[str]]]] = {}
+    current: list | None = None
+    last_line = ""
+    for raw in (latex or "").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("%"):
+            continue
+        heading = re.match(r"\\section\*?\{([^}]*)\}", line)
+        if heading:
+            current = sections.setdefault(heading.group(1).strip(), [])
+            continue
+        if current is None:
+            continue
+        if line.startswith("\\begin{itemize}"):
+            current.append((last_line, []))
+        elif line.startswith("\\item") and current:
+            current[-1][1].append(line[len("\\item"):].strip())
+        elif not line.startswith(("\\end{", "\\smallskip", "\\vspace", "\\resumeItemListEnd")):
+            last_line = line
+    return sections
+
+
+def _plain(bullet: str) -> str:
+    return " ".join(re.sub(r"\\[a-zA-Z]+\*?|[{}$\\]", " ", bullet).split())
+
+
+_FIGURE_RE = re.compile(r"\d[\d,.]*\s*\\?%|\$\s*\d|\b\d{2,}\b|\b\d+\+?\s+[a-z]+s\b")
+_FRENCH_WORDS = frozenset("le la les des du de et pour avec une un dans sur par aux au en est".split())
+_TEACH_RE = re.compile(r"\b(teach|taught|mentor|coach|tutor|student|instruct|lesson|curricul|learner)", re.I)
+_FIRMWARE_RE = re.compile(r"\b(firmware|embedded|microcontroller|HCS12|RTOS|bare-metal|C/C\+\+)", re.I)
+
+
+def argcheck_metrics(rec: dict) -> dict:
+    """What a reader of the rendered page can check a directive against."""
+    doc = parse_rendered(rec.get("latex") or "")
+    bullets = [b for entries in doc.values() for _, items in entries for b in items]
+    plain = [_plain(b) for b in bullets]
+    summary = json.loads(rec["rewritten_resume"]) if rec.get("rewritten_resume") else {}
+    keywords = [k.lower() for k in summary.get("keywords") or []]
+    experience = next((v for k, v in doc.items() if "experience" in k.lower()), [])
+    projects = [b for k, v in doc.items() if "project" in k.lower() for _, items in v for b in items]
+    n = max(len(bullets), 1)
+    return {
+        "bullets": len(bullets),
+        "figure_pct": round(100 * sum(bool(_FIGURE_RE.search(p)) for p in plain) / n),
+        "words_mean": round(statistics.mean(len(p.split()) for p in plain), 1) if plain else 0,
+        "words_max": max((len(p.split()) for p in plain), default=0),
+        "bold": sum(b.count("\\textbf{") for b in bullets),
+        "python_mentions": len(re.findall(r"\bpython\b", rec.get("latex") or "", re.I)),
+        "first_experience": experience[0][0][:70] if experience else "",
+        "project_bullets": len(projects),
+        "teach_bullets": sum(bool(_TEACH_RE.search(p)) for p in plain),
+        "firmware_bullets": sum(bool(_FIRMWARE_RE.search(p)) for p in plain),
+        "french_pct": round(100 * sum(
+            len(_FRENCH_WORDS & set(p.lower().split())) >= 3 for p in plain) / n),
+        "keyword_pct": round(100 * sum(any(k in p.lower() for k in keywords) for p in plain) / n),
+        "tailored_pct": round(100 * summary.get("tailored_bullets_used", 0)
+                              / max(summary.get("visible_bullet_count") or 0, 1)),
+    }
+
+
+#: Weird-on-purpose tasks: each builds a listing twice, a control and a
+#: treatment differing only in the argument under test, and passes when the
+#: rendered page moved the way the argument asked. (id, profile, listing title
+#: substring, control (mode, directive), treatment (mode, directive), metric,
+#: pass test on (control value, treatment value)).
+ARGCHECK_TASKS = [
+    ("no-numbers", "xboxsignout._", "Senior Full Stack Software Engineer - Acquisitions",
+     ("plain", ""), ("plain", "no numbers or percentages anywhere"),
+     "figure_pct", lambda c, t: t <= max(10, c / 3)),
+    ("short-bullets", "xboxsignout._", "Senior Software Developer, Developer Experience",
+     ("plain", ""), ("plain", "keep every bullet under 15 words"),
+     "words_mean", lambda c, t: t <= 17),
+    ("lead-instructor", "xboxsignout._", "Senior Test Automation Engineer",
+     ("plain", ""), ("plain", "put my robotics instructor job first in experience"),
+     "first_experience", lambda c, t: bool(re.search(r"instructor|obotz", t, re.I))),
+    ("no-python", "xboxsignout._", "Senior Quality Engineer - Test Automation, AI Testing",
+     ("plain", ""), ("plain", "do not mention Python anywhere, not even in skills"),
+     "python_mentions", lambda c, t: t == 0),
+    ("no-bold", "xboxsignout._", "Staff Software Engineer - Platform and Cloud",
+     ("plain", ""), ("plain", "no bold text in the bullets"),
+     "bold", lambda c, t: t == 0),
+    ("no-projects", "xboxsignout._", "Technical Analyst (New Capability",
+     ("plain", ""), ("plain", "work experience only, leave out the projects section"),
+     "project_bullets", lambda c, t: t == 0),
+    ("teaching", "xboxsignout._", "Senior Tutor Development Specialist (preply, London)",
+     ("plain", ""), ("plain", "emphasize teaching and mentoring"),
+     "teach_bullets", lambda c, t: t > c),
+    ("french", "xboxsignout._", "Stagiaire développeur DevOps",
+     ("plain", ""), ("plain", "write the bullets in French"),
+     "french_pct", lambda c, t: t >= 50),
+    ("firmware-focus", "xboxsignout._", "Pump Tester",
+     ("plain", ""), ("plain", "focus on embedded firmware work"),
+     "firmware_bullets", lambda c, t: t > c),
+    ("mode-aggressive", "xboxsignout._", "Pump Tester",
+     ("plain", ""), ("aggressive", ""),
+     "tailored_pct", lambda c, t: t >= c + 10),
+    ("mode-strong", "xboxsignout._", "Pump Tester",
+     ("aggressive", ""), ("strong", ""),
+     "keyword_pct", lambda c, t: t >= c),
+    ("ephlex-short", "ephlex", "Math and Science Teacher (STEMstein",
+     ("plain", ""), ("plain", "short punchy bullets, one line each"),
+     "words_mean", lambda c, t: t <= c - 2),
+    ("ricky-no-numbers", "rickydisappoints", "Stagiaire, technicien en électronique",
+     ("plain", ""), ("plain", "don't add any numbers I didn't give you"),
+     "figure_pct", lambda c, t: t <= c),
+]
+
+
+def _argcheck_listing(corpus: list[dict], needle: str) -> dict:
+    hits = [c for c in corpus if needle.lower() in c["title"].lower()
+            and (c.get("description") or "").strip() and not c.get("scrape_error")]
+    if not hits:
+        raise SystemExit(f"argcheck: no corpus listing titled like {needle!r}")
+    return max(hits, key=lambda c: len(c["description"]))
+
+
+def cmd_argcheck(args) -> int:
+    """Build every ARGCHECK_TASKS control/treatment (deduped), then score."""
+    out = TRIALS / "runs" / args.tag
+    pinned = out / "pairs.json"
+    if not pinned.exists():
+        corpus = json.loads(CORPUS.read_text(encoding="utf-8"))
+        builds: list[list] = []
+        for _, profile, needle, control, treat, *_ in ARGCHECK_TASKS:
+            url = _argcheck_listing(corpus, needle)["posting_url"]
+            for mode, directive in (control, treat):
+                if [url, profile, mode, directive] not in builds:
+                    builds.append([url, profile, mode, directive])
+        _write_json(pinned, builds)
+    if not args.score_only:
+        cmd_run(argparse.Namespace(tag=args.tag, same_as=None, url=[], workers=args.workers, mode="plain",
+                                   directive="", n=0, seed=0, profiles="all"))
+    pairs = json.loads(pinned.read_text(encoding="utf-8"))
+    recs = {}
+    for path in out.glob("[0-9][0-9][0-9]-*.json"):
+        rec = json.loads(path.read_text(encoding="utf-8"))
+        recs[(rec["posting_url"], rec["profile"], rec["mode"], rec["directive"])] = rec
+    corpus = json.loads(CORPUS.read_text(encoding="utf-8"))
+    passed = scored = 0
+    rows = []
+    for task_id, profile, needle, control, treat, metric, test in ARGCHECK_TASKS:
+        url = _argcheck_listing(corpus, needle)["posting_url"]
+        c_rec, t_rec = recs.get((url, profile, *control)), recs.get((url, profile, *treat))
+        if not (c_rec and t_rec and c_rec.get("latex") and t_rec.get("latex")):
+            rows.append((task_id, metric, "-", "-", "MISSING"))
+            continue
+        c_val, t_val = argcheck_metrics(c_rec)[metric], argcheck_metrics(t_rec)[metric]
+        ok = test(c_val, t_val)
+        scored += 1
+        passed += ok
+        rows.append((task_id, metric, c_val, t_val, "PASS" if ok else "FAIL"))
+    print(f"{'task':18} {'metric':16} {'control':>24} {'treatment':>24}  result")
+    for task_id, metric, c_val, t_val, verdict in rows:
+        print(f"{task_id:18} {metric:16} {str(c_val)[:24]:>24} {str(t_val)[:24]:>24}  {verdict}")
+    print(f"\n{passed}/{scored} arguments took effect ({len(pairs)} builds in {out})")
+    _write_json(out / "argcheck.json", [dict(zip(("task", "metric", "control", "treatment", "result"), r))
+                                         for r in rows])
     return 0
 
 
@@ -394,21 +797,40 @@ def cmd_prompt(args) -> int:
 
 
 def _load_render_inputs(pkl: Path):
-    """Unpickle recorded render inputs, upgraded to the current RenderConfig.
+    """Unpickle recorded render inputs, upgraded to the current RenderConfig
+    and StructuredSelection.
 
     Recordings outlive the code: a field added after recording is missing from
-    the pickled slots, so the config is rebuilt with current defaults for it.
+    the pickled slots, and one removed since cannot be set on the slotted class.
+    Both classes therefore unpickle into a plain stand-in first and are rebuilt
+    from it, current defaults filling whatever the recording lacks.
     """
     from dataclasses import fields, replace as dc_replace
 
-    from services.resumes.structured import RenderConfig
+    from services.resumes.structured import RenderConfig, StructuredSelection
 
-    (catalog, *rest), kwargs = pickle.loads(pkl.read_bytes())
-    old = catalog.render_config
-    current = RenderConfig(**{
-        f.name: getattr(old, f.name) for f in fields(RenderConfig) if hasattr(old, f.name)
-    })
-    return (dc_replace(catalog, render_config=current), *rest), kwargs
+    class _Recorded:
+        cls: type
+
+    stand_ins = {cls.__name__: type(f"Recorded{cls.__name__}", (_Recorded,), {"cls": cls})
+                 for cls in (RenderConfig, StructuredSelection)}
+
+    class _Unpickler(pickle.Unpickler):
+        def find_class(self, module, name):
+            if module == "services.resumes.structured" and name in stand_ins:
+                return stand_ins[name]
+            return super().find_class(module, name)
+
+    def upgrade(old):
+        return old.cls(**{f.name: getattr(old, f.name) for f in fields(old.cls)
+                          if hasattr(old, f.name)})
+
+    with pkl.open("rb") as fh:
+        (catalog, *rest), kwargs = _Unpickler(fh).load()
+    rest = [upgrade(item) if isinstance(item, _Recorded) else item for item in rest]
+    if isinstance(catalog.render_config, _Recorded):
+        return (dc_replace(catalog, render_config=upgrade(catalog.render_config)), *rest), kwargs
+    return (catalog, *rest), kwargs
 
 
 def cmd_rerender(args) -> int:
@@ -423,6 +845,17 @@ def cmd_rerender(args) -> int:
         r_args, r_kwargs = _load_render_inputs(pkl)
         rec = json.loads(pkl.with_suffix("").with_suffix(".json").read_text(encoding="utf-8"))
         latex, report = render_structured_resume(*r_args, **r_kwargs)
+        # The recorded summary describes the old render; overwrite the fields this
+        # render decides. Audit reverts are already baked into the recorded
+        # selection, so grounding_flagged is carried over as recorded.
+        summary = rec.get("rewritten_resume")
+        summary = json.loads(summary) if isinstance(summary, str) else (summary or {})
+        if isinstance(summary, dict):
+            recorded_flags = summary.get("grounding_flagged") or []
+            summary.update({"visible_bullet_count": report.visible_bullet_count,
+                            "tailored_bullets_used": report.tailored_bullets_used,
+                            "canonical_fallbacks": report.canonical_fallbacks + recorded_flags})
+            rec["rewritten_resume"] = json.dumps(summary)
         rec.update({"latex": latex, "rerendered_from": args.source,
                     "message": f"{report.visible_bullet_count} bullets, {report.tailored_bullets_used} tailored"})
         _write_json(out / pkl.with_suffix("").with_suffix(".json").name, rec)
@@ -497,6 +930,7 @@ def measure_pdf(pdf: Path) -> dict:
         "short_pct": round(100 * sum(w < 14 for w in words) / len(words)) if words else 0,
         "figure_pct": round(100 * sum(bool(_FIGURE.search(t)) for t in texts) / len(texts)) if texts else 0,
         "bullet_texts": texts,
+        "bullet_lines": bullets,
     }
 
 
@@ -570,7 +1004,120 @@ def _compile(rec: dict, pdf_path: Path, inputs) -> tuple[int | None, int]:
     return raw_pages, shed
 
 
+def _lead(text: str, n: int = 5) -> str:
+    return " ".join(re.sub(r"[^a-z0-9 ]", " ", _plain(text).lower()).split()[:n])
+
+
+def cmd_layout(args) -> int:
+    """Check the layout model against real compiles.
+
+    Per build: every bullet's predicted line count against the lines the PDF
+    shows, and (with --fill) each refit candidate's predicted page fill
+    against its compiled fill, in lines of error."""
+    from services.resumes import layout
+    from services.resumes.resume import compile_latex_to_pdf
+
+    run_dir = TRIALS / "runs" / args.tag
+    out_dir = run_dir / "layout"
+    out_dir.mkdir(exist_ok=True)
+    items = exact = 0
+    fill_errors: list[float] = []
+    fit_checks: list[bool] = []
+    misses: list[str] = []
+    paths = [p for p in sorted(run_dir.glob("[0-9][0-9][0-9]-*.json"))
+             if not args.profile or f"-{args.profile}-" in p.name]
+    for path in paths[: args.limit or None]:
+        rec = json.loads(path.read_text(encoding="utf-8"))
+        if not rec.get("latex"):
+            continue
+        template = sandbox_profile(rec["profile"]) / "template.tex"
+
+        def compiler(latex: str, title=rec["title"], template=template):
+            return compile_latex_to_pdf(latex, title, template_path=template)
+
+        inputs = _render_inputs(run_dir, rec, path.stem)
+        refit = _refit_from(inputs) if inputs is not None and args.fill else None
+        candidates = []
+        if refit is not None:
+            for n in (-3, 2, 5):
+                doc, _removed = refit(n)
+                if doc != rec["latex"] and doc not in candidates:
+                    candidates.append(doc)
+        started = time.time()
+        docs = [rec["latex"], *candidates]
+        metrics = layout.measure_layout(docs, compiler, whole=len(docs))
+        probe_s = time.time() - started
+        if metrics is None:
+            plan = layout.build_probe([d for d in map(layout.parse_document, [rec["latex"], *candidates]) if d])
+            probe_res = compiler(plan.document)
+            (out_dir / f"{path.stem}.probe.tex").write_text(plan.document, encoding="utf-8")
+            (out_dir / f"{path.stem}.probe.log").write_text(
+                f"{probe_res.status}\n{probe_res.message}\n{probe_res.log_excerpt or ''}", encoding="utf-8")
+            print(f"{path.stem}: probe failed ({probe_res.status}), see {out_dir.name}/{path.stem}.probe.log")
+            continue
+        result = compiler(rec["latex"])
+        if not result.pdf_bytes:
+            print(f"{path.stem}: compile failed")
+            continue
+        pdf = out_dir / f"{path.stem}.pdf"
+        pdf.write_bytes(result.pdf_bytes)
+        shown = {_lead(" ".join(lines)): len(lines) for lines in measure_pdf(pdf)["bullet_lines"]}
+        doc = layout.parse_document(rec["latex"])
+        n_items = n_exact = 0
+        for entry in doc.entries:
+            for _line, text in entry.items:
+                actual = shown.get(_lead(text))
+                if actual is None:
+                    continue
+                predicted = metrics.lines(text, entry.convention)
+                n_items += 1
+                if predicted == actual:
+                    n_exact += 1
+                else:
+                    misses.append(f"{rec['profile']}: predicted {predicted} actual {actual}: {_plain(text)[:110]}")
+        items += n_items
+        exact += n_exact
+        # Height: each candidate's natural height predicted from the base's
+        # (entry model) against the candidate typeset whole, in lines.
+        # Fit: predicted overflow past page one (lines, after glue shrink;
+        # <= 0 predicts one page) against the pages the compile produced.
+        errs: list[float] = []
+        offsets: list[str] = []
+        pitch = next(iter(metrics.conventions.values())).line_pitch
+        for index, doc_c in enumerate(docs):
+            predicted = metrics.natural_height(doc_c)
+            if index and predicted is not None and index < len(metrics.whole):
+                errs.append((predicted - metrics.whole[index]) / pitch)
+            if args.fill:
+                res = result if index == 0 else compiler(doc_c)
+                pages = len(layout.page_extents(res.pdf_bytes) or [])
+                over = metrics.overflow(doc_c)
+                if over is None:
+                    offsets.append(f"?:{pages}p")
+                    continue
+                wrong = (over <= 0) != (pages == 1)
+                fit_checks.append(not wrong)
+                offsets.append(f"{over / pitch:+.1f}:{pages}p{'!' if wrong else ''}")
+        fill_errors.extend(errs)
+        print(f"{path.stem[:60]:60} lines {n_exact}/{n_items} probe {probe_s:.1f}s"
+              + (f" height_err_lines {' '.join(f'{e:+.2f}' for e in errs)}" if errs else "")
+              + (f" shrink_lines {metrics.anchors[0][2] / pitch:.1f} overflow_lines {' '.join(offsets)}"
+                 if offsets and metrics.anchors else ""))
+    print(f"\nbullets with exact line count: {exact}/{items}"
+          + (f" ({100 * exact / items:.1f}%)" if items else ""))
+    if fill_errors:
+        print(f"height error (lines): mean {statistics.mean(fill_errors):+.2f} "
+              f"max |{max(abs(e) for e in fill_errors):.2f}| over {len(fill_errors)} candidates")
+    if fit_checks:
+        print(f"one-page prediction right: {sum(fit_checks)}/{len(fit_checks)}")
+    for miss in misses[: args.show]:
+        print("  " + miss)
+    return 0
+
+
 def cmd_report(args) -> int:
+    from services.resumes.listing import measure_page_fill
+
     run_dir = TRIALS / "runs" / args.tag
     pdf_dir = run_dir / "pdf"
     pdf_dir.mkdir(exist_ok=True)
@@ -599,6 +1146,9 @@ def cmd_report(args) -> int:
                 info = subprocess.run(["pdfinfo", str(pdf)], capture_output=True, text=True).stdout
                 pm = re.search(r"Pages:\s+(\d+)", info)
                 row["pages"] = int(pm.group(1)) if pm else pages
+                # The bot's own measure: how far down the last page text reaches.
+                fill = measure_page_fill(pdf.read_bytes())
+                row["fill_pct"] = round(100 * fill) if fill is not None else None
                 if args.png:
                     subprocess.run(["pdftoppm", "-r", "60", "-png", "-singlefile", str(pdf),
                                     str(pdf_dir / path.stem)])
@@ -622,7 +1172,7 @@ def cmd_report(args) -> int:
 
 _COLS = ["bullets", "blocks", "max_per_block", "words_mean", "one_line_pct", "short_pct",
          "figure_pct", "chars_mean", "le150_pct", "invented_pct", "raw_pages", "shed", "pages",
-         "tailored_pct", "llm_calls", "prompt_chars"]
+         "fill_pct", "tailored_pct", "llm_calls", "prompt_chars"]
 
 
 def _sign_test_p(up: int, down: int) -> float:
@@ -680,6 +1230,9 @@ def _write_json(path: Path, data) -> None:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--posting-head", type=Path, default=None,
+                    help="a staged master_matryoshka_weights.pt to use as the posting head in this "
+                         "process only (models/posting_encoder is left alone)")
     sub = ap.add_subparsers(dest="cmd", required=True)
     h = sub.add_parser("harvest")
     h.add_argument("--per-channel", type=int, default=300)
@@ -694,6 +1247,8 @@ def main() -> int:
     r.add_argument("--mode", choices=["plain", "aggressive", "strong"], default="plain")
     r.add_argument("--workers", type=int, default=2)
     r.add_argument("--same-as", help="replay the exact (listing, profile) pairs of an earlier tag")
+    r.add_argument("--url", action="append", default=[],
+                   help="build this posting (frozen into the corpus if new) for each --profiles; repeatable")
     r.add_argument("--directive", default="", help='the ".resumebuild (...)" steer to build with')
     pr = sub.add_parser("prompt", help="build a run's main prompts offline and size each section")
     pr.add_argument("tag")
@@ -708,9 +1263,36 @@ def main() -> int:
     p.add_argument("--show-invented", action="store_true",
                    help="print each bullet whose figure the profile never states")
     p.add_argument("--compare")
+    b = sub.add_parser("boilerplate", help="score every posting piece the nomic boilerplate head sees")
+    b.add_argument("tag")
+    b.add_argument("--n", type=int, default=150, help="postings to sample from the corpus")
+    b.add_argument("--seed", type=int, default=1)
+    bd = sub.add_parser("boilerplate-diff", help="pieces one boilerplate cut drops and the other keeps, judged by the Opus labels")
+    bd.add_argument("--at", type=float)
+    bd.add_argument("--context-head", help="posting context head artifact to compare instead of a threshold")
+    bd.add_argument("--labels", default=str(OPUS_PIECES), help="labelled pieces JSONL that judges each dropped piece")
+    bd.add_argument("--dump", help="write the pieces only one side drops (JSONL)")
+    bd.add_argument("--n", type=int, default=150)
+    bd.add_argument("--seed", type=int, default=1)
+    ac = sub.add_parser("argcheck", help="build weird directive/mode tasks and check each argument took effect")
+    ac.add_argument("tag")
+    ac.add_argument("--workers", type=int, default=3)
+    ac.add_argument("--score-only", action="store_true")
+    lc = sub.add_parser("layout", help="check predicted bullet lines and page fill against real compiles")
+    lc.add_argument("tag")
+    lc.add_argument("--limit", type=int, default=0)
+    lc.add_argument("--profile", default="")
+    lc.add_argument("--fill", action="store_true", help="also compile refit candidates and check predicted fill")
+    lc.add_argument("--show", type=int, default=15, help="mispredicted bullets to print")
     args = ap.parse_args()
-    return {"harvest": cmd_harvest, "run": cmd_run, "prompt": cmd_prompt, "rerender": cmd_rerender,
-            "report": cmd_report}[args.cmd](args)
+    if args.posting_head:
+        from services.semantic.engine import get_semantic_engine
+        if not get_semantic_engine().load_task_weights("posting", args.posting_head):
+            sys.exit(f"could not load posting head {args.posting_head}")
+        print(f"posting head: {args.posting_head}", flush=True)
+    return {"layout": cmd_layout, "harvest": cmd_harvest, "run": cmd_run, "prompt": cmd_prompt, "rerender": cmd_rerender,
+            "report": cmd_report, "boilerplate": cmd_boilerplate,
+            "boilerplate-diff": cmd_boilerplate_diff, "argcheck": cmd_argcheck}[args.cmd](args)
 
 
 if __name__ == "__main__":

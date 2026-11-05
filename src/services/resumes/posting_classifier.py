@@ -46,14 +46,28 @@ BOILERPLATE_LABEL = "BOILERPLATE"
 # limiting content loss to < 0.09% (less than 1 in 1,000 real content pieces),
 # matching the probability distribution of the retrained Asymmetric Focal Loss model.
 DEFAULT_THRESHOLD = 0.70
-# The nomic head's own operating point (see module docstring). Higher than
-# MiniLM's because the two are differently calibrated, not because it is
-# trusted less: 0.80 is where its content loss matches MiniLM's at 0.70.
-NOMIC_THRESHOLD = 0.80
+# The nomic head's own operating point. It was 0.80, where its loss against
+# the Haiku gold labels matched MiniLM's at 0.70, but those labels call EEO
+# and benefits copy ROLE_FACTS, so that "loss" was largely boilerplate. On
+# 150 live postings (resume_trials.py boilerplate / boilerplate-diff,
+# 2026-09-29) 0.80 cut 1.3% of the text left after the regex; 0.60 cuts 6.5%
+# at ~98% hand-audited precision and dropped 14 JD "tools", all junk (ESG,
+# LI-SB1, ERG, AODA, an employer name). Below ~0.55 real fragments such as
+# "REST API" (0.50) start to appear.
+NOMIC_THRESHOLD = 0.60
 # 768 rather than the engine's 384 default: the Matryoshka slice costs
 # nothing extra to compute (the encoder runs at full width either way) and
 # the gold split puts 768 ahead on accuracy, 0.640 vs 0.625.
 NOMIC_DIM = 768
+COMPANY_CONTEXT_LABEL = "COMPANY_CONTEXT"
+# Only the bullet-writing prompt drops company copy ("X is solving the global
+# energy crisis..."): the model echoed it into bullet tails. The tool
+# extractor and dedup keep it. At 0.75 the live head drops 32% of the
+# held-out COMPANY_CONTEXT pieces; every one of the 17 that the Haiku gold
+# called something else was itself company copy on a hand read, so the
+# measured 1.8% "content lost" is label noise, not resume material
+# (scripts/posting_head_retrain.py sweep, 2026-10-07).
+COMPANY_CONTEXT_THRESHOLD = 0.75
 ROOT = Path(__file__).resolve().parents[3]
 _INFERENCE_LOCK = threading.Lock()
 
@@ -131,26 +145,92 @@ def _load_legacy_minilm() -> tuple[Any, Any, tuple[str, ...], int] | None:
         return None
 
 
-def _nomic_boilerplate_mask(pieces: list[str], threshold: float) -> list[bool] | None:
-    """Per-piece keep/drop from the nomic posting head, or None if unavailable.
+@lru_cache(maxsize=1)
+def _context_head():
+    """The posting context head if one is deployed next to the model, else None.
+
+    Looked up in _model_dir() as posting_context.ARTIFACT_NAME. Absent, or
+    trained on another encoder, the linear head decides exactly as before.
+    """
+    from services.resumes import posting_context
+
+    path = _model_dir() / posting_context.ARTIFACT_NAME
+    if not path.is_file():
+        return None
+    try:
+        head = posting_context.load_context_head(path)
+    except Exception as exc:
+        print(f"Posting context head not loaded ({exc}); using the linear posting head")
+        return None
+    print(
+        f"Posting boilerplate: context head {path} ({len(head.members)} members, "
+        f"BOILERPLATE >= {head.thresholds['BOILERPLATE']}, "
+        f"COMPANY_CONTEXT >= {head.thresholds['COMPANY_CONTEXT']})"
+    )
+    return head
+
+
+def active_thresholds() -> tuple[float, float]:
+    """(BOILERPLATE, COMPANY_CONTEXT) operating points of whichever nomic head decides.
+
+    The context head carries its own, calibrated on validation for its
+    probabilities: at the linear head's 0.60 it drops ~2% of real content
+    characters, where the linear head drops ~0.5%.
+    """
+    head = _context_head()
+    if head is not None:
+        return head.thresholds["BOILERPLATE"], head.thresholds["COMPANY_CONTEXT"]
+    return NOMIC_THRESHOLD, COMPANY_CONTEXT_THRESHOLD
+
+
+def _nomic_boilerplate_mask(
+    pieces: list[str], threshold: float, company_context_threshold: float | None = None
+) -> list[bool] | None:
+    """Per-piece keep/drop from the nomic posting head or anchor margin, or None if unavailable.
 
     Returns a mask rather than a filtered list so the caller can splice the
     survivors out of the original text by offset; handing back strings would
     make two identical pieces indistinguishable.
     """
-    try:
-        from services.semantic.engine import get_semantic_engine
 
-        engine = get_semantic_engine()
-        if not engine.has_task_weights("posting"):
-            return None
-        predictions = engine.predict_task([p.strip() for p in pieces], "posting", dim=NOMIC_DIM)
-        if not predictions or len(predictions) != len(pieces):
-            return None
+    def _mask(predictions: list[tuple[str, float]]) -> list[bool]:
         return [
-            not (label == BOILERPLATE_LABEL and probability >= threshold)
+            not (
+                (label == BOILERPLATE_LABEL and probability >= threshold)
+                or (
+                    company_context_threshold is not None
+                    and label == COMPANY_CONTEXT_LABEL
+                    and probability >= company_context_threshold
+                )
+            )
             for label, probability in predictions
         ]
+
+    try:
+        from services.semantic.engine import get_semantic_engine
+        from services.semantic.prompts import TASK_CLASSIFICATION
+
+        engine = get_semantic_engine()
+        stripped = [p.strip() for p in pieces]
+        head = _context_head()
+        if head is not None:
+            vecs = engine.encode(stripped, dim=NOMIC_DIM, task_type=TASK_CLASSIFICATION, normalize=True)
+            if vecs is not None and len(vecs) == len(pieces):
+                import torch
+
+                return _mask(head.predict(torch.as_tensor(vecs)))
+        if engine.has_task_weights("posting"):
+            predictions = engine.predict_task(stripped, "posting", dim=NOMIC_DIM)
+            if predictions and len(predictions) == len(pieces):
+                return _mask(predictions)
+        # Resilient anchor-based fallback via Nomic classification embeddings
+        anchors = engine._get_bp_anchors_for_dim(NOMIC_DIM)
+        if anchors is not None:
+            vecs = engine.encode(stripped, dim=NOMIC_DIM, task_type=TASK_CLASSIFICATION)
+            if vecs is not None and len(vecs) == len(pieces):
+                margins = vecs @ anchors[0] - vecs @ anchors[1]
+                return [float(m) < 0.15 for m in margins]
+        return None
     except Exception as exc:
         print(f"Nomic posting head unavailable ({exc}); keeping the posting text whole")
         return None
@@ -160,10 +240,16 @@ def retain_resume_relevant_text(
     text: str,
     *,
     threshold: float = DEFAULT_THRESHOLD,
-    nomic_threshold: float = NOMIC_THRESHOLD,
+    nomic_threshold: float | None = None,
     use_engine: bool = True,
+    drop_company_context: bool = False,
 ) -> str:
     """Return content pieces; omit only high-confidence boilerplate.
+
+    `drop_company_context` also omits confident COMPANY_CONTEXT pieces (nomic
+    head only); off by default because only the bullet prompt wants it.
+    `nomic_threshold` None means the deciding head's own operating point
+    (active_thresholds()); a number overrides it for BOILERPLATE.
 
     The nomic head decides when it is available (`use_engine`, on by
     default); the MiniLM artifact is a fallback only under the legacy flag.
@@ -222,7 +308,12 @@ def retain_resume_relevant_text(
         return "".join(parts).strip()
 
     if use_engine:
-        mask = _nomic_boilerplate_mask(pieces, nomic_threshold)
+        bp_threshold, cc_threshold = active_thresholds()
+        mask = _nomic_boilerplate_mask(
+            pieces,
+            bp_threshold if nomic_threshold is None else nomic_threshold,
+            cc_threshold if drop_company_context else None,
+        )
         if mask is not None:
             return _rebuild(mask)
 

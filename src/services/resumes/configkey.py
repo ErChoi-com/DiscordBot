@@ -11,6 +11,9 @@ DEFAULT_RESUME_CACHE_TTL_SECONDS = 86400
 DEFAULT_OPENROUTER_RESUME_MODEL = "nvidia/nemotron-3-super-120b-a12b:free"
 # Groq's own flagship model — second-best fallback behind the OpenRouter rung.
 DEFAULT_GROQ_RESUME_MODEL = "openai/gpt-oss-120b"
+# NVIDIA NIM free tier (build.nvidia.com): ~40 req/min, no daily cap, keys
+# expire after 6 months. kimi-k2.6 and mistral-large are listed but 404.
+DEFAULT_NVIDIA_RESUME_MODEL = "moonshotai/kimi-k3"
 
 
 def _read_dotenv_value(*keys: str) -> str | None:
@@ -47,6 +50,13 @@ class GeminiSettings:
     groq_api_key: str | None = None
     openrouter_model: str = DEFAULT_OPENROUTER_RESUME_MODEL
     groq_model: str = DEFAULT_GROQ_RESUME_MODEL
+    # Read through listing._nvidia_api_key when unset (as deepseek_web_token),
+    # so the test fixture that nulls provider keys covers it.
+    nvidia_api_key: str | None = None
+    nvidia_model: str = DEFAULT_NVIDIA_RESUME_MODEL
+    # The chat.deepseek.com userToken. Read through listing._deepseek_web_token
+    # when unset, so tests can null it like the other provider keys.
+    deepseek_web_token: str | None = None
 
 
 def _configured_api_key(config: Any | None) -> str | None:
@@ -140,6 +150,14 @@ def _resolve_groq_model() -> str:
     )
 
 
+def _resolve_nvidia_model() -> str:
+    return (
+        os.getenv("NVIDIA_RESUME_MODEL")
+        or _read_dotenv_value("NVIDIA_RESUME_MODEL")
+        or DEFAULT_NVIDIA_RESUME_MODEL
+    )
+
+
 def load_gemini_settings(config: Any | None = None) -> GeminiSettings:
     configured_api_key = _configured_api_key(config)
     api_key = configured_api_key if configured_api_key else _fallback_api_key()
@@ -163,4 +181,5 @@ def load_gemini_settings(config: Any | None = None) -> GeminiSettings:
         groq_api_key=groq_api_key or None,
         openrouter_model=_resolve_openrouter_model(),
         groq_model=_resolve_groq_model(),
+        nvidia_model=_resolve_nvidia_model(),
     )

@@ -151,8 +151,10 @@ def test_font_build_failure_is_classified_separately_from_missing_style() -> Non
     assert kind == "font-unavailable"
 
 
-def test_font_failure_maps_font_filename_back_to_its_package() -> None:
+def test_font_failure_maps_font_filename_back_to_its_package(monkeypatch) -> None:
     """"SourceSans3-It-tlf-t1--base" must resolve to \\usepackage{sourcesanspro}."""
+    # The case where no installed map can rescue the font (see the map tests below).
+    monkeypatch.setattr(resume_service, "_installed_map_for_font", lambda font_file: None)
     document = (
         "\\documentclass{article}\n"
         "\\usepackage[letterpaper]{geometry}\n"

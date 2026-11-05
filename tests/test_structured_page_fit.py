@@ -142,7 +142,9 @@ def test_underfilled_page_grows_by_the_largest_step_that_still_fits() -> None:
     assert change == -3
     assert fitted.count("\\item") == 13
     assert "Queue bullet" not in fitted
-    assert calls == [10, 13, 15]  # still underfilled at 13, so it tried more
+    # Still underfilled at 13, so it tried more; then spread_to_fill tried
+    # three line spacings on the 13-bullet page and kept none (fill never rises).
+    assert calls == [10, 13, 15, 13, 13, 13]
 
 
 def test_growth_continues_until_the_page_is_full() -> None:
@@ -153,7 +155,7 @@ def test_growth_continues_until_the_page_is_full() -> None:
 
     fitted, result, change = fit_structured_to_pages(
         latex, compiler(latex), 1, refit, compiler,
-        page_fill=lambda _pdf: fills.get(calls[-1], 0.9))
+        page_fill=lambda _pdf: fills.get(calls[-1], 0.95))  # full: past UNDERFILL_FRACTION
 
     assert change < -3 and calls[1] == 13 and len(calls) == 3
 
@@ -166,7 +168,8 @@ def test_growth_that_overflows_falls_back_to_a_smaller_step() -> None:
         latex, compiler(latex), 1, refit, compiler, page_fill=lambda _pdf: 0.7)
 
     assert (result.page_count, change, fitted.count("\\item")) == (1, -2, 12)
-    assert calls == [10, 13, 12]
+    assert calls == [10, 13, 12, 12, 12, 12]  # the last three: spread_to_fill, rejected
+    assert "\\linespread" not in fitted
 
 
 def test_full_page_is_not_grown() -> None:
@@ -309,6 +312,86 @@ def test_surplus_scene_setting_openers_are_cut() -> None:
     assert len(reasons) == 3
 
 
+ALLOCATOR = r"Gave each thread its own heap in 64 KiB-aligned regions, so a free finds the owning thread with one bit mask and hands cross-thread memory back with a lock-free compare-and-swap."
+
+
+def test_a_rewrite_cut_down_to_a_stub_renders_the_original() -> None:
+    """The filler strip left 'Gave each thread its own heap in 64 KiB-aligned
+    regions.' on a live page, about 40% of what the bullet says."""
+    from services.resumes.structured import restore_thinned_rewrites
+
+    keys = [("alloc", 0), ("alloc", 1), ("alloc", 2)]
+    canonicals = {
+        ("alloc", 0): ALLOCATOR,
+        ("alloc", 1): r"Developed a drop-in malloc replacement in \textbf{C} that loads into unmodified \textbf{Linux} programs.",
+        ("alloc", 2): "Wrote a multithreaded stress test.",
+    }
+    resolved = {
+        ("alloc", 0): "Gave each thread its own heap in 64 KiB-aligned regions.",
+        # Reworded at full length: stays tailored.
+        ("alloc", 1): r"Built a drop-in \textbf{C} malloc replacement that loads into unmodified \textbf{Linux} programs via LD_PRELOAD.",
+        # Short, but so is its original.
+        ("alloc", 2): "Stress-tested it across threads.",
+    }
+    tailored = {key: True for key in keys}
+
+    reasons = restore_thinned_rewrites(keys, canonicals, resolved, tailored)
+
+    assert resolved[("alloc", 0)] == ALLOCATOR and tailored[("alloc", 0)] is False
+    assert reasons == ["alloc[0]: rewrite kept 31% of the original's text"]
+    assert tailored[("alloc", 1)] and "LD_PRELOAD" in resolved[("alloc", 1)]
+    assert resolved[("alloc", 2)] == "Stress-tested it across threads."
+
+
+def test_content_moved_to_a_sibling_is_not_restored_twice() -> None:
+    """Real build 2fab1d2a: the model moved bullet 3's LLM-fallback clause up
+    into bullet 0. Restoring bullet 3 printed Gemini, Groq and OpenRouter
+    twice in one entry."""
+    from services.resumes.structured import restore_thinned_rewrites
+
+    keys = [("jobs", 0), ("jobs", 3)]
+    canonicals = {
+        ("jobs", 0): r"Built an \textbf{LLM} pipeline that returns structured \textbf{JSON} which \textbf{Python} renders deterministically into \textbf{LaTeX}, so the model cannot fabricate or malform content in the compiled PDF.",
+        ("jobs", 3): r"Added multi-provider LLM fallback across Gemini, Groq and OpenRouter with staged degradation, backed by \textbf{SQLite} storage and a 3,000+ test \textbf{pytest} suite.",
+    }
+    resolved = {
+        ("jobs", 0): r"Built an \textbf{LLM} pipeline that returns structured \textbf{JSON} which \textbf{Python} renders deterministically into LaTeX, incorporating multi-provider fallback across Gemini, Groq, and OpenRouter for resilient AI-assisted generation.",
+        ("jobs", 3): r"Backed the application with \textbf{SQLite} storage and a 3,000+ test \textbf{pytest} suite.",
+    }
+    tailored = {key: True for key in keys}
+
+    assert restore_thinned_rewrites(keys, canonicals, resolved, tailored) == []
+    assert resolved[("jobs", 3)].startswith("Backed the application")
+
+    # Same stub with the clause nowhere else on the entry: that is lost, not moved.
+    resolved[("jobs", 0)] = canonicals[("jobs", 0)]
+    tailored[("jobs", 0)] = False
+    assert restore_thinned_rewrites(keys, canonicals, resolved, tailored) != []
+    assert resolved[("jobs", 3)] == canonicals[("jobs", 3)]
+
+
+def test_an_outcome_tail_cut_that_would_leave_a_stub_reverts_instead() -> None:
+    from services.resumes.structured import trim_formulaic_outcome_tails
+
+    keys = [("a", i) for i in range(4)]
+    resolved = {
+        ("a", 0): r"Built dashboards in Tableau, cutting report time by 30\%.",
+        ("a", 1): r"Built an API in Flask, reducing latency by 20\%.",
+        ("a", 2): r"Wrote tests, improving release confidence and coverage across every service by 15\%.",
+        ("a", 3): "Documented the deployment runbook.",
+    }
+    canonicals = {
+        ("a", 2): "Wrote unit and integration tests for the billing and reporting services in pytest.",
+        **{key: resolved[key] for key in keys if key != ("a", 2)},
+    }
+    tailored = {key: True for key in keys}
+
+    reasons = trim_formulaic_outcome_tails(keys, resolved, tailored, {}, canonicals=canonicals)
+
+    assert resolved[("a", 2)] == canonicals[("a", 2)] and tailored[("a", 2)] is False
+    assert any("left a stub" in reason for reason in reasons)
+
+
 def test_a_page_well_onto_page_two_sheds_past_four_bullets() -> None:
     """15 bullets ran 30% onto page two; 4 left it at two pages, 6 fit (2026-09-15)."""
     latex, _report, refit = _build(max_bullets=15)
@@ -317,7 +400,7 @@ def test_a_page_well_onto_page_two_sheds_past_four_bullets() -> None:
     fitted, result, shed = fit_structured_to_pages(latex, compiler(latex), 1, refit, compiler)
 
     assert result.page_count == 1
-    assert fitted.count("\item") <= 9 and shed >= 6
+    assert fitted.count(r"\item") <= 9 and shed >= 6
 
 
 def test_a_message_whose_only_line_is_a_link_is_not_a_listing() -> None:
@@ -343,8 +426,8 @@ def test_growth_never_passes_the_page_bullet_ceiling() -> None:
     # Every page measures half-empty, so only the ceiling can stop growth.
     fitted, result, shed = fit_structured_to_pages(latex, compiler(latex), 1, refit, compiler, page_fill=lambda _pdf: 0.5)
 
-    assert 10 < fitted.count("\item") <= MAX_VISIBLE_BULLETS
-    assert shed == 10 - fitted.count("\item")
+    assert 10 < fitted.count(r"\item") <= MAX_VISIBLE_BULLETS
+    assert shed == 10 - fitted.count(r"\item")
 
 
 def _uniform_template(entries: int, bullets_each: int, bullet_chars: int) -> str:

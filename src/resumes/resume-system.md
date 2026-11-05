@@ -1,5 +1,15 @@
 # Resume System Overview
 
+> **Status: the original design note.** It describes the first, Gemini-only
+> version of `$resume`. The current pipeline is documented in
+> [docs/REFERENCE.md, "Resume system"](../../docs/REFERENCE.md#resume-system).
+> That pipeline uses structured JSON tailoring in `structured.py`, renders the
+> LaTeX deterministically, and predicts page fill in `layout.py`. Its provider
+> chain is `gemini → nvidia → openrouter → deepseek-web → groq`
+> (`LLM_PROVIDER_SWITCH_ORDER`). Wherever this note says "Gemini", read "the
+> first provider in that chain that answers". The explicit context cache is
+> still Gemini-only.
+
 This document explains what the `$resume` system is designed to do, how it works, and where each part lives in the codebase.
 
 ## Goal

@@ -173,6 +173,43 @@ def test_salvage_is_reported_to_the_caller_not_applied_silently(tmp_path: Path) 
 
 
 @pdflatex_required
+def test_a_salvage_that_does_not_compile_ships_the_original_render(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A bitmap PDF beats no PDF. When the font-stripped recompile fails and no
+    engine is left to try, the first render ships, and the repair list does not
+    name the font changes that are not in it."""
+    real_engines = resume_service._available_latex_engines
+    monkeypatch.setattr(
+        resume_service,
+        "_available_latex_engines",
+        lambda env, tex: [e for e in real_engines(env, tex) if e[0] == "pdflatex"],
+    )
+    real_fallback = resume_service._ensure_type1_fallback_font
+
+    def breaking_fallback(tex: str) -> tuple[str, list[str]]:
+        updated, repairs = real_fallback(tex)
+        return updated.replace("\\begin{document}", "\\begin{document}\n\\errmessage{salvage broke}"), repairs
+
+    monkeypatch.setattr(resume_service, "_ensure_type1_fallback_font", breaking_fallback)
+    document = BITMAP_TRAP_PREAMBLE + RESUME_BODY
+    template_path = tmp_path / "template.tex"
+    template_path.write_text(document, encoding="utf-8")
+
+    result = compile_latex_to_pdf(
+        latex_document=document,
+        job_title="Senior Backend Engineer",
+        template_path=template_path,
+        log_path=tmp_path / "template.log",
+    )
+
+    assert result.status == "ok", result.message
+    assert "salvage did not compile" in (tmp_path / "template.log").read_text(encoding="utf-8")
+    assert audit_pdf_ats(result.pdf_bytes).type3_char_ratio > 0  # the bitmap original, not a salvage
+    assert not any("sourcesanspro" in r or "lmodern" in r for r in result.repairs_applied)
+
+
+@pdflatex_required
 def test_a_healthy_resume_is_never_touched_by_the_salvage(tmp_path: Path) -> None:
     """XCharter is installed, so nothing about this document needs rescuing."""
     document = (

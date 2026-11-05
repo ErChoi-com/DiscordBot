@@ -238,7 +238,7 @@ def test_nomic_head_decides_before_the_minilm_artifact(monkeypatch):
     monkeypatch.setattr(
         posting_classifier,
         "_nomic_boilerplate_mask",
-        lambda pieces, threshold: [True, False],
+        lambda pieces, threshold, company_context_threshold=None: [True, False],
     )
     text = "Build Python services. Equal opportunity employer."
     assert posting_classifier.retain_resume_relevant_text(text) == "Build Python services."
@@ -258,7 +258,7 @@ def test_minilm_takes_over_when_the_nomic_head_is_unavailable(monkeypatch):
             return torch.tensor([[8.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 8.0]])
 
     monkeypatch.setattr(
-        posting_classifier, "_nomic_boilerplate_mask", lambda pieces, threshold: None
+        posting_classifier, "_nomic_boilerplate_mask", lambda pieces, threshold, company_context_threshold=None: None
     )
     monkeypatch.setattr(
         posting_classifier,
@@ -276,12 +276,15 @@ def test_the_two_heads_keep_separate_thresholds():
         nomic @768  @0.70  15.7% removed, 0.0169 content loss
         nomic @768  @0.80   7.3% removed, 0.0052 content loss
 
-    So nomic at MiniLM's threshold cuts 4.6x more real requirement text. One
-    shared number would mean whichever head loaded silently decided how much
-    of the posting survived.
+    The two heads are calibrated differently, so one shared number would mean
+    whichever head loaded silently decided how much of the posting survived.
+
+    nomic now sits at 0.60, below both: the gold "content loss" above counts
+    Haiku's ROLE_FACTS labels on EEO/benefits copy as content, and a hand
+    audit of 150 live postings found 0.60 drops no real JD tool.
     """
     assert posting_classifier.DEFAULT_THRESHOLD == 0.70
-    assert posting_classifier.NOMIC_THRESHOLD == 0.80
+    assert posting_classifier.NOMIC_THRESHOLD == 0.60
     assert posting_classifier.NOMIC_DIM == 768
 
 
@@ -305,3 +308,172 @@ def test_nomic_head_really_separates_boilerplate_from_duties():
     if mask is None:
         pytest.skip("nomic posting head unavailable on this host")
     assert mask == [True, False], mask
+
+
+def test_company_copy_leaves_only_the_bullet_prompt_text(monkeypatch):
+    """Company copy goes only when asked for: the bullet prompt drops it
+    (the writer echoed it into bullet tails), every other caller keeps it.
+
+    Pinned to the linear head: a duty followed by company copy is an order
+    real postings almost never use, and the context head reads position (it
+    gives this company sentence only 0.53 here, 0.94 when it opens the
+    posting). The context head's version of this test uses a real order.
+    """
+    import pytest
+
+    monkeypatch.setattr(posting_classifier, "_context_head", lambda: None)
+
+    duty = "You will own the CI/CD pipeline and write Python services."
+    company = (
+        "Founded in 1974, Acme Robotics builds autonomous warehouse systems "
+        "for retailers across North America."
+    )
+    mask = posting_classifier._nomic_boilerplate_mask(
+        [duty, company], posting_classifier.NOMIC_THRESHOLD
+    )
+    if mask is None:
+        pytest.skip("nomic posting head unavailable on this host")
+    assert mask == [True, True], mask
+    text = f"{duty} {company}"
+    assert posting_classifier.retain_resume_relevant_text(text) == text
+    assert posting_classifier.retain_resume_relevant_text(text, drop_company_context=True) == duty
+
+
+def test_context_features_read_each_pieces_neighbours():
+    """[e, e_prev, e_next, posting mean], zeros past either edge."""
+    import torch
+
+    from services.resumes import posting_context
+
+    d = posting_context.DIM
+    e = torch.nn.functional.normalize(torch.randn(3, d), dim=-1)
+    x = posting_context.context_features(e)
+    assert x.shape == (3, 4 * d)
+    assert torch.allclose(x[:, :d], e)
+    assert torch.equal(x[0, d:2 * d], torch.zeros(d))
+    assert torch.allclose(x[1, d:2 * d], e[0]) and torch.allclose(x[2, d:2 * d], e[1])
+    assert torch.allclose(x[0, 2 * d:3 * d], e[1]) and torch.allclose(x[1, 2 * d:3 * d], e[2])
+    assert torch.equal(x[2, 2 * d:3 * d], torch.zeros(d))
+    mean = torch.nn.functional.normalize(e.mean(0), dim=0)
+    assert all(torch.allclose(x[i, 3 * d:], mean) for i in range(3))
+
+
+def test_training_features_are_the_production_features():
+    """The lab script builds its training rows per posting with the same
+    function production calls on one posting, so a piece never trains on a
+    neighbour from another posting."""
+    import sys
+    from pathlib import Path
+
+    import torch
+
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
+    import posting_head_context
+
+    from services.resumes import posting_context
+
+    d = posting_context.DIM
+    rows = [{"pid": "a", "idx": 0, "text": "a0"}, {"pid": "a", "idx": 1, "text": "a1"},
+            {"pid": "a", "idx": 2, "text": "a2"}, {"pid": "b", "idx": 0, "text": "b0"},
+            {"pid": "b", "idx": 1, "text": "b1"}, {"pid": "solo:9", "idx": 0, "text": "s"}]
+    emb = {r["text"]: torch.nn.functional.normalize(torch.randn(d), dim=0) for r in rows}
+    x = posting_head_context.features(rows, emb, "ctx")
+    for pid, span in (("a", slice(0, 3)), ("b", slice(3, 5)), ("solo:9", slice(5, 6))):
+        own = torch.stack([emb[r["text"]] for r in rows[span]])
+        assert torch.allclose(x[span], posting_context.context_features(own)), pid
+
+
+def test_context_head_artifact_round_trips_and_refuses_another_encoder(tmp_path):
+    import pytest
+    import torch
+
+    from services.resumes import posting_context
+
+    torch.manual_seed(0)
+    members = [posting_context.make_mlp().eval() for _ in range(2)]
+    path = tmp_path / posting_context.ARTIFACT_NAME
+    thresholds = {"BOILERPLATE": 0.81, "COMPANY_CONTEXT": 0.9}
+    posting_context.save_context_head(path, [m.state_dict() for m in members], thresholds, {"note": "t"})
+
+    head = posting_context.load_context_head(path)
+    assert head.thresholds == thresholds
+    e = torch.nn.functional.normalize(torch.randn(4, posting_context.DIM), dim=-1)
+    x = posting_context.context_features(e)
+    with torch.no_grad():
+        expected = torch.stack([torch.softmax(m(x), -1) for m in members]).mean(0)
+    assert torch.allclose(head.probabilities(e), expected, atol=1e-6)
+    labels = [label for label, _ in head.predict(e)]
+    assert labels == [posting_context.CLASSES[int(c)] for c in expected.argmax(-1)]
+
+    data = torch.load(path, weights_only=True)
+    data["encoder"]["revision"] = "some-other-revision"
+    other = tmp_path / "other.pt"
+    torch.save(data, other)
+    with pytest.raises(ValueError, match="encoder"):
+        posting_context.load_context_head(other)
+
+
+def test_each_head_brings_its_own_thresholds(monkeypatch):
+    """nomic_threshold=None means the deciding head's operating point; an
+    explicit number still overrides it (resume_trials sweeps rely on that)."""
+    from services.resumes import posting_context
+
+    seen = []
+    monkeypatch.setattr(
+        posting_classifier,
+        "_nomic_boilerplate_mask",
+        lambda pieces, threshold, company_context_threshold=None: seen.append(
+            (threshold, company_context_threshold)
+        ) or [True] * len(pieces),
+    )
+    text = "Build Python services. Equal opportunity employer."
+
+    def run():
+        seen.clear()
+        posting_classifier.retain_resume_relevant_text(text)
+        posting_classifier.retain_resume_relevant_text(text, drop_company_context=True)
+        posting_classifier.retain_resume_relevant_text(text, nomic_threshold=0.5)
+        return list(seen)
+
+    monkeypatch.setattr(posting_classifier, "_context_head", lambda: None)
+    assert run() == [(0.60, None), (0.60, 0.75), (0.5, None)]
+    head = posting_context.ContextHead([posting_context.make_mlp()], {"BOILERPLATE": 0.83, "COMPANY_CONTEXT": 0.91})
+    monkeypatch.setattr(posting_classifier, "_context_head", lambda: head)
+    assert run() == [(0.83, None), (0.83, 0.91), (0.5, None)]
+
+
+def test_trained_context_head_separates_boilerplate_and_company_copy(monkeypatch):
+    """End to end through real nomic vectors and the trained ensemble.
+
+    Skipped where the lab artifact or the nomic backend is absent.
+    """
+    from pathlib import Path
+
+    import pytest
+
+    from services.resumes import posting_context
+
+    path = Path(__file__).resolve().parents[1] / ".resume_lab" / "boilerplate" / "heads" / "posting_ctx" / posting_context.ARTIFACT_NAME
+    if not path.is_file():
+        pytest.skip("no trained context head in the lab")
+    head = posting_context.load_context_head(path)
+    monkeypatch.setattr(posting_classifier, "_context_head", lambda: head)
+    duty = "You will own the CI/CD pipeline and write Python services."
+    eeo = (
+        "Acme is an equal opportunity employer and will consider all applicants "
+        "without regard to age, ancestry, citizenship, colour, religion, sex, or "
+        "sexual orientation, in accordance with applicable law."
+    )
+    company = (
+        "Founded in 1974, Acme Robotics builds autonomous warehouse systems "
+        "for retailers across North America."
+    )
+    bp, cc = posting_classifier.active_thresholds()
+    mask = posting_classifier._nomic_boilerplate_mask([company, duty, eeo], bp, cc)
+    if mask is None:
+        pytest.skip("nomic backend unavailable on this host")
+    assert mask == [False, True, False], mask
+    assert posting_classifier._nomic_boilerplate_mask([company, duty, eeo], bp) == [True, True, False]
+    text = f"{company} {duty} {eeo}"
+    assert posting_classifier.retain_resume_relevant_text(text) == f"{company} {duty}"
+    assert posting_classifier.retain_resume_relevant_text(text, drop_company_context=True) == duty

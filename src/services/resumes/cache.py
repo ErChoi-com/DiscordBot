@@ -147,8 +147,16 @@ class ResumeExplicitCacheManager:
             remote_cache = self._get_cache(client, cache_name)
             if remote_cache is not None:
                 expire_time = _serialize_datetime(getattr(remote_cache, "expire_time", None))
-                if int(record.get("ttl_seconds") or 0) != settings.resume_cache_ttl_seconds:
-                    remote_cache = self._update_cache_ttl(client, cache_name, settings.resume_cache_ttl_seconds)
+                ttl_changed = int(record.get("ttl_seconds") or 0) != settings.resume_cache_ttl_seconds
+                if ttl_changed:
+                    try:
+                        remote_cache = self._update_cache_ttl(client, cache_name, settings.resume_cache_ttl_seconds)
+                    except Exception as exc:
+                        # The cache found above still works on its old TTL;
+                        # reuse it and try the update again next request.
+                        print(f"[resume-cache] TTL update for {cache_name} failed: {exc}")
+                        ttl_changed = False
+                if ttl_changed:
                     expire_time = _serialize_datetime(getattr(remote_cache, "expire_time", None))
                     record["ttl_seconds"] = settings.resume_cache_ttl_seconds
                     record["expire_time"] = expire_time

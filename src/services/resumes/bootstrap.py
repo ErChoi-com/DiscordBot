@@ -230,7 +230,10 @@ def _replace_or_append_section(baseinfo_text: str, header: str, section_text: st
         re.DOTALL | re.IGNORECASE,
     )
     if pattern.search(baseinfo_text):
-        return pattern.sub(section_text.rstrip() + "\n\n", baseinfo_text).rstrip() + "\n"
+        # A callable, so the section is inserted literally: as a template string
+        # a skill anchor's "\LaTeX" is a bad escape and "\t" becomes a tab.
+        replacement = section_text.rstrip() + "\n\n"
+        return pattern.sub(lambda _match: replacement, baseinfo_text).rstrip() + "\n"
     joined = baseinfo_text.rstrip() + "\n\n" + section_text.rstrip() + "\n"
     return joined
 

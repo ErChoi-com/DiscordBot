@@ -10,6 +10,7 @@ import sys
 from pathlib import Path
 
 import pytest
+import requests
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
@@ -286,49 +287,31 @@ def test_validate_bullet_allows_bold_tech_and_canonical_phrases() -> None:
     assert reason is None
 
 
-def test_validate_bullet_rejects_quoted_posting_phrase() -> None:
-    text, reason = validate_tailored_bullet(
-        'Built pipelines, providing "computer modeling experience", reducing downtime by 41\\%.',
-        CANONICAL,
-    )
-    assert text is None and reason == "quoted posting phrase"
-
-
-def test_validate_bullet_strips_appended_filler_clause() -> None:
-    """A bolted-on filler tail is stripped; the rest of the rewrite survives
-    (rejecting the whole bullet threw away otherwise-good tailoring)."""
-    text, reason = validate_tailored_bullet(
-        "Maintained \\textbf{LaTeX} docs, reducing downtime by 41\\%, demonstrating analytical rigour.",
-        CANONICAL,
-    )
-    assert reason is None
-    assert text is not None
-    assert "demonstrating" not in text
-    assert "41\\%" in text
-    assert text.endswith(".")
-
-
-def test_validate_bullet_aggressive_skips_quote_and_filler_guards() -> None:
-    """Aggressive mode is style-only: the same two inputs that a normal build
-    rejects/strips (see test_validate_bullet_rejects_quoted_posting_phrase and
-    test_validate_bullet_strips_appended_filler_clause) pass through whole."""
+@pytest.mark.parametrize("aggressive", [False, True])
+def test_validate_bullet_drops_straight_quotes_and_keeps_the_rewrite(aggressive: bool) -> None:
+    """Quoting a posting phrase used to reject the whole rewrite; the quotes
+    are only bad LaTeX typography, so they go and the tailoring stays."""
     from services.resumes.structured import RenderConfig
 
     text, reason = validate_tailored_bullet(
         'Built pipelines, providing "computer modeling experience", reducing downtime by 41\\%.',
         CANONICAL,
-        RenderConfig(aggressive=True),
+        RenderConfig(aggressive=aggressive),
     )
     assert reason is None
-    assert text is not None and '"computer modeling experience"' in text
+    assert text == "Built pipelines, providing computer modeling experience, reducing downtime by 41\\%."
 
-    text, reason = validate_tailored_bullet(
-        "Maintained \\textbf{LaTeX} docs, reducing downtime by 41\\%, demonstrating analytical rigour.",
-        CANONICAL,
-        RenderConfig(aggressive=True),
-    )
+
+@pytest.mark.parametrize("aggressive", [False, True])
+def test_validate_bullet_keeps_a_trailing_clause_whole(aggressive: bool) -> None:
+    """No word-list strip of ", demonstrating ..." tails: it cut grounded
+    content mid-thought (the "bot stopped writing" pages, 2026-10-01)."""
+    from services.resumes.structured import RenderConfig
+
+    tailored = "Maintained \\textbf{LaTeX} docs, reducing downtime by 41\\%, demonstrating analytical rigour."
+    text, reason = validate_tailored_bullet(tailored, CANONICAL, RenderConfig(aggressive=aggressive))
     assert reason is None
-    assert text is not None and "demonstrating analytical rigour" in text
+    assert text == tailored
 
 
 def test_validate_bullet_aggressive_raises_bold_density_cap() -> None:
@@ -797,10 +780,13 @@ def test_guard_aggressive_thresholds_tolerate_repetition_default_reverts() -> No
 
 
 def test_guard_reverts_phrase_repeated_across_entries() -> None:
-    # "functional specifications" bolted into four different entries: the
-    # first three occurrences stay (loosened cap), the fourth reverts.
+    # "functional specifications" bolted into five different entries: the
+    # first four occurrences stay (cap raised 3 -> 4, 2026-10-01), the fifth reverts.
+    from services.resumes.structured import MAX_NONCANONICAL_PHRASE_BULLETS
+
+    assert MAX_NONCANONICAL_PHRASE_BULLETS == 4
     entries = {}
-    for n, eid in enumerate(("alpha", "beta", "gamma", "delta")):
+    for n, eid in enumerate(("alpha", "beta", "gamma", "delta", "eps")):
         entries[(eid, 0)] = (
             f"Built module {n} for the platform team.",
             f"Built module {n}, defining functional specifications for delivery.",
@@ -808,18 +794,18 @@ def test_guard_reverts_phrase_repeated_across_entries() -> None:
         )
     ordered, canonicals, resolved, tailored = _guard_state(entries)
     reasons = enforce_cross_bullet_consistency(ordered, canonicals, resolved, tailored)
-    assert tailored[("alpha", 0)] and tailored[("beta", 0)] and tailored[("gamma", 0)]
-    assert not tailored[("delta", 0)]
+    assert all(tailored[(eid, 0)] for eid in ("alpha", "beta", "gamma", "delta"))
+    assert not tailored[("eps", 0)]
     # Which of the overlapping repeated n-grams is named first is unimportant.
-    assert any("repeated across" in r and "delta[0]" in r for r in reasons)
+    assert any("repeated across" in r and "eps[0]" in r for r in reasons)
 
 
 def test_guard_reverts_long_word_leaned_on_everywhere() -> None:
-    # "documenting"/"documentation" stem-matched across five entries: the
-    # fifth reverts (loosened cap of 4). Canonical uses don't count.
+    # "documenting"/"documentation" stem-matched across six entries: the
+    # sixth reverts (cap raised 4 -> 5, 2026-10-01). Canonical uses don't count.
     entries = {}
-    variants = ("documenting", "documentation", "documenting", "documented", "documentation")
-    for n, (eid, word) in enumerate(zip(("a", "b", "c", "d", "e"), variants)):
+    variants = ("documenting", "documentation", "documenting", "documented", "documentation", "documents")
+    for n, (eid, word) in enumerate(zip(("a", "b", "c", "d", "e", "f"), variants)):
         entries[(eid, 0)] = (
             f"Shipped feature {n} for the team.",
             f"Shipped feature {n}, {word} workflows for stakeholders.",
@@ -827,8 +813,8 @@ def test_guard_reverts_long_word_leaned_on_everywhere() -> None:
         )
     ordered, canonicals, resolved, tailored = _guard_state(entries)
     reasons = enforce_cross_bullet_consistency(ordered, canonicals, resolved, tailored)
-    assert not tailored[("e", 0)]
-    assert sum(1 for k in entries if tailored[k]) == 4
+    assert not tailored[("f", 0)]
+    assert sum(1 for k in entries if tailored[k]) == 5
     assert any("repeated across" in r for r in reasons)
 
 
@@ -995,6 +981,53 @@ def test_render_any_combination_can_surface_together() -> None:
     assert "Goopter" in latex
 
 
+def test_unranked_entries_the_model_rewrote_fill_first() -> None:
+    """Most rankings leave something out. When the page reaches past the
+    ranking, the next entry is one the model wrote bullets for, and it renders
+    those bullets rather than the template's."""
+    from services.resumes.structured import _complete_ranking
+
+    assert CATALOG is not None
+    goopter, alu = _entry_id("goopter"), _entry_id("processor-alu")
+    entry = next(e for e in CATALOG.entries if e.entry_id == alu)
+    rewritten = [b.replace("Verified", "Validated", 1) for b in entry.bullets]
+    assert rewritten != list(entry.bullets)
+    selection = StructuredSelection(ranking=[goopter], bullets={alu: rewritten})
+
+    order = _complete_ranking(CATALOG, selection)
+    assert order[:2] == [goopter, alu]
+    assert sorted(order) == sorted(e.entry_id for e in CATALOG.entries)
+    latex, report = render_structured_resume(CATALOG, selection)
+    assert alu in report.visible_entries
+    assert "Validated the design" in latex
+
+
+def test_unranked_entries_ignore_listing_keywords() -> None:
+    """The fill reads only what the model decided, never listing text: without
+    rewrites or exclusions the leftovers keep template order."""
+    from services.resumes.structured import _complete_ranking
+
+    assert CATALOG is not None
+    goopter = _entry_id("goopter")
+    template = [e.entry_id for e in CATALOG.entries]
+    expected = [goopter] + [eid for eid in template if eid != goopter]
+    plain = StructuredSelection(ranking=[goopter])
+    keyworded = StructuredSelection(ranking=[goopter], keywords=["VHDL", "Quartus II", "FPGA"])
+    assert _complete_ranking(CATALOG, plain) == expected
+    assert _complete_ranking(CATALOG, keyworded) == expected
+    assert _complete_ranking(CATALOG, StructuredSelection()) == template
+
+
+def test_unranked_excluded_entries_fill_last() -> None:
+    from services.resumes.structured import _complete_ranking
+
+    assert CATALOG is not None
+    goopter, mcg3d = _entry_id("goopter"), _entry_id("mcg3d")
+    order = _complete_ranking(CATALOG, StructuredSelection(ranking=[goopter], exclusions=[mcg3d]))
+    assert order[0] == goopter
+    assert order[-1] == mcg3d
+
+
 def test_render_has_no_comment_environments_and_single_document() -> None:
     assert CATALOG is not None
     latex, _ = render_structured_resume(CATALOG, StructuredSelection())
@@ -1102,15 +1135,15 @@ def test_validate_bullet_normalizes_smart_apostrophe() -> None:
     assert "team's" in sanitized
 
 
-def test_validate_bullet_still_rejects_interior_smart_quoted_phrase() -> None:
-    # Interior quoting is posting-phrase padding regardless of quote style;
-    # normalising smart quotes must not launder it past the straight-quote check.
+def test_validate_bullet_drops_interior_smart_quotes_too() -> None:
+    # Smart quotes are normalised to straight ones first, so they are dropped
+    # the same way and never reach the PDF.
     sanitized, reason = validate_tailored_bullet(
         "Maintained “world-class scalable” documentation, reducing downtime by 41\\%.",
         CANONICAL,
     )
-    assert sanitized is None
-    assert reason == "quoted posting phrase"
+    assert reason is None
+    assert sanitized == "Maintained world-class scalable documentation, reducing downtime by 41\\%."
 
 
 def test_validate_bullet_converts_markdown_bold_to_textbf() -> None:
@@ -1754,25 +1787,13 @@ def test_prompt_contains_prose_quality_rules() -> None:
         ", streamlining operational workflows",
     ],
 )
-def test_validate_bullet_strips_empty_purpose_clause_tails(tail: str) -> None:
-    text, reason = validate_tailored_bullet(
-        f"Maintained \\textbf{{LaTeX}} documentation for the team{tail}.",
-        CANONICAL,
-    )
+def test_validate_bullet_leaves_purpose_clause_tails_to_the_model(tail: str) -> None:
+    """These tails were once stripped by word list; whether one is padding is
+    now the model's call, so the validator returns the rewrite as written."""
+    tailored = f"Maintained \\textbf{{LaTeX}} documentation for the team{tail}."
+    text, reason = validate_tailored_bullet(tailored, CANONICAL)
     assert reason is None
-    assert text is not None
-    assert text == "Maintained \\textbf{LaTeX} documentation for the team."
-
-
-def test_validate_bullet_filler_strip_rejects_degenerate_stub() -> None:
-    """When almost nothing remains before the filler connector, stripping would
-    leave a stub — the bullet still falls back to canonical."""
-    text, reason = validate_tailored_bullet(
-        "Built a cache while ensuring stakeholder alignment throughout delivery.",
-        "Built a cache layer, cutting latency by 40\\%.",
-    )
-    assert text is None
-    assert "filler clause" in str(reason)
+    assert text == tailored
 
 
 def test_validate_bullet_allows_filler_gerund_present_in_canonical() -> None:
@@ -1941,6 +1962,35 @@ def test_strong_aggressive_render_still_refuses_prose_bolds() -> None:
     ]
     for prose in ("enterprise", "debugging", "refactoring", "sprint ceremonies"):
         assert prose not in [b.lower() for b in bullet_bolds], prose
+
+
+def test_strong_aggressive_keeps_profile_tool_bolds_on_a_toolless_listing() -> None:
+    """A listing that names no tools left strong pages near-unbolded: every
+    bold not in the JD was demoted, including the candidate's own Python
+    (r62st: ~0.6 bolds a bullet vs ~1.0 elsewhere, 2026-10-02). Profile skills
+    keep their bold, and a bullet naming one is never left bare."""
+    from dataclasses import replace as dc_replace
+
+    from services.resumes.structured import _is_boldworthy
+
+    assert CATALOG is not None
+    config = dc_replace(CATALOG.render_config, strong_aggressive=True, aggressive=True)
+    catalog = dc_replace(CATALOG, render_config=config)
+    anchors = catalog.skill_anchors
+    tools = [a for a in anchors if _is_boldworthy(a, anchors) and (" " not in a or _is_boldworthy(a, ()))]
+    assert "python" in tools
+    jd = "Quality technician, day and night shifts. Inspect parts and keep records."
+    latex, _report = render_structured_resume(
+        catalog, StructuredSelection(keywords=["inspection"]), jd_text=jd
+    )
+    bullets = [line for line in latex.splitlines() if line.strip().startswith("\\item")]
+    naming_a_tool = [
+        b for b in bullets
+        if any(re.search(rf"(?<![A-Za-z]){re.escape(t)}(?![A-Za-z])", b, re.I) for t in tools)
+    ]
+    assert naming_a_tool
+    assert all("\\textbf{" in b for b in naming_a_tool)
+    assert any(re.search(r"\\textbf\{Python\}", b) for b in bullets)
 
 
 def test_every_rendered_bullet_respects_the_bold_cap() -> None:
@@ -2262,26 +2312,6 @@ def test_extract_listing_keywords_deterministic() -> None:
     # Frequent content words appear.
     assert "firmware" in lowered
     assert len(keywords) <= 10
-
-
-def test_filler_clause_and_while_forms_stripped_or_rejected() -> None:
-    canonical = "Built a cache layer, cutting latency by 40\\%."
-    # Long remainder: the filler tail is stripped, the rewrite survives.
-    text, reason = validate_tailored_bullet(
-        "Built a cache layer, cutting latency by 40\\% and demonstrating continuous improvement.",
-        canonical,
-    )
-    assert reason is None
-    assert text is not None
-    assert "demonstrating" not in text
-    assert "40\\%" in text
-    # Short remainder: stripping would leave a stub, so it still rejects.
-    text, reason = validate_tailored_bullet(
-        "Built a cache layer while ensuring stakeholder alignment.",
-        canonical,
-    )
-    assert text is None
-    assert "filler" in reason
 
 
 def test_retarget_header_tech_grounded_swap_and_casing() -> None:
@@ -3141,8 +3171,8 @@ def test_provider_order_gemini_first() -> None:
 
     assert names[0] == "gemini"
     # "gemini" expands to the whole model family before the other vendors.
-    assert names[-2:] == ["openrouter", "groq"]
-    assert all(n.startswith("gemini") for n in names[:-2])
+    assert names[-4:] == ["nvidia", "openrouter", "deepseek-web", "groq"]
+    assert all(n.startswith("gemini") for n in names[:-4])
     assert "gemini-flash" in names
 
 
@@ -3517,6 +3547,28 @@ class TestInjectJdToolsIntoSkills:
         )
         tools_line = [l for l in result.splitlines() if "\\textbf{Tools:}" in l][0]
         assert tools_line.rstrip().endswith("\\\\")
+
+    def test_posting_text_terms_are_escaped_for_latex(self):
+        """The tagger read "C#" off a posting and the bare # failed the build
+        on every engine (fill_batch2 build 014, 2026-10-14)."""
+        result = _inject_jd_tools_into_skills(
+            self.SKILLS_TAIL, ("C#", "F\\#"), skill_anchors=(),
+        )
+        skills = result.split("\\section*{Education}")[0]
+        assert "C\\#" in skills and "F\\#" in skills
+        assert "F\\\\#" not in skills
+        assert not re.search(r"(?<!\\)[#&]", skills.replace("\\\\", ""))
+
+    @pytest.mark.skipif(shutil.which("pdflatex") is None, reason="needs pdflatex")
+    def test_an_injected_c_sharp_compiles(self, tmp_path):
+        from services.resumes.resume import compile_latex_to_pdf
+
+        tail = _inject_jd_tools_into_skills(self.SKILLS_TAIL, ("C#",), skill_anchors=())
+        document = "\\documentclass{article}\n\\begin{document}\n" + tail + "\\end{document}\n"
+        template = tmp_path / "template.tex"
+        template.write_text(document, encoding="utf-8")
+        result = compile_latex_to_pdf(document, "csharp", template, auto_fix_on_failure=False)
+        assert result.pdf_bytes, result.message
 
 
 # ---------------------------------------------------------------------------
@@ -3917,25 +3969,18 @@ def test_number_guard_ignores_digits_inside_identifiers() -> None:
     assert reason is None and text is not None
 
 
-def test_number_guard_runs_after_filler_strip_salvages_bullet() -> None:
-    """A fabricated figure living only in a strippable filler tail must not
-    reject the salvageable front of the rewrite.
-
-    Exercised with invented metrics OFF: with them on (the shipped default) a
-    numbered tail is an outcome regardless of provenance and is deliberately
-    kept, so there is nothing to salvage from.
-    """
+def test_invented_figure_check_survives_the_loosening() -> None:
+    """The one content check the owner kept (2026-10-01): with invented metrics
+    off, a figure the candidate never had still rejects the rewrite, whether
+    or not it sits in a tail clause; with them on (the default) it is kept."""
     from services.resumes.structured import RenderConfig
 
-    text, reason = validate_tailored_bullet(
-        "Maintained \\textbf{LaTeX} documentation, reducing downtime by "
-        "41\\%, ensuring reliability for over 500 users.",
-        CANONICAL,
-        RenderConfig(allow_invented_metrics=False),
-    )
-    assert reason is None and text is not None
-    assert "41\\%" in text
-    assert "500" not in text
+    tailored = ("Maintained \\textbf{LaTeX} documentation, reducing downtime by "
+                "41\\%, ensuring reliability for over 500 users.")
+    text, reason = validate_tailored_bullet(tailored, CANONICAL, RenderConfig(allow_invented_metrics=False))
+    assert text is None and reason == "ungrounded number '500'"
+    text, reason = validate_tailored_bullet(tailored, CANONICAL)
+    assert reason is None and text == tailored
 
 
 def test_invented_metric_tail_survives_the_filler_guard() -> None:
@@ -3957,15 +4002,6 @@ def test_invented_metric_tail_survives_the_filler_guard() -> None:
         )
         assert reason is None and text is not None, tail
         assert any(ch.isdigit() for ch in text), tail
-
-    # An unquantified filler tail is still stripped.
-    text, reason = validate_tailored_bullet(
-        canonical[:-1] + ", supporting business objectives.",
-        canonical,
-        entry_context=canonical,
-    )
-    assert reason is None and text is not None
-    assert "business objectives" not in text
 
 
 # ---------------------------------------------------------------------------
@@ -4125,34 +4161,26 @@ def test_sa_shorter_bullets_list_drops_trailing_slots(monkeypatch) -> None:
     assert "Raspberry Pi" not in chunk  # canonical 3rd bullet not padded in
 
 
-def test_sa_line_budget_trims_a_page_the_char_budget_would_pass(monkeypatch) -> None:
-    """Page fit is measured in wrapped LINES, not characters: bullets just
-    over a line boundary waste most of their last line, which is how a build
-    inside the character budget still spilled to a second page (compiled
-    2026-08-26). The line budget must trim it back."""
-    from services.resumes.structured import (
-        BULLET_LINE_CHARS,
-        MAX_BULLET_LINES,
-        _effective_render_config,
-    )
+def test_sa_long_bullets_are_left_for_page_fit_and_refit_can_grow(monkeypatch) -> None:
+    """Strong-aggressive renders up to the character budget and leaves the
+    exact line fit to page fit. The old 95-chars-per-line estimate charged
+    these ~2.01-line bullets 3 lines each, held the page to 10 of them
+    (r62st: 10-13 bullets, 2026-10-02), and trimmed every refit growth step
+    straight back, so an underfilled strong page could never grow."""
+    from services.resumes.structured import structured_refit
 
     assert CATALOG is not None
     monkeypatch.setattr(CATALOG.render_config, "strong_aggressive", True)
-    cfg = _effective_render_config(CATALOG.render_config)
-    # Two lines plus one character: ~2.01 lines of text that occupy 3, so the
-    # page runs out of lines while the character total stays inside its budget.
-    filler = "Engineered \textbf{Python} services " + "x" * (2 * BULLET_LINE_CHARS + 1)
+    filler = "Engineered \\textbf{Python} services " + "x" * 191
     selection = StructuredSelection(
         ranking=[e.entry_id for e in CATALOG.entries],
         keywords=["python"],
         bullets={e.entry_id: [filler] * len(e.bullets) for e in CATALOG.entries},
     )
-    _doc, report = render_structured_resume(CATALOG, selection)
-    # Such bullets cost 3 lines each, so the page holds at most a third of the
-    # line budget — fewer than the character budget alone would have allowed.
-    assert report.visible_bullet_count <= MAX_BULLET_LINES // 3
-    assert report.visible_bullet_count >= 1
-    assert cfg.strong_aggressive is True
+    _doc, report, refit = structured_refit(CATALOG, selection)
+    assert report.visible_bullet_count > 10
+    _grown, removed = refit(-2)
+    assert removed == -2
 
 
 def test_sa_depth_trim_never_breaks_the_page_floor(monkeypatch) -> None:
@@ -4901,58 +4929,22 @@ def test_filler_guard_keeps_a_quantified_tail() -> None:
     assert "99.9" in text and "uptime" in text
 
 
-def test_filler_guard_still_strips_the_unquantified_twin() -> None:
-    canonical = "Rebuilt the deploy path."
-    text, reason = validate_tailored_bullet(
-        "Rebuilt the deploy path in \\textbf{Docker}, ensuring clean, "
-        "performant rendering.",
-        canonical,
-        entry_context=canonical,
-    )
-    assert reason is None
-    assert text == "Rebuilt the deploy path in \\textbf{Docker}."
-
-
-def test_filler_guard_strips_purpose_clause_tails() -> None:
-    """"… to support office service delivery" is the same padding as a gerund
-    tail, and used to pass because "to" was not a recognised connector."""
-    canonical = "Organized data through a secured database."
-    text, reason = validate_tailored_bullet(
-        "Organized data through a secured \\textbf{PostgreSQL} database to "
-        "support office service delivery.",
-        canonical,
-        entry_context=canonical,
-    )
-    assert reason is None
-    assert text == "Organized data through a secured \\textbf{PostgreSQL} database."
-
-
-def test_filler_guard_covers_gerunds_seen_in_real_builds() -> None:
-    for tailored, canonical, expected in [
-        (
-            "Engineered a low-latency streaming data pipeline, providing "
-            "critical support for professional staff.",
-            "Engineered a low-latency streaming data pipeline.",
-            "Engineered a low-latency streaming data pipeline.",
-        ),
-        (
-            "Taught digital logic and embedded C programming, fostering "
-            "technical understanding for future engineering roles.",
-            "Taught digital logic and embedded C programming.",
-            "Taught digital logic and embedded C programming.",
-        ),
-        (
-            "Maintained documentation of office workflows, contributing to "
-            "improved service delivery.",
-            "Maintained documentation of office workflows.",
-            "Maintained documentation of office workflows.",
-        ),
+def test_unquantified_tails_from_real_builds_are_kept_as_written() -> None:
+    """These were the filler guard's targets. Stripping them by word list also
+    cut grounded content mid-thought (2026-10-01), so they are left to the model."""
+    for tailored, canonical in [
+        ("Rebuilt the deploy path in \\textbf{Docker}, ensuring clean, performant rendering.",
+         "Rebuilt the deploy path."),
+        ("Organized data through a secured \\textbf{PostgreSQL} database to support office service delivery.",
+         "Organized data through a secured database."),
+        ("Taught digital logic and embedded C programming, fostering technical understanding "
+         "for future engineering roles.",
+         "Taught digital logic and embedded C programming."),
     ]:
-        text, reason = validate_tailored_bullet(
-            tailored, canonical, entry_context=canonical
-        )
+        text, reason = validate_tailored_bullet(tailored, canonical, entry_context=canonical)
         assert reason is None, (tailored, reason)
-        assert text == expected, (tailored, text)
+        assert text == tailored, (tailored, text)
+
 
 
 def test_filler_guard_leaves_a_real_purpose_infinitive_alone() -> None:
@@ -5161,14 +5153,17 @@ _LONG_CANONICAL = (
 )
 
 
-def test_substance_floor_rejects_a_tool_stub() -> None:
-    text, reason = validate_tailored_bullet(
-        "Deployed \textbf{Tableau} and \textbf{Power BI} dashboards.",
-        _LONG_CANONICAL,
-        entry_context=_LONG_CANONICAL,
-    )
-    assert text is None
-    assert reason is not None and "thin rewrite" in reason
+def test_a_tool_stub_is_judged_thin_against_its_own_canonical() -> None:
+    """The absolute word/char floor in the validator is gone; the stub passes
+    it and is caught once, relative to what the canonical said, by
+    restore_thinned_rewrites."""
+    from services.resumes.structured import _rewrite_too_thin
+
+    stub = "Deployed \\textbf{Tableau} and \\textbf{Power BI} dashboards."
+    text, reason = validate_tailored_bullet(stub, _LONG_CANONICAL, entry_context=_LONG_CANONICAL)
+    assert reason is None and text is not None and "Power BI" in text
+    assert _rewrite_too_thin(text, _LONG_CANONICAL)
+    assert not _rewrite_too_thin(text, "Deployed dashboards for client teams.")
 
 
 def test_substance_floor_exempts_a_short_quantified_bullet() -> None:
@@ -5200,17 +5195,17 @@ def test_substance_floor_never_demands_more_than_canonical_offers() -> None:
     assert reason is None and text is not None
 
 
-def test_substance_floor_is_disabled_by_config() -> None:
+def test_an_old_config_naming_the_removed_floor_still_loads(tmp_path: Path) -> None:
+    """Profiles may still carry min_rewrite_chars / reject_weak_openers in
+    structured_config.json; from_file must ignore them, not crash the build."""
     from services.resumes.structured import RenderConfig
 
-    config = RenderConfig(min_rewrite_chars=0)
-    text, reason = validate_tailored_bullet(
-        "Deployed \textbf{Tableau} dashboards.",
-        _LONG_CANONICAL,
-        config=config,
-        entry_context=_LONG_CANONICAL,
-    )
-    assert reason is None and text is not None
+    path = tmp_path / "structured_config.json"
+    path.write_text(json.dumps({"min_rewrite_chars": 95, "reject_weak_openers": True,
+                                "max_visible_bullets": 15}), encoding="utf-8")
+    config = RenderConfig.from_file(path)
+    assert config.max_visible_bullets == 15
+    assert not hasattr(config, "min_rewrite_chars")
 
 
 # ---------------------------------------------------------------------------
@@ -5281,42 +5276,14 @@ def test_truncation_is_a_noop_under_the_ceiling() -> None:
     assert _truncate_prompt_for_provider(prompt, 24_000) == prompt
 
 
-def test_filler_strip_never_leaves_a_dangling_stub_clause() -> None:
-    """The "to" connector can sit mid-clause, and cutting there orphaned the
-    adjective introducing it — "…, analogous." reached a rendered PDF."""
-    from services.resumes.structured import RenderConfig
-
-    canonical = (
-        "Communicated students' technical progress to parents in clear, "
-        "non-technical terms during scheduled sessions."
-    )
-    text, reason = validate_tailored_bullet(
-        "Communicated students' technical progress to parents in clear, "
-        "non-technical terms, analogous to supporting client communications.",
-        canonical,
-        config=RenderConfig(min_rewrite_chars=0),
-        entry_context=canonical,
-    )
-    assert reason is None
-    assert text is not None and text.endswith("non-technical terms.")
-    assert "analogous" not in text
-
-
-def test_filler_strip_keeps_the_noun_of_an_adjective_list() -> None:
-    """"into clear, actionable reports to ensure ..." rendered as "into clear."
-    (2026-09-15): a two-word remainder ending in a noun is not a stub."""
-    from services.resumes.structured import RenderConfig
-
+def test_no_mid_clause_cut_can_orphan_an_adjective_any_more() -> None:
+    """The filler strip's cuts rendered "…, analogous." and "into clear." in
+    real PDFs (2026-09-15). With the strip gone the sentence arrives whole."""
     canonical = "Documented students' progress for parents during scheduled sessions."
-    text, reason = validate_tailored_bullet(
-        "Documented student progress for parents, translating technical milestones into clear, "
-        "actionable reports to ensure communication efficiency.",
-        canonical,
-        config=RenderConfig(min_rewrite_chars=0),
-        entry_context=canonical,
-    )
-    assert reason is None, reason
-    assert text is not None and text.endswith("into clear, actionable reports."), text
+    tailored = ("Documented student progress for parents, translating technical milestones into clear, "
+                "actionable reports to ensure communication efficiency.")
+    text, reason = validate_tailored_bullet(tailored, canonical, entry_context=canonical)
+    assert reason is None and text == tailored
 
 
 def test_filler_strip_keeps_a_quantified_final_clause() -> None:
@@ -5680,13 +5647,55 @@ def test_interleaved_layout_renders_each_section_exactly_once() -> None:
     assert latex.count("Built the alpha subsystem") == 1
 
 
-def test_interleaved_layout_keeps_education_above_the_entry_sections() -> None:
+@pytest.mark.parametrize("lead", ["alpha", "beta"])
+def test_only_entry_sections_move_and_everything_else_keeps_its_slot(lead: str) -> None:
+    """Template order is Education, Projects, Technical Skills, Work
+    Experience. Whichever entry section leads, Education stays first and
+    Skills stays between the two entry sections."""
     catalog = _interleaved_catalog()
-    selection = StructuredSelection(
-        ranking=[entry.entry_id for entry in catalog.entries], bullets={}
+    ranking = sorted(
+        (entry.entry_id for entry in catalog.entries),
+        key=lambda entry_id: not entry_id.startswith(lead),
     )
-    latex, _report = render_structured_resume(catalog, selection)
-    assert latex.index(r"\section{Education}") < latex.index(r"\section{Projects}")
+    lead_section = "Projects" if lead == "alpha" else "Work Experience"
+    latex, _report = render_structured_resume(
+        catalog, StructuredSelection(ranking=ranking, bullets={})
+    )
+    order = sorted(
+        (
+            r"\section{Education}",
+            r"\section{Projects}",
+            r"\section{Technical Skills}",
+            r"\section{Work Experience}",
+        ),
+        key=latex.index,
+    )
+    assert order[0] == r"\section{Education}"
+    assert order[1] == rf"\section{{{lead_section}}}"
+    assert order[2] == r"\section{Technical Skills}"
+    assert set(order[1::2]) == {r"\section{Projects}", r"\section{Work Experience}"}
+    # Section bodies travel with their headings.
+    education = latex[latex.index(r"\section{Education}") : latex.index(order[1])]
+    assert "Some University" in education
+
+
+def test_trailing_education_stays_last() -> None:
+    """Education written below Skills renders last, after the Skills rewrite."""
+    template = _INTERLEAVED_TEMPLATE.replace(
+        r"\section{Education}", r"\section{Awards}"
+    ).replace(
+        "\\end{document}",
+        "\\section{Education}\n\\textbf{Last University} \\hfill 2028\n\n\\end{document}",
+    )
+    catalog = parse_template_catalog(template)
+    assert catalog is not None
+    latex, _report = render_structured_resume(
+        catalog,
+        StructuredSelection(ranking=[e.entry_id for e in catalog.entries], bullets={}),
+    )
+    body = latex[: latex.index("\\end{document}")]
+    assert body.index(r"\section{Technical Skills}") < body.index(r"\section{Education}")
+    assert body.rstrip().endswith(r"\textbf{Last University} \hfill 2028")
 
 
 # ---------------------------------------------------------------------------
@@ -5698,19 +5707,17 @@ def test_interleaved_layout_keeps_education_above_the_entry_sections() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_weak_opener_is_rejected_so_canonical_stands() -> None:
+def test_a_weak_opener_no_longer_throws_the_rewrite_away() -> None:
+    """One soft verb cost the whole bullet its tailoring (part of 283 fallbacks
+    over 560 replayed builds, 2026-10-01); the rewrite now stands."""
     canonical = (
         r"Maintained clear \textbf{LaTeX} documentation of website workflows "
         r"and operating processes for the municipal team."
     )
-    text, reason = validate_tailored_bullet(
-        r"Supported operational management by maintaining clear \textbf{LaTeX} "
-        r"documentation of website workflows and operating processes.",
-        canonical,
-        entry_context=canonical,
-    )
-    assert text is None
-    assert reason is not None and "weak opener" in reason
+    tailored = (r"Supported operational management by maintaining clear \textbf{LaTeX} "
+                r"documentation of website workflows and operating processes.")
+    text, reason = validate_tailored_bullet(tailored, canonical, entry_context=canonical)
+    assert reason is None and text == tailored
 
 
 def test_weak_opener_allowed_when_canonical_opens_that_way() -> None:
@@ -5745,21 +5752,6 @@ def test_strong_openers_are_untouched_by_the_weak_guard() -> None:
         assert text is not None
 
 
-def test_weak_opener_guard_is_disabled_by_config() -> None:
-    from services.resumes.structured import RenderConfig
-
-    canonical = (
-        r"Maintained clear \textbf{LaTeX} documentation of website workflows "
-        r"and operating processes for the municipal team."
-    )
-    text, reason = validate_tailored_bullet(
-        r"Supported operational management by maintaining clear \textbf{LaTeX} "
-        r"documentation of website workflows and operating processes.",
-        canonical,
-        config=RenderConfig(reject_weak_openers=False),
-        entry_context=canonical,
-    )
-    assert reason is None and text is not None
 
 
 # ---------------------------------------------------------------------------
@@ -5853,15 +5845,19 @@ def test_strong_aggressive_skips_the_canonical_comparison_guards() -> None:
     assert reason is None and text == "Supported operations."
 
 
-def test_normal_mode_applies_the_canonical_comparison_guards() -> None:
-    canonical = (
-        "Maintained clear documentation of website workflows and operating "
-        "processes for the municipal web team."
+def test_normal_mode_still_restores_a_rewrite_that_says_far_less() -> None:
+    """The validator no longer rejects a stub outright; the render compares it
+    with its own canonical and restores that, naming the share it kept."""
+    assert CATALOG is not None
+    entry = max(CATALOG.entries, key=lambda e: len(e.bullets[0]) if e.bullets else 0)
+    bullets = list(entry.bullets)
+    bullets[0] = "Supported operations."
+    _latex, report = render_structured_resume(
+        CATALOG,
+        StructuredSelection(ranking=[entry.entry_id], bullets={entry.entry_id: bullets}),
     )
-    text, reason = validate_tailored_bullet(
-        "Supported operations.", canonical, entry_context=canonical
-    )
-    assert text is None and reason is not None
+    assert any(r.startswith(f"{entry.entry_id}[0]: rewrite kept") for r in report.canonical_fallbacks), \
+        report.canonical_fallbacks
 
 
 def test_aggressive_scales_the_clause_cap_with_the_bullet_cap() -> None:
@@ -7525,7 +7521,10 @@ def test_optional_llm_passes_are_skipped_once_the_build_is_over_its_time_budget(
     job = extract_job_context_from_message("[LinkedIn] Backend Developer\nhttps://example.com/job")
     response = json.dumps({
         "ranking": ["software-engineer-contoso", "data-analyst-fabrikam"],
-        "bullets": {"software-engineer-contoso": ["Engineered C\\# microservices on .NET processing 2M requests daily.", ""]},
+        "bullets": {"software-engineer-contoso": [
+            "Engineered C\\# microservices on .NET processing 2M requests daily.",
+            "Built REST APIs on .NET for the backend services.",
+        ]},
     })
     models = _FakeModelsApi(response)
 
@@ -7577,6 +7576,93 @@ def test_an_empty_json_skeleton_is_not_used_or_cached(tmp_path: Path, monkeypatc
     assert not list((tmp_path / "selections").glob("*.json"))
 
 
+class _ShortThenFullModels(_FakeModelsApi):
+    """Answers the tailoring prompt with `replies` in turn (the last repeats);
+    every other prompt (audits, injection) gets an empty decision."""
+
+    def __init__(self, replies: list[str]) -> None:
+        super().__init__("{}")
+        self.replies = replies
+        self.main_calls = 0
+
+    def generate_content(self, **kwargs):
+        self.calls.append(kwargs)
+        if "<resume_entries>" in str(kwargs.get("contents")):
+            text = self.replies[min(self.main_calls, len(self.replies) - 1)]
+            self.main_calls += 1
+        else:
+            text = "{}"
+
+        class _Response:
+            pass
+
+        _Response.text = text
+        return _Response()
+
+
+def _slot_replies(profile: Path) -> tuple[str, str]:
+    """(one bullet per entry, every slot written) for the profile's template."""
+    catalog = load_structured_profile(profile / "template.tex", profile / "baseinfo.txt")
+    full = {e.entry_id: [f"{b} for the listing" for b in e.bullets] for e in catalog.entries}
+    short = {entry_id: texts[:1] for entry_id, texts in full.items()}
+    ranking = [e.entry_id for e in catalog.entries]
+    return (json.dumps({"ranking": ranking, "bullets": short}),
+            json.dumps({"ranking": ranking, "bullets": full}))
+
+
+def _rewrite_with(models: _FakeModelsApi, profile: Path):
+    job = extract_job_context_from_message("[LinkedIn] Math Teacher\nhttps://example.com/job")
+    return generate_resume_rewrite(
+        settings=GeminiSettings(api_key="test-key", model="gemini-2.5-pro"),
+        job=job,
+        cache_name=None,
+        baseinfo_paths=[profile / "baseinfo.txt"],
+        support_paths=[profile / "instructions.txt"],
+        template_path=profile / "template.tex",
+        scraper=lambda _: _scraped("Teach grade 9 math and science classes", title="Math Teacher"),
+        client_factory=lambda _: _FakeGeminiClient(models),
+    )
+
+
+def test_a_reply_that_leaves_most_bullet_slots_unwritten_asks_the_next_provider(tmp_path: Path, monkeypatch) -> None:
+    """flash-lite answered two thin teaching listings with one bullet per entry
+    (7 of 19 slots) and the page shipped 3 of 16 bullets tailored. A reply that
+    far under rule 1 is passed over for the next provider's."""
+    import services.resumes.listing as listing_module
+
+    monkeypatch.setattr(listing_module, "STRUCTURED_SELECTION_CACHE_DIR", tmp_path / "selections")
+    profile = _profile_copy(tmp_path)
+    short, full = _slot_replies(profile)
+    models = _ShortThenFullModels([short, full])
+
+    result = _rewrite_with(models, profile)
+
+    summary = json.loads(result.rewritten_resume or "{}")
+    assert models.main_calls == 2
+    assert any("bullet slots, asking the next provider" in e for e in summary["provider_errors"])
+    # The full reply is the one taken (and cached for the next build).
+    cached = [json.loads(p.read_text(encoding="utf-8")) for p in (tmp_path / "selections").glob("*.json")]
+    assert [c["raw"] for c in cached] == [full]
+
+
+def test_a_short_reply_still_serves_when_no_provider_writes_more(tmp_path: Path, monkeypatch) -> None:
+    """Passing over a short reply must never cost the build its tailoring:
+    with nothing better on offer it is used, not the deterministic render."""
+    import services.resumes.listing as listing_module
+
+    monkeypatch.setattr(listing_module, "STRUCTURED_SELECTION_CACHE_DIR", tmp_path / "selections")
+    profile = _profile_copy(tmp_path)
+    short, _full = _slot_replies(profile)
+    models = _ShortThenFullModels([short])
+
+    result = _rewrite_with(models, profile)
+
+    summary = json.loads(result.rewritten_resume or "{}")
+    assert models.main_calls > 1
+    assert summary["deterministic_fallback"] is False
+    assert summary["tailored_bullets_used"] >= 1
+
+
 def test_retarget_header_tech_rejects_practices_but_keeps_listed_lowercase_tools() -> None:
     from services.resumes.structured import retarget_header_tech
 
@@ -7590,14 +7676,15 @@ def test_retarget_header_tech_rejects_practices_but_keeps_listed_lowercase_tools
     assert r"\textit{PCB, oscilloscopes, pytest}" in new_header
 
 
-def test_a_filler_strip_that_leaves_a_stub_falls_back_to_canonical() -> None:
+def test_a_purpose_clause_rewrite_is_no_longer_cut_to_a_stub() -> None:
+    """The strip once cut this at "to streamline", left "Coordinated
+    cross-functional workflows." and fell back to canonical."""
     from services.resumes.structured import validate_tailored_bullet
 
     canonical = "Led cross-functional workflows, managing team communications and professional email outreach."
     text = "Coordinated cross-functional workflows to streamline team reviews and professional outreach."
     sanitised, reason = validate_tailored_bullet(text, canonical)
-    assert sanitised is None
-    assert reason.startswith("appended filler clause")
+    assert reason is None and sanitised == text
 
 
 def test_jd_tool_extraction_skips_reference_labels_and_dotted_duplicates() -> None:
@@ -7964,3 +8051,74 @@ def test_inject_metrics_sends_the_directive_to_the_provider(monkeypatch) -> None
     assert status == "ok:stub"
     assert len(sent) == 1 and "no made-up numbers" in sent[0]
     assert selection.bullets[entry.entry_id] == before
+
+def test_jd_echo_tail_cuts_only_listing_padding() -> None:
+    """A closing purpose clause in the listing's words, absent from the
+    entry's facts, goes; grounded clauses, figures and outcomes stay."""
+    from services.resumes.structured import _content_words, strip_jd_echo_tail
+
+    jd = _content_words(
+        "We bring live production to broadcasters worldwide. Strong communication "
+        "and organization skills. Support vendor qualification reviews."
+    )
+    grounding = _content_words(
+        "Built a C++ video pipeline on embedded Linux; cut frame latency by 30%."
+    )
+    padded = (
+        "Built a \textbf{C++} video pipeline on embedded Linux, demonstrating "
+        "strong \textbf{communication} and \textbf{organization} skills."
+    )
+    assert strip_jd_echo_tail(padded, jd, grounding) == (
+        "Built a \textbf{C++} video pipeline on embedded Linux."
+    )
+    assert strip_jd_echo_tail(
+        "Wrote vendor test plans for the video pipeline to support vendor qualification reviews.",
+        jd, grounding,
+    ) == "Wrote vendor test plans for the video pipeline."
+    # The entry's own facts: the clause is the work, not padding.
+    grounded = "Profiled the video pipeline on embedded Linux, ensuring frame latency stayed low."
+    assert strip_jd_echo_tail(grounded, jd, grounding) == grounded
+    # A figure makes it a result ("supporting eight student programs").
+    counted = "Built a C++ video pipeline on embedded Linux, supporting eight broadcasters worldwide."
+    assert strip_jd_echo_tail(counted, jd, grounding) == counted
+    # Outcome verbs are never candidates, however listing-flavoured.
+    outcome = "Built a C++ video pipeline on embedded Linux, reducing broadcasters' production load."
+    assert strip_jd_echo_tail(outcome, jd, grounding) == outcome
+    # Nothing worth keeping before the clause: leave it for the model's call.
+    stub = "Built pipelines, demonstrating strong communication and organization skills."
+    assert strip_jd_echo_tail(stub, jd, grounding) == stub
+
+
+def test_strong_aggressive_render_cuts_a_listing_echo_tail() -> None:
+    """Strong-aggressive returns from the validator early, so the cut has to
+    happen at render, where the listing text is in hand (Ross Video C++:
+    echoed tails cost the page whole bullets, 2026-10-07)."""
+    from dataclasses import replace as dc_replace
+
+    assert CATALOG is not None
+    config = dc_replace(CATALOG.render_config, strong_aggressive=True, aggressive=True)
+    catalog = dc_replace(CATALOG, render_config=config)
+    padding = "demonstrating strong communication and organization skills for broadcasters worldwide"
+    entry = next(
+        e for e in catalog.entries
+        if e.bullets and "\\textbf{" in e.bullets[0]
+        and not ({"communication", "organization", "broadcasters"}
+                 & set(" ".join(e.bullets).lower().split()))
+    )
+    canonical = entry.bullets[0].rstrip(". ")
+    # The listing names the bullet's own tools, so the rewrite is accepted
+    # and only the tail is in question.
+    tools = re.findall(r"\\textbf\{([^}]*)\}", canonical)
+    jd = (
+        f"Developer: {', '.join(tools)}. {padding.capitalize()}. "
+        "Bring live production to broadcasters worldwide."
+    )
+    selection = StructuredSelection(
+        keywords=tools,
+        bullets={entry.entry_id: [f"{canonical}, {padding}."]},
+    )
+    latex, report = render_structured_resume(catalog, selection, jd_text=jd)
+    assert report.tailored_bullets_used >= 1, report.canonical_fallbacks
+    assert canonical in latex
+    assert "broadcasters" not in latex
+    assert "demonstrating strong" not in latex

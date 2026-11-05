@@ -180,28 +180,38 @@ def test_render_config_reads_grounding_audit_flag(tmp_path) -> None:
 # ── _audit_selection_grounding (provider loop) ───────────────────────────────
 
 
-def test_audit_strips_flagged_bullet_via_fake_provider(catalog, monkeypatch) -> None:
-    entry = catalog.entries[0]
-    selection = _selection(catalog)
+def _audit_with_verdict(catalog, monkeypatch, bullet: str, phrase: str):
+    selection = _selection(catalog, bullet)
     seen_prompts: list[str] = []
 
     def fake_gemini(settings, prompt, cache_name, client_factory, model_override=None, json_response=False, **_kwargs):
         seen_prompts.append(prompt)
-        return json.dumps(
-            {"verdicts": [{"id": 0, "fabricated": True, "phrase": "industrial compliance"}]}
-        )
+        return json.dumps({"verdicts": [{"id": 0, "fabricated": True, "phrase": phrase}]})
 
     monkeypatch.setattr(listing, "_generate_with_gemini", fake_gemini)
-    status, flagged = listing._audit_selection_grounding(
-        _settings(), catalog, selection, None
-    )
-    assert status == "ok:gemini-flash"
-    assert flagged == [
-        f"{entry.entry_id}[1]: ungrounded domain claim 'industrial compliance'"
-    ]
+    status, flagged = listing._audit_selection_grounding(_settings(), catalog, selection, None)
+    assert status.startswith("ok:gemini-flash")
+    assert len(seen_prompts) == 1 and bullet in seen_prompts[0]
+    return selection, flagged
+
+
+def test_audit_reverts_an_invented_figure_via_fake_provider(catalog, monkeypatch) -> None:
+    """The check the owner kept (2026-10-01): an invented count still blanks
+    the bullet so its canonical renders."""
+    entry = catalog.entries[0]
+    bullet = "Documented the widget pipeline across 12 plants for compliance audits."
+    selection, flagged = _audit_with_verdict(catalog, monkeypatch, bullet, "across 12 plants")
+    assert flagged == [f"{entry.entry_id}[1]: ungrounded domain claim 'across 12 plants'"]
     assert selection.bullets[entry.entry_id][1] == ""
-    assert len(seen_prompts) == 1
-    assert REWRITTEN in seen_prompts[0]
+
+
+def test_audit_keeps_a_soft_domain_claim_in_every_mode(catalog, monkeypatch) -> None:
+    """Lowercase domain wording is emphasis, not a false fact an interviewer
+    can catch; normal mode used to revert it (the "puritanical" checks)."""
+    entry = catalog.entries[0]
+    selection, flagged = _audit_with_verdict(catalog, monkeypatch, REWRITTEN, "industrial compliance")
+    assert flagged == []
+    assert selection.bullets[entry.entry_id][1] == REWRITTEN
 
 
 def test_audit_fail_open_when_all_providers_fail(catalog, monkeypatch) -> None:
@@ -317,3 +327,23 @@ def test_a_trim_never_backs_up_over_a_list_or_leaves_an_article() -> None:
     assert _cut_flagged_final_clause(grid, "Canadian energy grid").endswith("sustainable power.")
     parens = "Maintained qualification dashboards and project reports using Python, Excel, and Microsoft 365 (Teams, OneDrive, SharePoint for 40 users)."
     assert _cut_flagged_final_clause(parens, "SharePoint for 40 users") is None
+
+
+def test_a_trim_backs_up_to_the_clause_opener_so_no_modifier_dangles() -> None:
+    """Flags quote the claim's noun phrase, not its clause; cutting at the
+    quote left "...to support reliable." and "...and driving impactful."
+    (v1var replay, 2026-10-01)."""
+    from services.resumes.structured import _cut_flagged_final_clause as cut
+
+    docker = r"Trained predictive financial models in \textbf{TensorFlow} and \textbf{scikit-learn} on streaming data to support management decision-making."
+    assert cut(docker, "management decision-making").endswith(r"\textbf{scikit-learn} on streaming data.")
+    driving = "Managed operations for the TM-24 electric powertrain integration across 3 sub-systems, ensuring alignment with safety standards and driving impactful learning results."
+    assert cut(driving, "learning results").endswith("ensuring alignment with safety standards.")
+    lab = "Designed a UART controller in Verilog with a 16x oversampling baud rate generator, achieving 115,200 bps data sampling accuracy in a simulated software lab environment."
+    assert cut(lab, "simulated software lab environment").endswith("data sampling accuracy.")
+    # A claim that already opens its clause is cut where it starts.
+    banks = "Built and deployed machine learning pipelines for fraud scoring across 40 retail banks."
+    assert cut(banks, "across 40 retail banks") == "Built and deployed machine learning pipelines for fraud scoring."
+    # A noun "-ing" word mid-phrase is not an opener.
+    noun = "Built and deployed real-time data pipelines in Python and SQL for the machine learning 12-hospital rollout."
+    assert cut(noun, "12-hospital rollout") == "Built and deployed real-time data pipelines in Python and SQL."

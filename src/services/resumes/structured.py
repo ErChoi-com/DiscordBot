@@ -55,6 +55,17 @@ MAX_BULLET_CHARS = 400
 # must carry at least this multiple of the text in the canonical slots it
 # stands in for; anything thinner keeps the trailing slots so the page fills.
 STRONG_DEPTH_LENGTH_RATIO = 1.0
+# Least share of its canonical bullet's visible text a rewrite may render with.
+# A rewrite can say the same thing in other words; it may not say much less.
+# Every tail cut (the filler-clause strip, the grounding audit's clause trim,
+# the repeated-outcome trim) shortens text without knowing what the canonical
+# carried, and over 600 builds (2026-09) the filler strip alone left 548 of its
+# 2,073 bullets under 60% of the canonical — "…in 64 KiB-aligned regions."
+# where the original went on to say what that bought. Bullets the model wrote
+# whole sit at a median 1.15x and 3% fall under the line, so it only catches a
+# bullet that lost its substance. Below it, the canonical bullet renders: the
+# candidate's own complete sentence beats a tailored stub.
+MIN_REWRITE_CANONICAL_SHARE = 0.6
 # Entry headers a page carries before strong-aggressive starts charging them
 # against the character budget (see _estimated_chars).
 STRONG_FREE_ENTRY_HEADERS = 6
@@ -100,39 +111,8 @@ MIN_ENTRY_DEPTH = 2
 MAX_ENTRY_DEPTH = 4
 # Least bullets a page keeps after exclusions/domain gating (capacity rollback).
 MIN_PAGE_BULLETS = MIN_VISIBLE_BULLETS
-# Page-fit model for strong-aggressive: visible characters that fit on one
-# rendered bullet line, and the number of bullet lines a single page holds.
-# Calibrated 2026-08-26 against 28 compiled builds (see _estimated_bullet_lines).
-BULLET_LINE_CHARS = 95
-MAX_BULLET_LINES = 31
 # LaTeX markup that takes no width on the page.
 _LATEX_MARKUP_PATTERN = re.compile(r"\\[a-zA-Z]+\*?|[{}]")
-# Appended "…, demonstrating <posting phrase>" clauses are keyword padding in a
-# trench coat. If the canonical bullet did not use the construction, the tail
-# clause is stripped and the rest of the rewrite kept (rejecting the whole
-# bullet threw away otherwise-good tailoring). The second group covers the
-# empty purpose-clause tails HR review flagged ("…, ensuring clean, performant
-# rendering", "…, driving successful customer relations"): gerunds that assert
-# an outcome without adding a fact.
-# The connector set includes bare "to": review of real builds found the same
-# empty tail arriving as a purpose clause ("… to support office service
-# delivery") as often as a gerund one, and the verb alternation therefore
-# covers the infinitive as well as the -ing form.
-FILLER_CLAUSE_PATTERN = re.compile(
-    r"(?:,|\band|\bwhile|\bto)\s+("
-    r"demonstrat(?:ing|e)|showcas(?:ing|e)|highlight(?:ing)?|underscor(?:ing|e)"
-    r"|evidenc(?:ing|e)|exemplif(?:ying|y)|ensur(?:ing|e)|enabl(?:ing|e)"
-    r"|support(?:ing)?|driv(?:ing|e)|prioriti[sz](?:ing|e)|facilitat(?:ing|e)"
-    r"|streamlin(?:ing|e)|empower(?:ing)?|exercis(?:ing|e)|align(?:ing)?"
-    r"|uphold(?:ing)?|leverag(?:ing|e)|reflect(?:ing)?|embod(?:ying|y)"
-    r"|provid(?:ing|e)|contribut(?:ing|e)|foster(?:ing)?|promot(?:ing|e)"
-    # "serve" is deliberately absent: "to serve model inference" / "serving
-    # 10k users" names real function far more often than empty purpose.
-    r"|help(?:ing)?|assist(?:ing)?|allow(?:ing)?"
-    r")\b",
-    re.IGNORECASE,
-)
-
 STRUCTURED_CONFIG_FILENAME = "structured_config.json"
 STRUCTURED_GUIDANCE_FILENAME = "instructions.txt"
 
@@ -211,20 +191,6 @@ METRIC_CATEGORY_LABEL_PATTERN = re.compile(
 # or solo ownership (an "Ownership:" baseinfo line counts as the profile
 # author's explicit license). Demote-not-veto — the verb is swapped for an
 # active collaborative one and the rest of the rewrite is kept.
-# Openers that describe proximity to work rather than doing it. Recruiter
-# guidance is consistent that these are the weakest way to start a bullet, and
-# OWNERSHIP_VERB_SWAPS only guards the opposite failure (a rewrite claiming
-# MORE than the grounding supports). Observed live: canonical "Maintained clear
-# LaTeX documentation…" came back as "Supported operational management by
-# maintaining clear LaTeX documentation…" — strictly weaker for the same facts.
-WEAK_OPENING_VERBS = frozenset(
-    {
-        "assisted", "aided", "helped", "worked", "participated", "supported",
-        "used", "utilized", "utilised", "learned", "gained", "observed",
-        "shadowed", "attended", "engaged",
-    }
-)
-
 # Present/imperative resume openers and their past forms. The tense guard used
 # to work only by stem-matching the canonical opener, which silently missed a
 # bullet whenever the model returned its bullets in a different order — index
@@ -295,20 +261,6 @@ class RenderConfig:
     #   "selection" — no rewrites at all; every bullet renders canonical.
     rewrite_scope: str = "full"
     limited_rewrite_bullets: int = 5
-    # Floor on rewrite substance. A rewrite that collapses an achievement into
-    # a tool stub ("Deployed \textbf{Tableau} and \textbf{Power BI}
-    # dashboards.") spends a line of a one-page resume naming products and
-    # stating no outcome — strictly worse than the canonical text it replaced,
-    # and the shape recruiter guidance calls neither measurable nor
-    # searchable. Below this many characters a rewrite is rejected so the
-    # bullet falls back to canonical, UNLESS it carries a real figure: a short
-    # quantified bullet ("…, reducing coordination delays by 14%") is the best
-    # line on the page, not the worst. 0 disables the floor entirely.
-    min_rewrite_chars: int = 95
-    # Reject a rewrite that opens with a proximity verb (Supported, Assisted,
-    # Worked on) when the canonical bullet did not — the fallback text is the
-    # stronger line. Never fires when the canonical opens that way itself.
-    reject_weak_openers: bool = True
     # Whether a rewrite may state a figure the profile never supplied.
     # Enabled by profile-owner decision (2026-08-25): invented metrics are
     # acceptable on this bot's output. The duplicate-metric guard still
@@ -623,6 +575,11 @@ class TemplateCatalog:
     baseinfo_blocks: dict[str, str] = field(default_factory=dict)
     # Candidate-level facts (the baseinfo header before the first == section).
     baseinfo_profile: str = ""
+    # Every live section name in template order. The render keeps this order:
+    # only entry sections trade places among their own slots, everything else
+    # stays where the template put it. Empty (hand-built catalogs) falls back
+    # to head sections, entry sections, tail.
+    section_layout: tuple[str, ...] = ()
 
     def entry(self, entry_id: str) -> TemplateEntry | None:
         for item in self.entries:
@@ -786,6 +743,56 @@ def _live_section_matches(body: str) -> list[re.Match[str]]:
     return live
 
 
+def _split_live_sections(text: str) -> list[tuple[str, str]]:
+    """Split verbatim section text into (section name, section text) chunks.
+
+    Text before the first live \\section (or text with none) comes back as one
+    chunk named "".
+    """
+    if not text.strip():
+        return []
+    matches = _live_section_matches(text)
+    chunks: list[tuple[str, str]] = []
+    lead = text[: matches[0].start()] if matches else text
+    if lead.strip():
+        chunks.append(("", lead.strip("\n")))
+    for index, match in enumerate(matches):
+        end = matches[index + 1].start() if index + 1 < len(matches) else len(text)
+        chunks.append((match.group(1).strip(), text[match.start() : end].strip("\n")))
+    return chunks
+
+
+def _arrange_sections(catalog: "TemplateCatalog", entry_chunks: list[str], tail: str) -> str:
+    """Join the rendered sections in template order.
+
+    Entry sections fill the template's entry-section slots in the order the
+    render chose, so Experience and Projects can trade places. Every other
+    section (Education, Skills, Awards…) keeps the slot the template gave it.
+    """
+    head = _split_live_sections(catalog.head_sections)
+    if not catalog.section_layout:
+        return "\n\n".join(
+            [text for _, text in head] + entry_chunks + ([tail] if tail else [])
+        )
+    pending_entries = iter(entry_chunks)
+    pending_verbatim: dict[str, list[str]] = {}
+    for name, text in head + _split_live_sections(tail):
+        pending_verbatim.setdefault(name, []).append(text)
+    placed: list[str] = []
+    for name in catalog.section_layout:
+        if name in catalog.entry_sections:
+            chunk = next(pending_entries, None)
+        else:
+            queue = pending_verbatim.get(name)
+            chunk = queue.pop(0) if queue else None
+        if chunk:
+            placed.append(chunk)
+    # Anything the layout had no slot for still renders, at the end.
+    placed += list(pending_entries)
+    placed += [text for queue in pending_verbatim.values() for text in queue]
+    return "\n\n".join(placed)
+
+
 def parse_template_catalog(template_text: str) -> TemplateCatalog | None:
     """Parse a template that follows the `% [category]` entry convention.
 
@@ -841,9 +848,9 @@ def parse_template_catalog(template_text: str) -> TemplateCatalog | None:
     if not entries:
         return None
 
-    # Interleaved non-entry sections collapse to the end rather than holding
-    # their original position: entry sections render grouped, so preserving
-    # exact interleaving would mean re-ordering the entries around them.
+    # Kept as two strings because the Skills rewriters work on the tail as a
+    # whole; the render splits them back into sections and puts each one at
+    # its template position via section_layout.
     tail = "\n\n".join(text for text in tail_section_texts if text)
     head_sections = "\n\n".join(text for text in head_section_texts if text)
 
@@ -865,6 +872,7 @@ def parse_template_catalog(template_text: str) -> TemplateCatalog | None:
         tail=tail,
         section_headers=section_headers,
         section_chrome=section_chrome,
+        section_layout=tuple(match.group(1).strip() for match in sections),
     )
 
 
@@ -1332,7 +1340,8 @@ ATS_VENDOR_NAMES = (
     "applicantpro", "ashby", "bamboohr", "breezy", "greenhouse", "icims",
     "jazzhr", "jobvite", "lever", "oracle", "paylocity", "personio",
     "recruitee", "rippling", "smartrecruiters", "teamtailor", "workable",
-    "workday", "taleo", "myworkdayjobs",
+    "workday", "taleo", "myworkdayjobs", "ukg", "ultipro", "adp", "eightfold",
+    "gem", "manatal", "pinpoint",
 )
 _ATS_FOOTER = re.compile(
     r"(?i)powered by\s+(?:" + "|".join(ATS_VENDOR_NAMES) + r")\b\S*(?:\s+[A-Za-z0-9]{5,})?"
@@ -1420,7 +1429,14 @@ _BOILERPLATE_FAMILY_CUES = tuple(re.compile(pattern, re.I) for pattern in (
 # The negative lookbehind keeps a dotted acronym in one piece: without it
 # "Protected individuals under 8 U.S.C. apply." split after "U.S.C.", and
 # scrubbing the statute clause left a bare "apply." behind.
-_SENTENCE_BREAK = re.compile(r"(?<![A-Z]\.[A-Z]\.)(?<=[.!?])\s+")
+#
+# A line break ends a sentence too. Bullet lists rarely carry full stops, so
+# without it a whole list read as ONE sentence, and a single "paid time off"
+# bullet deleted every requirement above it: Robinhood's "Swift ... UIKit ...
+# Core Animation" list went whole. On 304 held-out postings this scrub was
+# removing 6.5% of the content characters before any model saw them
+# (scripts/posting_terms_e2e.py, 2026-10-07).
+_SENTENCE_BREAK = re.compile(r"(?<![A-Z]\.[A-Z]\.)(?<=[.!?])\s+|[ \t]*\n\s*")
 # Clause openers a boilerplate tail can hide behind inside a flattened run:
 # "... Open source projects Applicants : Qualcomm is an equal opportunity
 # employer."  Cutting from the colon keeps the requirements in front of it.
@@ -1476,8 +1492,22 @@ def _scrub_boilerplate_families(text: str) -> str:
     # of a deleted sentence would otherwise leave a double space behind.
     return re.sub(r"[ \t]{2,}", " ", "".join(kept)).strip()
 
-def strip_listing_plumbing(text: str) -> str:
-    """Remove scrape artifacts, then let the fine-tuned MiniLM judge content."""
+def strip_listing_plumbing(text: str, *, drop_company_context: bool = False) -> str:
+    """Remove scrape artifacts, then let the posting head judge content."""
+    from services.resumes import posting_terms
+
+    scrubbed = _scrub_listing_plumbing(text)
+    # With the term tagger deployed, a posting's encoder pass is the tagger's:
+    # it leaves the pooled vectors the posting head reads below in the engine
+    # cache, and the JD tool picks later in the build read its spans back. In
+    # the other order a build encoded the posting three times (~2 s each on
+    # the bot's CPU). Without a tagger this returns at once.
+    posting_terms.posting_terms(scrubbed)
+    return retain_resume_relevant_text(scrubbed, drop_company_context=drop_company_context)
+
+
+def _scrub_listing_plumbing(text: str) -> str:
+    """Scrape artifacts out (URLs, ATS and board footers, postcodes, boilerplate families); no model."""
     text = URL_IN_TEXT_PATTERN.sub(" ", "\n".join(
         line for line in text.splitlines()
         if not re.match(r"\s*(?:Source site|Posting URL|Apply URL)\s*:", line, re.I)
@@ -1503,12 +1533,11 @@ def strip_listing_plumbing(text: str) -> str:
     # here covers both callers.
     # Contact footers: "ON L5L 0B9" put "L5L" on a resume as a tool.
     text = re.sub(r"\b[A-Z]\d[A-Z] ?\d[A-Z]\d\b|\S+@\S+\.\w+", " ", text).strip()
-    text = _scrub_boilerplate_families(text)
-    return retain_resume_relevant_text(text)
+    return _scrub_boilerplate_families(text)
 
 
 def excerpt_job_description(
-    description: str, limit: int = JOB_DESCRIPTION_EXCERPT_CHARS
+    description: str, limit: int = JOB_DESCRIPTION_EXCERPT_CHARS, *, drop_company_context: bool = False
 ) -> str:
     """Budgeted excerpt that keeps requirement text from beyond the head cut.
 
@@ -1519,7 +1548,7 @@ def excerpt_job_description(
     same budget, spend ~55% on the head and the rest on requirement-shaped
     sentences salvaged from the truncated portion.
     """
-    description = strip_listing_plumbing(description)
+    description = strip_listing_plumbing(description, drop_company_context=drop_company_context)
     if len(description) <= limit:
         return description
 
@@ -1681,6 +1710,7 @@ _KNOWN_DOMAIN_TERMS = frozenset({
     "wcag", "aoda", "ada compliance", "pmp", "capm", "prince2 practitioner",
     "p.eng", "eit", "leed", "rics", "mls", "cmhc",
 })
+_CURATED_LOWER = frozenset(t.lower() for t in _KNOWN_TECH_TERMS | _KNOWN_DOMAIN_TERMS)
 
 
 # Entries above that are also ordinary English in posting prose, so a bare
@@ -1697,9 +1727,7 @@ _KNOWN_DOMAIN_TERMS = frozenset({
 # two silently demoted NX, Inventor, Canva and ERP out of the top skills tier
 # for profiles that genuinely list them, which is a regression against HEAD
 # for every mechanical, design and operations profile.
-_DOMAIN_AMBIGUOUS = frozenset({
-    "nx", "sem", "his", "sage", "prism", "clever", "inventor", "triage",
-    "asme", "square pos", "canva", "erp", "cpt",
+_CONCEPT_NOT_TOOL = frozenset({
     # Architecture concepts, not tools anyone "has". The original author had
     # already put "rest" in _SKIP_JD_INJECT for exactly this reason; these are
     # the same class and the shape pass reaches them because they are short
@@ -1716,6 +1744,17 @@ _DOMAIN_AMBIGUOUS = frozenset({
     "saas", "paas", "iaas", "b2b", "b2c", "kpi", "kpis", "roi", "sla",
     "sop", "sops", "ux", "ui", "http", "https", "url",
 })
+# The word collisions, plus the concepts. The trained term tagger reads the
+# sentence, so only the concepts gate its output (structured._tagged_jd_tools).
+_DOMAIN_AMBIGUOUS = frozenset({
+    "nx", "sem", "his", "sage", "prism", "clever", "inventor", "triage",
+    "asme", "square pos", "canva", "erp", "cpt",
+}) | _CONCEPT_NOT_TOOL
+# The concepts the tagger's output is gated on. REST joins them here rather
+# than in _CONCEPT_NOT_TOOL: it already sits in _SKIP_JD_INJECT, and
+# _DOMAIN_AMBIGUOUS must stay disjoint from that table (it also ranks the
+# candidate's own skills).
+_TAGGED_CONCEPTS = _CONCEPT_NOT_TOOL | {"rest"}
 
 
 _SKIP_JD_INJECT = frozenset({
@@ -2011,6 +2050,121 @@ def _jd_token_names_a_tool(token: str) -> str | None:
 
 
 def _extract_jd_tools(description: str, skill_anchors: tuple[str, ...]) -> list[str]:
+    """Named tools/systems/standards/methods this listing asks for, in ANY field.
+
+    The trained term tagger (posting_terms) decides when it is deployed and
+    the encoder runs; otherwise the curated-and-shape rules below. On 304
+    postings from employers the tagger never saw, against Opus labels, the
+    rules found 32% of the terms at 54% exact precision and the tagger 75% at
+    63% (scripts/posting_terms_e2e.py, 2026-10-07).
+    """
+    from services.resumes import posting_terms
+
+    tagged = posting_terms.posting_terms(_scrub_listing_plumbing(description))
+    if tagged is not None:
+        return _tagged_jd_tools(description, tagged, skill_anchors)
+    return _rules_jd_tools(description, skill_anchors)
+
+
+def _listing_metadata_words(description: str) -> tuple[set[str], set[str], str]:
+    """(employer and location words, title words, body text lowercased) of a listing."""
+    # The employer names itself in its EEO line ("LDC is an equal opportunity
+    # employer") even when the scrape has no Company field.
+    fixed = {word.lower() for match in _EEO_EMPLOYER.finditer(description) for word in match.group(1).split()}
+    title: set[str] = set()
+    body: list[str] = []
+    for line, header in _listing_lines(description):
+        field = header.group(1).lower() if header else ""
+        if field in {"company", "location"}:
+            fixed.update(re.findall(r"[A-Za-z][A-Za-z0-9.+#-]*", header.group(2).lower()))
+        elif field == "title":
+            title.update(re.findall(r"[A-Za-z][A-Za-z0-9.+#-]*", header.group(2).lower()))
+        else:
+            body.append(line.lower())
+    return fixed, title, "\n".join(body)
+
+
+def _tagged_jd_tools(
+    description: str, tagged, skill_anchors: tuple[str, ...], drops: list[tuple[str, str]] | None = None,
+) -> list[str]:
+    """The tagger's terms through the gates that still mean something for it.
+
+    Order is the tagger's (TOOL, STANDARD, METHOD; then most-repeated), and
+    each term is a posting_terms.JDTerm carrying its type and confidence for
+    the Skills gate. `drops`, when given, collects (term, reason) for what a
+    gate removed. Measured on 304 held-out postings (scripts/posting_terms_e2e.py):
+
+    - CREDENTIAL terms are left out, as the rules leave out _JD_CREDENTIALS:
+      a licence is a fact about the candidate, not a tool to inject.
+    - Employer and location words are dropped. Title words only when the body
+      never uses the term: suppressing every title word, as the rules do,
+      threw away "Java" for a "Java Developer" posting, and two thirds of what
+      that gate dropped were real terms.
+    - _SKIP_JD_INJECT and the word-collision half of _DOMAIN_AMBIGUOUS are NOT
+      applied. They exist because a list match cannot tell "Spring 2027" from
+      the framework; the tagger reads the sentence, and 96% of what those
+      lists dropped from its output were real terms (Postman, Spring, Airflow,
+      Go). The concept words (_TAGGED_CONCEPTS: API, REST, UI, KPI) still
+      are: they name no tool anyone has.
+    """
+    from services.resumes.posting_terms import JDTerm
+
+    anchor_lower = {a.lower() for a in skill_anchors}
+    suppressed, title_words, body = _listing_metadata_words(description)
+    seen: set[str] = set()
+    tools: list[str] = []
+
+    def drop(term: str, reason: str) -> None:
+        if drops is not None:
+            drops.append((term, reason))
+
+    for term in tagged:
+        text = term.text.strip().strip(".,;:()[]{}'\"/-").strip()
+        low = " ".join(text.lower().split())
+        if len(low) < 2 or low in seen:
+            continue
+        if term.kind == "CREDENTIAL":
+            drop(text, "credential")
+            continue
+        if low in anchor_lower:
+            drop(text, "anchor")
+            continue
+        words = re.findall(r"[a-z0-9][a-z0-9.+#-]*", low)
+        if words and all(w in suppressed for w in words):
+            drop(text, "metadata")
+            continue
+        if (
+            words and all(w in title_words or w in suppressed for w in words)
+            and not re.search(rf"(?<![a-z0-9]){re.escape(low)}(?![a-z0-9])", body)
+        ):
+            drop(text, "title-only")
+            continue
+        if low in _TAGGED_CONCEPTS:
+            drop(text, "concept")
+            continue
+        if not names_a_skill(text):
+            drop(text, "not-a-skill")
+            continue
+        # A METHOD is a practice ("software testing", "analysis", "engineering"),
+        # and this list feeds the off-domain gate, bullet bolding and the
+        # prompt's borrow allowance, all built for named things. Uncurated
+        # methods were 174 of 293 terms over 30 trial builds and took the share
+        # of rewrites kept from 86% to 74% (3 builds up, 17 down), almost all
+        # through "listing tool on an off-domain entry". Named methods the
+        # rules also emit (Agile, Scrum, CI/CD, DevOps) still pass; the rules'
+        # own refusals (Lean, Six Sigma, ITIL, PMP) hold for them too.
+        if term.kind == "METHOD" and (
+            (low not in _KNOWN_TECH_TERMS and low not in _KNOWN_DOMAIN_TERMS)
+            or low in _SKIP_JD_INJECT or low in _DOMAIN_AMBIGUOUS or low in _JD_CREDENTIALS
+        ):
+            drop(text, "method")
+            continue
+        seen.add(low)
+        tools.append(JDTerm(text, term.kind, term.confidence))
+    return tools
+
+
+def _rules_jd_tools(description: str, skill_anchors: tuple[str, ...]) -> list[str]:
     """Named tools/systems/standards this listing asks for, in ANY field.
 
     Two passes, in this order on purpose:
@@ -2043,7 +2197,9 @@ def _extract_jd_tools(description: str, skill_anchors: tuple[str, ...]) -> list[
     anchor_lower = {a.lower() for a in skill_anchors}
     seen: set[str] = set()
     tools: list[str] = []
-    for term in sorted(_KNOWN_TECH_TERMS | _KNOWN_DOMAIN_TERMS, key=len, reverse=True):
+    # Ties broken alphabetically: set order changes with the hash seed, which
+    # made the injected tools differ between two runs on the same posting.
+    for term in sorted(_KNOWN_TECH_TERMS | _KNOWN_DOMAIN_TERMS, key=lambda t: (-len(t), t)):
         if term in anchor_lower or len(term) < 3:
             continue
         if (
@@ -2678,7 +2834,9 @@ def build_structured_prompt(
         + "\n<job>\n"
         f"Title: {job_title}\n"
         f"Highlights:\n{highlight_lines}\n"
-        f"Description excerpt:\n{excerpt_job_description(job_description)}\n"
+        # Company copy goes: the model lifted it into bullet tails. The JD
+        # tools were already read from the full description above.
+        f"Description excerpt:\n{excerpt_job_description(job_description, drop_company_context=True)}\n"
         "</job>\n\n"
         "<resume_entries>\n"
         f"{entries_legend}{entries_text}\n"
@@ -3028,6 +3186,10 @@ def extract_listing_keywords(
         body_lines.append(URL_IN_TEXT_PATTERN.sub(" ", clean_line))
     if not title_lower and body_lines:
         title_lower = body_lines[0].lower()
+    # The term tagger below takes the listing as scraped: its gates read the
+    # Company/Location header, and its memo is keyed on the text the JD tool
+    # pick already tagged.
+    listing_text = job_text
     job_text = "\n".join(body_lines)
 
     keywords: list[str] = []
@@ -3095,11 +3257,10 @@ def extract_listing_keywords(
             score += 2
         scores[low] = (score, scores.get(low, (0, display))[1])
 
-    # Model evidence on top of the counts. nomic (the default) has no span
-    # tagger, so it re-scores the strongest candidates the counts already
-    # found: a skill-anchor margin past SKILL_TERM_MARGIN adds +2 -- a
-    # tie-breaker, sized to its held-out 0.77 AUC, not a verdict. The legacy
-    # MiniLM BIO head (SEMANTIC_LEGACY_MINILM=1 only) tags its own spans, +5.
+    # Model evidence on top of the counts. The nomic skill anchors re-score
+    # the strongest candidates the counts already found: a margin past
+    # SKILL_TERM_MARGIN adds +2 -- a tie-breaker, sized to its held-out 0.77
+    # AUC, not a verdict. Spans a term model tags add +5.
     try:
         candidates = [
             original
@@ -3111,7 +3272,16 @@ def extract_listing_keywords(
                 low = term.lower().strip("-/.")
                 cur_score, original = scores[low]
                 scores[low] = (cur_score + 2, original)
-        for term in extract_posting_terms(job_text):
+        # The trained term tagger when it is deployed, through the same gates
+        # the Skills line uses; the legacy MiniLM head otherwise ([] unless
+        # SEMANTIC_LEGACY_MINILM=1).
+        from services.resumes import posting_terms
+
+        tagged = posting_terms.posting_terms(_scrub_listing_plumbing(listing_text))
+        model_terms = (
+            _tagged_jd_tools(listing_text, tagged, ()) if tagged is not None else extract_posting_terms(job_text)
+        )
+        for term in model_terms:
             low = term.lower().strip("-/.")
             if low and low not in _LISTING_STOPWORDS and low not in suppressed:
                 cur_score = scores.get(low, (0, term))[0]
@@ -3748,6 +3918,9 @@ _MARKDOWN_ITALIC_PATTERN = re.compile(r"(?<!\*)\*([^*\s][^*]*?)\*(?!\*)")
 # bare "textbf{" renders literally in the PDF. Preceded-by-letter/backslash
 # guard keeps real words and correctly-escaped commands untouched.
 _BARE_TEXT_COMMAND_PATTERN = re.compile(r"(?<![\\a-zA-Z])(textbf|textit|texttt|emph)\{")
+_PLAIN_TEXT_WRAPPER_PATTERN = re.compile(
+    r"\\(?:text|textrm|textsf|textnormal|textsc|textsl|textup|textmd|mbox|underline)\{([^{}\\]*)\}"
+)
 
 
 def _normalize_llm_bullet_typography(text: str) -> str:
@@ -3785,6 +3958,10 @@ def _normalize_llm_bullet_typography(text: str) -> str:
     text = _MARKDOWN_BOLD_PATTERN.sub(r"\\textbf{\1}", text)
     text = _MARKDOWN_ITALIC_PATTERN.sub(r"\\textit{\1}", text)
     text = _BARE_TEXT_COMMAND_PATTERN.sub(r"\\\1{", text)
+    # Wrappers that only change the font of plain words: "\text{CI/CD}"
+    # rejected 10 otherwise valid rewrites over 60 plain builds (2026-09-29).
+    # The words are the intent; keep them, drop the wrapper.
+    text = _PLAIN_TEXT_WRAPPER_PATTERN.sub(r"\1", text)
     return text
 
 
@@ -4067,76 +4244,17 @@ def validate_tailored_bullet(
         text, listing_keywords, limits.max_bold_per_clause
     )
 
-    # Straight double quotes are wrong LaTeX typography, and quoting a posting
-    # phrase is the same padding as bolting it. Aggressive mode drops this —
-    # it is a wordiness/polish guard, not a truth check.
-    if not limits.aggressive and '"' in text and '"' not in canonical:
-        return None, "quoted posting phrase"
+    # Straight double quotes are wrong LaTeX typography. Dropping them keeps
+    # the rewrite; rejecting it for punctuation threw the tailoring away.
+    if '"' in text and '"' not in canonical:
+        text = " ".join(text.replace('"', "").split())
 
-    # Filler tails are stripped rather than rejecting the whole rewrite: the
-    # tailoring before the connector is usually good work worth keeping. A
-    # degenerate result (almost nothing left) still falls back to canonical.
-    # Aggressive mode skips this entirely — let the model's fuller phrasing
-    # stand, since it is prose-restraint, not a fabrication risk.
-    if not limits.aggressive:
-        filler = FILLER_CLAUSE_PATTERN.search(text)
-        # A tail carrying a REAL figure is an outcome, not padding — ",
-        # ensuring 99.9% uptime" is the quantified result the bullet exists to
-        # state, and stripping it threw away the strongest thing on the line.
-        # Grounded-only on purpose: a fabricated figure that lives just in the
-        # tail must stay strippable, or the number guard below rejects the
-        # whole rewrite instead of salvaging its good front half.
-        if filler:
-            tail_numbers = STANDALONE_NUMBER_PATTERN.findall(
-                text[filler.start() :].replace(",", "")
-            )
-            if limits.allow_invented_metrics:
-                # Provenance is irrelevant when invented figures are permitted,
-                # and requiring grounding here silently undid the metric
-                # injection pass: it phrases outcomes as "…, supporting 4
-                # concurrent rooms", whose number is invented by construction,
-                # so the exemption failed and the guard stripped the very
-                # metric the pass had just added.
-                if tail_numbers:
-                    filler = None
-            else:
-                tail_grounding = set(
-                    STANDALONE_NUMBER_PATTERN.findall(grounding.replace(",", ""))
-                )
-                if tail_numbers and all(
-                    number in tail_grounding for number in tail_numbers
-                ):
-                    filler = None
-        if filler and not FILLER_CLAUSE_PATTERN.search(canonical):
-            stripped = text[: filler.start()].rstrip(" ,;")
-            # The "to" connector can sit mid-clause rather than at a clause
-            # boundary ("…, analogous to supporting client communications"),
-            # and cutting there orphans the adjective that introduced it —
-            # "…in clear, non-technical terms, analogous." reached a rendered
-            # PDF. If what survives ends in a stub clause, drop that too.
-            head, separator, tail = stripped.rpartition(",")
-            remainder = tail.strip()
-            # A stub is one or two orphaned words ("analogous", "similar to"),
-            # never a real clause — and never one carrying a figure, which is
-            # an outcome the bullet exists to state.
-            # Two words only when they end in a connector: "clear, actionable
-            # reports" is an adjective list whose noun must stay (2026-09-15).
-            remainder_words = remainder.split()
-            if (
-                separator
-                and (len(remainder_words) == 1
-                     or (len(remainder_words) == 2
-                         and remainder_words[-1].lower() in {"to", "with", "of", "for", "as", "than", "like"}))
-                and not STANDALONE_NUMBER_PATTERN.search(remainder)
-            ):
-                stripped = head.rstrip(" ,;")
-            # Relative too: "Coordinated cross-functional workflows." survived
-            # the 30-char floor in place of a 10-word original (2026-09-15).
-            if len(stripped) < 30 or len(stripped.split()) < min(6, len(canonical.split()) // 2):
-                return None, f"appended filler clause {filler.group(1).lower()!r}"
-            if not stripped.endswith((".", "!", "?")):
-                stripped += "."
-            text = stripped
+    # No word-list strip of ", ensuring ..." / "to enable ..." tails. It cut
+    # 2,073 of the last 600 builds' bullets mid-thought, grounded content
+    # included, and left 548 under 60% of their original's text: the "bot
+    # stopped writing" pages (2026-10-01). Whether a tail is padding is a
+    # reading judgement left to the model, and restore_thinned_rewrites still
+    # backs any cut a later pass makes.
 
     # Tense repair. Rule 6 tells the model never to borrow the listing's
     # imperative mood, and nothing enforced it: a role that ended in 2024 came
@@ -4173,40 +4291,10 @@ def validate_tailored_bullet(
                 + text[rewrite_lead.end(1) :]
             )
 
-    # Weak-opener guard. Same principle as the substance floor and the metric
-    # rules: a rewrite may not lose a quality the canonical bullet had. If the
-    # canonical already opens this way it is the profile's own voice and
-    # stands — this only catches the rewrite DOWNGRADING a strong opener.
-    if limits.reject_weak_openers and canonical:
-        rewrite_opener = re.match(r"(?:\\(?:textbf|textit|emph)\{)?([A-Za-z]+)", text)
-        canonical_opener = re.match(
-            r"(?:\\(?:textbf|textit|emph)\{)?([A-Za-z]+)", canonical
-        )
-        if (
-            rewrite_opener
-            and rewrite_opener.group(1).lower() in WEAK_OPENING_VERBS
-            and not (
-                canonical_opener
-                and canonical_opener.group(1).lower() in WEAK_OPENING_VERBS
-            )
-        ):
-            return None, f"weak opener {rewrite_opener.group(1)!r}"
-
-    # Substance floor. Runs after filler stripping, so it also catches a
-    # bullet whose only content WAS the padding. A rewrite carrying a real
-    # figure is exempt: "Tracked milestones in \textbf{Microsoft Suite},
-    # reducing coordination delays by 14%" is short and excellent, while
-    # "Deployed \textbf{Tableau} and \textbf{Power BI} dashboards." is short
-    # and empty. Rejection means canonical fallback — the longer, outcome-
-    # bearing text — which is the better line either way.
-    floor = limits.min_rewrite_chars
-    if floor > 0 and len(text) < floor and len(canonical) >= floor:
-        quantified = any(
-            len(number.replace(".", "")) >= DUP_METRIC_MIN_DIGITS
-            for number in STANDALONE_NUMBER_PATTERN.findall(text.replace(",", ""))
-        )
-        if not quantified:
-            return None, "thin rewrite (names tools, states no outcome)"
+    # No weak-opener reject ("Supported", "Utilized") and no absolute length
+    # floor here. Both threw out whole rewrites over one word or a character
+    # count (283 fallbacks over 560 replayed builds); thinness is judged once,
+    # relative to the bullet's own canonical, by restore_thinned_rewrites.
 
     # Numbers are strict on every profile and every mode this code path sees:
     # a significant standalone number in a rewrite must already exist in the
@@ -4616,14 +4704,46 @@ _CHANGE_VERB = re.compile(
 _ANY_DIGIT = re.compile(r"\d")
 
 
-def _claim_needs_reverting(phrase: str, revert_only_high_risk: bool) -> bool:
+#: Who or where the work served: the judge's INVENTED AUDIENCE OR SETTING
+#: category, which reads as a false story in an interview even when lowercase.
+_AUDIENCE_CLAIM = re.compile(
+    r"\b(?:students?|pupils?|learners?|class(?:es|rooms?)?|courses?|lessons?|patients?|"
+    r"clinics?|hospitals?|clients?|customers?|plants?|factor(?:y|ies)|production lines?|"
+    r"warehouses?|stores?|branch(?:es)?|schools?)\b",
+    re.IGNORECASE,
+)
+#: A NAMED thing: an acronym or product-cased token (SCADA, ServiceNow, .NET,
+#: Kotlin), i.e. a capital anywhere but the first letter of an ordinary word,
+#: or a capitalised word the bullet does not open with.
+_NAMED_TOKEN = re.compile(r"(?:\.[A-Za-z]+|[A-Za-z0-9+#]*[A-Z][A-Za-z0-9+#]*)")
+
+
+def _names_something(phrase: str, bullet: str) -> bool:
+    opener = (re.findall(r"[A-Za-z0-9+#.]+", _audit_text(bullet)) or [""])[0]
+    for token in re.findall(r"[A-Za-z0-9+#.]+", phrase):
+        if not _NAMED_TOKEN.fullmatch(token):
+            continue
+        if token[1:] != token[1:].lower() or token.startswith("."):
+            return True  # SCADA, ServiceNow, .NET
+        if token != opener:
+            return True  # Kotlin, Azure, mid-sentence
+    return False
+
+
+def _claim_needs_reverting(phrase: str, revert_only_high_risk: bool,
+                           revert_only_hard_claims: bool = False, bullet: str = "") -> bool:
     """Whether a flagged claim is serious enough to blank the bullet.
 
-    Under the strict policy (normal mode) every flagged claim reverts, because
-    that mode is not licensed to invent anything. Under the light policy
-    (aggressive) only credentials and figures do.
+    Three policies, loosest first:
+    - light (aggressive): only credentials and figures revert.
+    - hard claims (normal mode): those, plus a NAMED system/tool/standard and an
+      invented audience or setting. Soft lowercase domain wording ("mechanical
+      systems", "calibration parameters") stays: reverting it cost normal mode
+      ~2/3 of its canonical fallbacks (80 of 138 over 30 builds, 2026-09-22)
+      for phrases an interviewer reads as emphasis, not as a false fact.
+    - strict: every flagged claim reverts.
     """
-    if not revert_only_high_risk:
+    if not (revert_only_high_risk or revert_only_hard_claims):
         return True
     if not phrase:
         # No phrase means the judge could not say what it objected to. Keep the
@@ -4632,7 +4752,11 @@ def _claim_needs_reverting(phrase: str, revert_only_high_risk: bool) -> bool:
         return True
     if _CREDENTIAL_CLAIM.search(phrase) or _INVENTED_FIGURE.search(phrase):
         return True
-    return bool(_CHANGE_VERB.search(phrase) and _ANY_DIGIT.search(phrase))
+    if _CHANGE_VERB.search(phrase) and _ANY_DIGIT.search(phrase):
+        return True
+    if revert_only_high_risk:
+        return False
+    return bool(_AUDIENCE_CLAIM.search(phrase) or _names_something(phrase, bullet))
 
 
 def _phrase_in_bullet(phrase: str, bullet: str) -> bool:
@@ -4651,6 +4775,7 @@ def apply_grounding_verdicts(
     verdicts: Any,
     revert_only_high_risk: bool = False,
     observed: list[str] | None = None,
+    revert_only_hard_claims: bool = False,
 ) -> list[str]:
     """Blank out bullets the judge flagged so they render canonical.
 
@@ -4659,7 +4784,9 @@ def apply_grounding_verdicts(
     wrong types) are ignored — the audit must never be able to break a build.
 
     With `revert_only_high_risk`, claims outside the credential/figure classes
-    are left standing and appended to `observed` instead. They are recorded
+    are left standing and appended to `observed` instead;
+    `revert_only_hard_claims` also reverts named things and invented
+    audiences (see _claim_needs_reverting). They are recorded
     rather than dropped: a claim the pipeline decided to allow should still be
     inspectable, and counting it as a fallback would misreport a bullet that
     was never reverted.
@@ -4688,7 +4815,17 @@ def apply_grounding_verdicts(
             continue
         phrase = full_phrase[:60]
         detail = f" {phrase!r}" if phrase else ""
-        if not _claim_needs_reverting(phrase, revert_only_high_risk):
+        if not _claim_needs_reverting(phrase, revert_only_high_risk, revert_only_hard_claims,
+                                      str(provided[index])):
+            # Normal mode still drops a soft claim that is only a trailing
+            # clause: the rest of the rewrite loses nothing by it.
+            trimmed = (_cut_flagged_final_clause(str(provided[index]), full_phrase)
+                       if revert_only_hard_claims else None)
+            if trimmed is not None:
+                provided[index] = trimmed
+                if observed is not None:
+                    observed.append(f"{entry_id}[{index}]: trimmed ungrounded clause{detail}")
+                continue
             if observed is not None:
                 observed.append(
                     f"{entry_id}[{index}]: allowed light fabrication{detail}"
@@ -4707,6 +4844,23 @@ def apply_grounding_verdicts(
 
 _CLAUSE_CONNECTORS = {"to", "for", "by", "with", "across", "in", "within", "while", "and", "of", "on", "as", "at",
                       "the", "a", "an", "its", "their", "our"}
+
+
+_CLAUSE_OPENING_PREPOSITIONS = frozenset({
+    "to", "for", "by", "with", "across", "within", "while", "in", "on", "into",
+    "at", "of", "through", "during", "via", "as"})
+
+
+def _opens_clause(word: str, previous: str = ",") -> bool:
+    """Whether `word` starts a trailing purpose/manner clause: a preposition, or
+    a participle ("driving", "ensuring") that follows a comma or a joining
+    word. A bare "-ing" word mid-phrase is usually a noun ("machine learning
+    pipelines"), so it does not count there."""
+    word = word.lower().strip(",;")
+    if word in _CLAUSE_OPENING_PREPOSITIONS:
+        return True
+    joined = previous.endswith(",") or previous.lower() in {"and", "by", "while", "thereby"}
+    return joined and word.endswith("ing")
 
 
 def _cut_flagged_final_clause(bullet: str, phrase: str) -> str | None:
@@ -4729,10 +4883,20 @@ def _cut_flagged_final_clause(bullet: str, phrase: str) -> str | None:
     # by 25%"), never a list: "biosensor, SSD1306 display, and Arduino Nano
     # into…" lost its real last item that way.
     lead = bullet[comma + 1:start].split() if comma != -1 else []
-    if lead and len(lead) <= 6 and (lead[0].lower().endswith("ing") or lead[0].lower() in {"to", "for", "by", "with", "across", "within", "while"}):
+    if lead and len(lead) <= 6 and _opens_clause(lead[0]):
         start = comma
     elif comma != -1 and not lead:
         start = comma
+    elif not _opens_clause(bullet[start:].split()[0], (bullet[:start].split() or [""])[-1]):
+        # No comma opens the clause: back up to the nearest opener just before
+        # the claim, or its modifiers dangle. "services in Docker to support
+        # reliable portfolio analysis" cut at the claim read "...to support
+        # reliable." (v1var, 2026-10-01).
+        window = list(re.finditer(r"\S+", bullet[max(comma, 0):start]))
+        openers = [m for i, m in enumerate(window) if i >= len(window) - 6
+                   and _opens_clause(m.group(), window[i - 1].group() if i else "")]
+        if openers:
+            start = max(comma, 0) + openers[-1].start()
     words = bullet[:start].rstrip(" ,;").split()
     while words and words[-1].lower() in _CLAUSE_CONNECTORS:
         words.pop()
@@ -5200,21 +5364,27 @@ def _unbold_non_jd_terms(
     jd_tools: tuple[str, ...],
     keywords: list[str],
     jd_text: str = "",
+    skill_anchors: tuple[str, ...] = (),
 ) -> str:
-    """Strong-aggressive bolding policy: \\textbf belongs to JD-relevant terms.
+    """Strong-aggressive bolding policy: \\textbf belongs to JD-relevant terms
+    and the profile's own declared skills.
 
     A bold survives when it matches a JD tool / listing keyword, or when the
     phrase appears verbatim (whole-token) in the listing text itself — the
     model reads the FULL description, so its bolds of real JD vocabulary
     (RCFA, Excel, compliance) must not be demoted just because the top-N
-    keyword extraction missed them. Everything else is demoted to plain text:
-    the words stay (the model may write freely to fill the page), the
-    emphasis goes. Demotion also stops soft invented phrases ("process maps")
-    leaking into the Skills reconcile pass.
+    keyword extraction missed them. A bold on a profile skill anchor survives
+    too: a quality-technician or French listing names few tools, and demoting
+    the candidate's real Python/GD&T left strong pages at ~0.6 bolds a bullet
+    against ~1.0 in every other mode (r62st, 2026-10-02). Everything else is
+    demoted to plain text: the words stay, the emphasis goes. Demotion also
+    stops soft invented phrases ("process maps") leaking into the Skills
+    reconcile pass.
     """
     wanted = {t.lower().strip() for t in jd_tools if t.strip()}
     wanted.update(k.lower().strip() for k in keywords if k.strip())
-    if not wanted and not jd_text:
+    anchors = [a.lower().strip() for a in skill_anchors if a.strip()]
+    if not wanted and not jd_text and not anchors:
         return text
     jd_lower = jd_text.lower()
 
@@ -5227,6 +5397,11 @@ def _unbold_non_jd_terms(
         )
         if not relevant and jd_lower and p:
             relevant = bool(_whole_token_search(jd_lower, p))
+        if not relevant and p:
+            relevant = any(
+                p == a or _whole_token_search(a, p) or (len(a) >= 2 and _whole_token_search(p, a))
+                for a in anchors
+            )
         return match.group(0) if relevant else phrase
 
     return re.sub(r"\\textbf\{([^}]*)\}", _keep, text)
@@ -5450,6 +5625,31 @@ def skill_is_adjacent(term: str, owned_terms) -> bool:
 
 
 MAX_INJECTED_SKILLS = 4
+# A tagger term at or above this confidence passes the bare-acronym gate
+# without being curated: 86% of such uncurated acronyms were real terms on 304
+# held-out postings, against 77% at any confidence (scripts/posting_terms_e2e.py).
+TAGGED_ACRONYM_CONFIDENCE = 0.8
+
+
+def _skills_line_admits(term: str) -> bool:
+    """Whether a JD term may be asserted flat on the Skills line (see _inject_jd_tools_into_skills).
+
+    Tagger METHOD terms ("root cause analysis", "PCB design") stay in bullets:
+    adding them to the Skills candidates took their precision from 85% to 76%.
+    """
+    kind = getattr(term, "kind", None)
+    if kind == "METHOD":
+        return False
+    if not _BARE_ACRONYM.fullmatch(term) or term.lower() in _CURATED_LOWER:
+        return True
+    return kind is not None and getattr(term, "confidence", 0.0) >= TAGGED_ACRONYM_CONFIDENCE
+
+
+def _latex_skill_term(term: str) -> str:
+    """A JD term is posting plain text; on the Skills line it is LaTeX. The
+    tagger reads names the curated list never held, and an unescaped "C#"
+    failed the build on every engine (2026-10-14). Escaped ones stay as they are."""
+    return re.sub(r"(?<!\\)([#%&$_])", r"\\\1", str(term))
 
 
 def _label_takes_category(label_text: str, category: str) -> bool:
@@ -5493,12 +5693,15 @@ def _inject_jd_tools_into_skills(
 
     Pass 2 is untouched everywhere else: the prompt may still offer these terms
     for a bullet, where the model has to find them a plausible home.
+
+    When the trained tagger produced the list, a bare acronym it is confident
+    in passes too, since it read the sentence rather than the spelling; its
+    METHOD terms stay out (_skills_line_admits).
     """
     if not jd_tools:
         return tail
     anchor_lower = {a.lower() for a in skill_anchors}
     tail_lower = tail.lower()
-    curated = {t.lower() for t in (_KNOWN_TECH_TERMS | _KNOWN_DOMAIN_TERMS)}
     listed = tuple(item.lower() for item in _collect_skills_items(tail))
     new_tools: list[str] = []
     for t in jd_tools:
@@ -5506,11 +5709,13 @@ def _inject_jd_tools_into_skills(
             t.lower() not in anchor_lower
             and t.lower() not in tail_lower
             and not _skill_already_listed(t, listed + tuple(n.lower() for n in new_tools))
-            and (not _BARE_ACRONYM.fullmatch(t) or t.lower() in curated)
+            and _skills_line_admits(t)
         ):
             new_tools.append(t)
     # Uncapped, one QA posting appended 16 terms to "Design Tools" (2026-09-15);
-    # jd_tools lists curated names first, so the cap keeps the strongest.
+    # jd_tools lists its strongest terms first (the tagger: tools, then
+    # standards, most-repeated first; the rules: curated names first), so the
+    # cap keeps the strongest.
     new_tools = new_tools[:MAX_INJECTED_SKILLS]
     if not new_tools:
         return tail
@@ -5520,7 +5725,7 @@ def _inject_jd_tools_into_skills(
     buckets: dict[str, list[str]] = {}
     for tool in new_tools:
         cat = category_for.get(tool.lower(), "tools")
-        buckets.setdefault(cat, []).append(tool)
+        buckets.setdefault(cat, []).append(_latex_skill_term(tool))
 
     out_lines: list[str] = []
     in_skills = False
@@ -5749,13 +5954,11 @@ def _semantic_skill_scores(items: list[str], jd_text: str) -> dict[str, float] |
         )
         if query_vec is None:
             return None
-        scores: dict[str, float] = {}
-        for item in items:
-            vec = engine.encode(item, dim=_SKILLS_SEMANTIC_DIM, task_type=TASK_SEARCH_DOC)
-            if vec is None:
-                return None
-            scores[item] = float(vec @ query_vec)  # both L2-normalized -> cosine similarity
-        return scores
+        vecs = engine.encode(items, dim=_SKILLS_SEMANTIC_DIM, task_type=TASK_SEARCH_DOC)
+        if vecs is None or len(vecs) != len(items):
+            return None
+        sims = vecs @ query_vec
+        return {item: float(sim) for item, sim in zip(items, sims)}
     except Exception:
         # Missing weights, missing optional deps, OOM, whatever -- the
         # deterministic lexical path below still runs on its own.
@@ -5813,7 +6016,7 @@ def _rewrite_skills_for_jd(
     jd_by_cat: dict[str, list[str]] = {}
     for tool in jd_tools:
         cat = category_for.get(tool.lower(), "tools")
-        jd_by_cat.setdefault(cat, []).append(tool)
+        jd_by_cat.setdefault(cat, []).append(_latex_skill_term(tool))
 
     # Seeded with every item the section ALREADY carries, on any line, so a JD
     # tool the profile lists under a different label is never injected a second
@@ -6189,7 +6392,7 @@ def _reconcile_skills_and_bullets(
         core = core[:-2].rstrip() if core.endswith("\\\\") else core
         m = re.match(r"^\\textbf\{([^}]*)\}\s*(.+)$", core)
         if m:
-            existing_tail_items.extend(i.strip().lower() for i in m.group(2).split(",") if i.strip())
+            existing_tail_items.extend(i.lower() for i in _split_skill_items(m.group(2)))
     existing_tail_items_t = tuple(existing_tail_items)
 
     jd_terms = tuple(t.lower().strip() for t in jd_tools if t.strip()) + tuple(
@@ -6375,22 +6578,27 @@ NEAR_DUPLICATE_JACCARD = 0.75
 # ("Built adaptive/reinforcement algorithms using TensorFlow ..." pairs sit
 # at exactly 0.5; verb+object+tool collisions are what a reader notices),
 # while genuinely different bullets that merely share topic words measure
-# ~0.2 on their openings.
+# ~0.2 on their openings. Kept at 0.5 when the other guards were loosened
+# (2026-10-01): of the 51 bullets it reverts over 560 replayed builds that 0.6
+# would keep, nearly all restated an untailored sibling on the same page
+# ("Deployed and tested ... Docker", "Implemented a raycasting system" twice).
 OPENING_SPAN_WORDS = 6
 OPENING_OVERLAP_JACCARD = 0.5
 # A phrase (2-3 words) absent from a bullet's canonical text may appear in at
-# most this many bullets; later occurrences revert to canonical.
-MAX_NONCANONICAL_PHRASE_BULLETS = 3
+# most this many bullets; later occurrences revert to canonical. Each cap was
+# raised by one on 2026-10-01: a listing's key term in four of 15 bullets is
+# targeting, and every revert costs a whole rewrite, not just the repeat.
+MAX_NONCANONICAL_PHRASE_BULLETS = 4
 # Same idea for one long content word, stem-matched so inflections count
 # together ("documenting" / "documentation").
-MAX_NONCANONICAL_STEM_BULLETS = 4
+MAX_NONCANONICAL_STEM_BULLETS = 5
 # How many bullets may bold the SAME term. The two thresholds above cannot see
 # tool names: `_MIN_STEM_WORD_LENGTH` is 10, and the tokens the prompt demands
 # are short -- LeLamp is 6 characters, TestPrep 8, NSW and DNA 3. Measured over
 # 32 strong-aggressive builds before this existed, the single most-repeated
 # bolded term occupied 39.8% of bullets on average, >=50% in a quarter of
-# builds and EVERY bullet in 6% ("lelamp" 13/14, "eit" 14/14). 4 is the same
-# number the stem cap uses, and pricing each candidate over those builds put
+# builds and EVERY bullet in 6% ("lelamp" 13/14, "eit" 14/14). 4 was the
+# stem cap's value at the time, and pricing each candidate over those builds put
 # the median cost at 7.1% of bullets reverted -- the pathological pages pay,
 # the healthy ones barely notice.
 MAX_BOLD_TERM_BULLETS = 4
@@ -6501,8 +6709,120 @@ def diversify_opening_verbs(
     return notes
 
 
+def _visible_chars(text: str) -> int:
+    return len(" ".join(_LATEX_MARKUP_PATTERN.sub("", text).split()))
+
+
+def _rewrite_too_thin(text: str, canonical: str) -> bool:
+    """Whether `text` carries under MIN_REWRITE_CANONICAL_SHARE of `canonical`."""
+    return _visible_chars(text) < MIN_REWRITE_CANONICAL_SHARE * _visible_chars(canonical)
+
+
+def _dropped_content_moved(key, ordered_keys, canonicals, resolved, tailored) -> bool:
+    """Whether sibling rewrites took on most of what `key`'s rewrite dropped.
+
+    Only words a sibling gained count, not words its own canonical already
+    had, so two bullets that share a theme do not read as a move.
+    """
+    dropped = _content_words(canonicals[key]) - _content_words(resolved[key])
+    if not dropped:
+        return False
+    gained: set[str] = set()
+    for other in ordered_keys:
+        if other != key and other[0] == key[0] and tailored.get(other):
+            gained |= _content_words(resolved[other]) - _content_words(canonicals[other])
+    return len(dropped & gained) >= 0.5 * len(dropped)
+
+
+def restore_thinned_rewrites(
+    ordered_keys: list[tuple[str, int]],
+    canonicals: dict[tuple[str, int], str],
+    resolved: dict[tuple[str, int], str],
+    tailored: dict[tuple[str, int], bool],
+) -> list[str]:
+    """Render canonical text for rewrites that lost most of their substance.
+
+    One check at the point text is resolved, so it holds whichever pass did
+    the thinning — a validator strip, an audit trim before render, or a model
+    that wrote a stub — rather than one floor per cutter, each of which only
+    knows its own cut. Revert-only, like enforce_cross_bullet_consistency.
+
+    Text the model moved rather than lost is left alone: when a sibling
+    rewrite in the same entry carries most of what this one dropped, the
+    original would print that content twice (2fab1d2a: the LLM-fallback
+    clause moved up into bullet 0, and restoring bullet 3 repeated it).
+    """
+    reasons: list[str] = []
+    for key in ordered_keys:
+        if not tailored.get(key) or not _rewrite_too_thin(resolved[key], canonicals[key]):
+            continue
+        if _dropped_content_moved(key, ordered_keys, canonicals, resolved, tailored):
+            continue
+        share = _visible_chars(resolved[key]) / max(_visible_chars(canonicals[key]), 1)
+        resolved[key] = canonicals[key]
+        tailored[key] = False
+        reasons.append(f"{key[0]}[{key[1]}]: rewrite kept {share:.0%} of the original's text")
+    return reasons
+
+
 def _content_words(text: str) -> set[str]:
     return set(re.findall(r"[a-z][a-z0-9+#]{3,}", _LATEX_MARKUP_PATTERN.sub("", text).lower()))
+
+
+# A closing purpose clause: ", demonstrating ..." / " to support ...". Only
+# verbs that announce padding; result verbs ("reducing", "logging") lead the
+# clauses that carry a bullet's outcome and are never candidates.
+_ECHO_TAIL = re.compile(
+    r"(?:,\s+(?:and\s+)?(?:demonstrating|showcasing|highlighting|reflecting|ensuring|supporting"
+    r"|enabling|bringing|aligning|contributing|driving|fostering|empowering|delivering"
+    r"|reinforcing|strengthening|underscoring|emphasizing|following|adhering|meeting"
+    r"|providing|helping|serving)"
+    r"|,?\s+to\s+(?:ensure|support|enable|meet|deliver|drive|align|help|provide|foster"
+    r"|showcase|demonstrate|strengthen|reinforce|bring|serve))\b(?P<rest>[^,;:]*)$",
+    re.I,
+)
+
+
+# "supporting eight student programs" is a fact, not padding.
+_TAIL_FIGURE = re.compile(
+    r"\d|\b(?:one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|twenty"
+    r"|dozens?|hundreds?|thousands?|millions?)\b",
+    re.I,
+)
+
+
+def strip_jd_echo_tail(text: str, jd_words: set[str], grounding_words: set[str]) -> str:
+    """Cut a closing purpose clause that the listing wrote, not the entry.
+
+    The writer pads a finished bullet with the posting's own phrasing
+    ("..., demonstrating strong communication and organization skills",
+    "... to support vendor qualification reviews"): words the employer used,
+    attached to work that never involved them. Each costs a line of page
+    capacity, and page fit then sheds whole bullets to make room (Ross
+    Video C++, 2026-10-07).
+
+    Narrow on purpose. A word-list strip of these tails was removed after it
+    cut 2,073 bullets mid-thought (2026-10-01), so this fires only when most
+    of the clause's words (past its verb) appear in the listing and NOT in
+    the entry's own facts, never on a clause carrying a figure, and never
+    when what is left would be a stub. restore_thinned_rewrites still backs
+    any cut that leaves a rewrite thinner than its original.
+    """
+    body = text.rstrip()
+    end = "." if body.endswith(".") else ""
+    core = body.rstrip(". ")
+    match = _ECHO_TAIL.search(core)
+    if not match or _TAIL_FIGURE.search(match.group(0)):
+        return text
+    words = _content_words(match.group("rest"))
+    if len(words) < 2:
+        return text
+    if len((words & jd_words) - grounding_words) < 0.5 * len(words):
+        return text
+    head = core[: match.start()].rstrip(" ,;")
+    if len(_content_words(head)) < 4:
+        return text
+    return head + end
 
 
 def drop_swapped_canonical_duplicates(
@@ -6583,12 +6903,16 @@ def trim_formulaic_outcome_tails(
     tailored: dict[tuple[str, int], bool],
     grounding: dict[str, str],
     max_share: float = MAX_OUTCOME_TAIL_SHARE,
+    canonicals: dict[tuple[str, int], str] | None = None,
 ) -> list[str]:
     """Cut surplus ", reducing X by N%." endings and "For the X, ..." openers.
 
     One page ended 7 of 11 bullets that way, another opened 11 of 12 with
     "For the robotics team," (2026-09-15). Past `max_share` of the page, later
-    bullets lose the clause; tails with grounded figures always stay.
+    bullets lose the clause; tails with grounded figures always stay. A cut
+    that would leave the bullet under MIN_REWRITE_CANONICAL_SHARE of its
+    canonical (given `canonicals`) renders the canonical instead: this runs
+    after restore_thinned_rewrites, so it holds that floor itself.
     """
     allowed = int(len(ordered_keys) * max_share)
     reasons: list[str] = []
@@ -6602,7 +6926,13 @@ def trim_formulaic_outcome_tails(
         match = _OUTCOME_TAIL.search(resolved[key])
         if match.group(1) in NUMBER_PATTERN.findall(grounding.get(key[0], "")):
             continue
-        resolved[key] = resolved[key][:match.start()].rstrip() + "."
+        cut = resolved[key][:match.start()].rstrip() + "."
+        if canonicals is not None and key in canonicals and _rewrite_too_thin(cut, canonicals[key]):
+            resolved[key] = canonicals[key]
+            tailored[key] = False
+            reasons.append(f"{key[0]}[{key[1]}]: reverted, cutting its invented outcome clause left a stub")
+            continue
+        resolved[key] = cut
         reasons.append(f"{key[0]}[{key[1]}]: dropped a repeated invented outcome clause")
     return reasons
 
@@ -6851,6 +7181,41 @@ def _rank_index(entry_id: str, ranking: list[str], template_order: list[str]) ->
         return (0, ranking.index(entry_id))
     except ValueError:
         return (1, template_order.index(entry_id))
+
+
+def _complete_ranking(catalog: TemplateCatalog, selection: StructuredSelection) -> list[str]:
+    """The model's ranking, with every entry it left out appended after it.
+
+    The prompt asks for every entry_id, but over 30 days (2026-09-01 to 10-01)
+    452 of one profile's 479 rankings left at least one out. `_rank_index` sent
+    those to template order, so when the page needed one of them, whichever the
+    template listed first won the slot whatever the listing was about.
+
+    The leftovers are ordered by what the model itself did with them, never by
+    matching listing text: entries it wrote tailored bullets for first (so a
+    page that has to reach past the ranking still renders rewritten text — all
+    22 leftovers that reached a page in that window rendered canonical bullets),
+    then entries it left alone, then entries it explicitly excluded. Template
+    order only breaks ties, so a selection with no model output at all (the
+    deterministic fallback) renders exactly as before.
+    """
+    ranked = list(dict.fromkeys(selection.ranking))
+    seen = set(ranked)
+    missing = [entry for entry in catalog.entries if entry.entry_id not in seen]
+    if not missing:
+        return ranked
+    excluded = set(selection.exclusions)
+    template_order = [entry.entry_id for entry in catalog.entries]
+
+    def tier(entry: TemplateEntry) -> tuple[int, int]:
+        rewritten = any(text.strip() for text in selection.bullets.get(entry.entry_id, ()))
+        if entry.entry_id in excluded:
+            rank = 2
+        else:
+            rank = 0 if rewritten else 1
+        return rank, template_order.index(entry.entry_id)
+
+    return ranked + [entry.entry_id for entry in sorted(missing, key=tier)]
 
 
 _LINE_COMMENT_PATTERN = re.compile(r"(?<!\\)%[^\n]*")
@@ -7278,7 +7643,7 @@ def _dedupe_skills_items(tail: str) -> str:
             rendered.append(line)
             continue
 
-        items = [i.strip() for i in match.group(3).split(",") if i.strip()]
+        items = _split_skill_items(match.group(3))
         kept: list[str] = []
         for item in items:
             identity = _skill_identity(item)
@@ -7683,6 +8048,7 @@ def render_structured_resume(
     config = _effective_render_config(catalog.render_config)
     template_order = [entry.entry_id for entry in catalog.entries]
     known_ids = set(template_order)
+    ranking = _complete_ranking(catalog, selection)
 
     # Featured entries lead the ranking (stable sort keeps their relative
     # order) so the budget loop places them before anything it could run out
@@ -7692,7 +8058,7 @@ def render_structured_resume(
         catalog.entries,
         key=lambda e: (
             e.entry_id not in featured_ids,
-            _rank_index(e.entry_id, selection.ranking, template_order),
+            _rank_index(e.entry_id, ranking, template_order),
         ),
     )
     excluded_ids = {eid for eid in selection.exclusions if eid in known_ids} - featured_ids
@@ -7827,29 +8193,6 @@ def render_structured_resume(
             chars += 110 * max(0, entry_count - STRONG_FREE_ENTRY_HEADERS)
         return chars
 
-    def _estimated_bullet_lines() -> int:
-        """Rendered LINES, not characters — what the page actually runs out of.
-
-        A character total treats a 214-character bullet as 1.4x a 156-character
-        one; on the page it is 3 wrapped lines against 2, because every bullet
-        wastes part of its last line. Measured 2026-08-26 across 28 compiled
-        builds, that partial-line waste is the whole gap between the two
-        models: every one-page build came in at or under 31 bullet lines, and
-        the single build that spilled to a second page sat at 35 while still
-        under the character budget.
-        """
-        lines = 0
-        for entry in included:
-            provided = effective_bullets.get(entry.entry_id, [])
-            for index in kept_indices[entry.entry_id]:
-                if index < len(provided) and provided[index].strip():
-                    text = provided[index][: config.max_bullet_chars]
-                else:
-                    text = entry.bullets[index]
-                visible = _LATEX_MARKUP_PATTERN.sub("", text)
-                lines += max(1, -(-len(visible) // BULLET_LINE_CHARS))
-        return lines
-
     def _trim_order() -> list[TemplateEntry]:
         return list(reversed(included))
 
@@ -7931,22 +8274,20 @@ def render_structured_resume(
     # which spends entries whole rather than thinning them into stubs.
     char_trim_floor = max(config.min_visible_bullets - char_trim_headroom, 1)
 
+    # No line budget here any more. A 95-chars-per-line estimate held strong
+    # builds to 10-13 bullets (r62st, 2026-10-02) and, applied inside refit,
+    # undid every growth step on an underfilled page. Page fit now measures
+    # each bullet's wrapped lines in the real font (layout.py) and sheds
+    # exactly what the page cannot hold, in this same depth-first order.
     while total > config.max_visible_bullets or (
-        total > char_trim_floor
-        and (
-            _estimated_chars() > config.max_total_bullet_chars
-            or (
-                config.strong_aggressive
-                and _estimated_bullet_lines() > MAX_BULLET_LINES
-            )
-        )
+        total > char_trim_floor and _estimated_chars() > config.max_total_bullet_chars
     ):
         if not _trim_depth_first():
             break
 
     # Order entries inside each section by relevance to this listing.
     def _entry_sort_key(entry: TemplateEntry) -> tuple[int, int]:
-        return _rank_index(entry.entry_id, selection.ranking, template_order)
+        return _rank_index(entry.entry_id, ranking, template_order)
 
     fallbacks: list[str] = []
     tailored_used = 0
@@ -8126,6 +8467,9 @@ def render_structured_resume(
             kept_indices[entry_id] = trimmed_kept
             total_kept -= dropped
 
+    # Every mode, strong-aggressive included: its validator returns early,
+    # and its rewrites are the ones that lean on the listing hardest.
+    jd_words = _content_words(jd_text) if jd_text else set()
     for entry in ordered_entries:
         provided = effective_bullets.get(entry.entry_id, [])
         for index in kept_indices[entry.entry_id]:
@@ -8158,6 +8502,10 @@ def render_structured_resume(
                                 if _whole_token_search(sanitised, tool) and not _whole_token_search(grounding, tool)]
                     if borrowed:
                         sanitised, reason = None, f"listing tool {borrowed[0]!r} on an off-domain entry"
+                if sanitised is not None and jd_words:
+                    sanitised = strip_jd_echo_tail(
+                        sanitised, jd_words, _content_words(_entry_grounding(entry))
+                    )
                 if sanitised is not None:
                     text = sanitised
                     tailored = True
@@ -8167,6 +8515,10 @@ def render_structured_resume(
             canonical_texts[key] = canonical
             resolved[key] = text
             tailored_flags[key] = tailored
+
+    # Before every revert-aware pass below, so the duplicate and consistency
+    # checks see the canonical text this restores.
+    fallbacks += restore_thinned_rewrites(ordered_keys, canonical_texts, resolved, tailored_flags)
 
     if config.strong_aggressive:
         fallbacks += _filter_keywordless_bullets(
@@ -8220,6 +8572,7 @@ def render_structured_resume(
                 catalog.baseinfo_blocks.get(tag, "") for tag in entry.categories)])
             for entry in catalog.entries
         },
+        canonicals=canonical_texts,
     )
 
     # Runs AFTER the consistency pass: that pass reverts bullets to canonical
@@ -8252,6 +8605,13 @@ def render_structured_resume(
             )
 
     tailored_used = sum(1 for used in tailored_flags.values() if used)
+    # Anchors are stored lowercase, so "python" fails the tool-shape test on
+    # its own; a one-word declared skill is a name, while multi-word anchors
+    # ("power distribution") must still look like one.
+    profile_bold_tools = tuple(
+        a for a in catalog.skill_anchors
+        if _is_boldworthy(a, catalog.skill_anchors) and (" " not in a.strip() or _is_boldworthy(a, ()))
+    )
 
     def _render_entry(entry: TemplateEntry) -> str:
         lines: list[str] = []
@@ -8267,7 +8627,8 @@ def render_structured_resume(
             # final emphasis is exactly the listing's vocabulary.
             if config.strong_aggressive:
                 text = _unbold_non_jd_terms(
-                    text, jd_inject_tools, selection.keywords, jd_text
+                    text, jd_inject_tools, selection.keywords, jd_text,
+                    skill_anchors=catalog.skill_anchors,
                 )
                 # _unbold_non_jd_terms keeps any phrase that appears in the JD
                 # text, and JDs are full of ordinary words — a live trial
@@ -8303,6 +8664,12 @@ def render_structured_resume(
             )
             if bold_terms:
                 text = _bold_jd_tools(text, bold_terms, config.max_bold_per_bullet)
+            if config.strong_aggressive and "\\textbf{" not in text:
+                # A listing that names few tools leaves rewritten bullets with
+                # nothing to bold; the other modes keep the template's own
+                # tool bolds. One tool-shaped profile skill already in the
+                # text anchors the line the same way.
+                text = _bold_jd_tools(text, profile_bold_tools, 1)
             if entry.item_style == "braced":
                 lines.append(f"  {entry.item_command}{{{text}}}")
             else:
@@ -8329,16 +8696,7 @@ def render_structured_resume(
             chunk_parts.append(suffix)
         section_chunks.append("\n".join(chunk_parts))
 
-    parts = [
-        catalog.preamble,
-        "",
-        catalog.header_block,
-    ]
-    # Non-entry sections that preceded the first tagged section keep their
-    # place at the top of the page (Education, on Jake-style templates).
-    if catalog.head_sections:
-        parts += ["", catalog.head_sections]
-    parts += ["", "\n\n".join(section_chunks)]
+    tail = catalog.tail
     if catalog.tail:
         if config.strong_aggressive:
             augmented_tail = _augment_skills_with_owned_anchors(
@@ -8468,8 +8826,16 @@ def render_structured_resume(
         # each dedupe against what they can see, and none of them can see the
         # others.
         tail = _dedupe_skills_items(tail)
-        parts += ["", tail]
-    parts += ["", "\\end{document}", ""]
+    parts = [
+        catalog.preamble,
+        "",
+        catalog.header_block,
+        "",
+        _arrange_sections(catalog, section_chunks, tail),
+        "",
+        "\\end{document}",
+        "",
+    ]
     document = "\n".join(parts)
 
     visible_ids = {entry.entry_id for entry in included}
