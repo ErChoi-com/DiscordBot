@@ -27,7 +27,6 @@ platform list comes from the manifest the workflow publishes beside the data.
 import hashlib
 import json
 import os
-import shutil
 import subprocess
 import sys
 import time
@@ -62,9 +61,20 @@ def _bootstrap() -> bool:
         # belongs next to the destructive call, not one frame up.
         return True
     if REPO_DIR.exists():
-        print(f"[ats-sync] data/ats_companies exists but isn't a git clone — "
-              "clearing stale cache before cloning")
-        shutil.rmtree(REPO_DIR)
+        # Adopt it in place rather than deleting it: the lists in it may be the
+        # only copy (a restore that dropped .git), and if the clone then failed
+        # every scraper would find 0 companies. main() fetches origin/main and
+        # writes each list over its old copy, so nothing stale survives.
+        print("[ats-sync] data/ats_companies exists but isn't a git clone — "
+              "adopting it as one")
+        for args in (("init", "-q"), ("remote", "add", "origin", REMOTE_URL)):
+            result = subprocess.run(["git", *args], cwd=REPO_DIR,
+                                    capture_output=True, text=True)
+            if result.returncode != 0:
+                print(f"[ats-sync] git {args[0]} failed: {result.stderr.strip()}",
+                      file=sys.stderr)
+                return False
+        return True
     print(f"[ats-sync] data/ats_companies missing — cloning {REMOTE_URL}")
     REPO_DIR.parent.mkdir(parents=True, exist_ok=True)
     result = subprocess.run(
@@ -302,8 +312,34 @@ def _sync_harvest() -> tuple[int, int]:
         print(f"[ats-sync] {len(names) - written} of {len(names)} harvest "
               f"file(s) were not updated — see above", file=sys.stderr)
 
+    _sync_names()
     _merge_dead_marks()
     return written, len(names)
+
+
+def _sync_names() -> int:
+    """Pull the employer names the workflow's names job read.
+
+    Copied as they are into HARVEST_DIR, and nothing more: the bot's
+    CompanyNames is the one writer of data/company_names.json and takes these
+    in at its next flush, so this process never touches a file the bot writes.
+    """
+    written = 0
+    for name in _published_names():
+        if not (name.startswith("_names_") and name.endswith(".json")):
+            continue
+        blob = _published(name)
+        try:
+            payload = json.loads(blob.decode("utf-8")) if blob is not None else None
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            payload = None
+        if not isinstance(payload, dict):
+            print(f"[ats-sync] {name} is unreadable, keeping local copy")
+            continue
+        _write_atomic(HARVEST_DIR / name, blob)
+        written += 1
+        print(f"[ats-sync] names {name[7:-5]}: {len(payload):,} companies")
+    return written
 
 
 def _merge_dead_marks() -> int:
@@ -352,8 +388,12 @@ def _merge_dead_marks() -> int:
                 loaded = json.loads(target.read_text(encoding="utf-8"))
                 if isinstance(loaded, dict):
                     local = loaded
-            except (OSError, json.JSONDecodeError):
-                local = {}
+            except (OSError, json.JSONDecodeError) as exc:
+                # Writing {} merged with the published marks over it would drop
+                # every mark the bot made since the last publish. A busy or
+                # half-replaced file is read again on the next sync.
+                print(f"[ats-sync] {target.name} unreadable, not merging: {exc}")
+                continue
 
         added = 0
         for slug, marked in published.items():

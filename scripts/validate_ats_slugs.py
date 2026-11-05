@@ -40,6 +40,8 @@ import datetime as _dt
 import json
 import os
 import random
+import re
+import socket
 import sys
 import threading
 import time
@@ -48,7 +50,7 @@ import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Callable, Iterable
+from typing import Any, Callable, Iterable
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import harvest_ats as _harvest  # noqa: E402  (same directory)
@@ -65,7 +67,9 @@ CHECKED_DIR = DATA_DIR / "ats_checked"
 PLATFORMS = ("greenhouse", "lever", "ashby", "workday", "icims", "bamboohr",
              "paylocity", "workable", "breezy", "smartrecruiters",
              "rippling", "teamtailor", "jazzhr", "recruitee", "jobvite",
-             "applicantpro", "oracle", "personio")
+             "applicantpro", "oracle", "personio",
+             "ukg", "adp", "eightfold", "gem", "manatal", "pinpoint", "taleo",
+             "avature")
 
 COMPANY_FILES = {p: f"{p}_companies.json" for p in PLATFORMS}
 # Upstream ships this one under a different name, and as {guid, name, jobs}
@@ -111,6 +115,17 @@ WORKERS = {
            # instances shared with payroll and finance, so the validator has
            # less licence there than on a dedicated job-board host.
            "oracle": 4, "personio": 8,
+           # The third wave, below the scraper's own PLATFORM_WORKERS until a
+           # curve is measured. Eightfold lower still: its biggest tenant
+           # (Microsoft) already answers 429 to a single client.
+           "ukg": 4, "adp": 4, "eightfold": 2, "gem": 4, "manatal": 4,
+           # Every Pinpoint tenant resolves to one address.
+           "pinpoint": 4,
+           # Taleo tenants are enterprise installations; below the scraper's 3.
+           "taleo": 2,
+           # Avature: some tenants (delta, ibmglobal) already answer a 202
+           # bot wall; below the scraper's 2.
+           "avature": 1,
            "greenhouse": 16, "lever": 16, "ashby": 8, "workday": 12,
            "icims": 12, "bamboohr": 12,
            # Paylocity sheds load by refusing connections rather than slowing
@@ -607,6 +622,127 @@ def live_oracle(slug: str) -> bool:
     return b'"items"' in (body or b"")
 
 
+# The third wave. Measured 2026-10-19 against live boards and invented ones:
+# Gem, Manatal, ADP and UKG all answer an absent board with a plain 404, so
+# _decide is the whole verdict once the request is the scraper's own.
+
+_UKG_SLUG = re.compile(r"^(recruiting\d*)/([a-z0-9]{6,})/([0-9a-f-]{36})$")
+
+
+def live_ukg(slug: str) -> bool:
+    # A one-key body is enough: the search answers 200 with an empty page for
+    # a live board and 404 for an unknown tenant or board guid alike.
+    m = _UKG_SLUG.match(slug)
+    if not m:
+        return False
+    host, tenant, board = m.groups()
+    status, _, _ = _request(
+        f"https://{host}.ultipro.com/{tenant.upper()}/JobBoard/{board}/JobBoardView/LoadSearchResults",
+        method="POST", payload={"opportunitySearch": {"Top": 1, "Skip": 0}})
+    return _decide(status)
+
+
+def live_adp(slug: str) -> bool:
+    # Some live client ids answer 200 with a settings document instead of a
+    # job list; those run no career center the scraper can read.
+    status, body, _ = _request(
+        "https://workforcenow.adp.com/mascsr/default/careercenter/public/events/staffing/"
+        f"v1/job-requisitions?cid={slug}&lang=en_US&locale=en_US&$top=1")
+    if status != 200:
+        return _decide(status)
+    return b'"jobRequisitions"' in (body or b"")
+
+
+def live_gem(slug: str) -> bool:
+    status, _, _ = _request(f"https://api.gem.com/job_board/v0/{slug}/job_posts/")
+    return _decide(status)
+
+
+def live_manatal(slug: str) -> bool:
+    status, _, _ = _request(f"https://api.manatal.com/open/v3/career-page/{slug}/jobs/")
+    return _decide(status)
+
+
+def live_pinpoint(slug: str) -> bool:
+    # Wildcard DNS: an unknown tenant still resolves, and answers 404.
+    status, _, _ = _request(f"https://{slug}.pinpointhq.com/postings.json")
+    return _decide(status)
+
+
+def live_taleo(slug: str) -> bool:
+    # host/careersection. An unknown tenant has no DNS record (measured
+    # 2026-10-19: nosuchtenant.taleo.net fails, taleo.net resolves), the same
+    # case Eightfold has, so DNS is told apart from a network fault the same way.
+    if slug.count("/") != 1:
+        return False
+    host, section = slug.split("/")
+    try:
+        socket.getaddrinfo(f"{host}.taleo.net", 443)
+    except socket.gaierror:
+        try:
+            socket.getaddrinfo("taleo.net", 443)
+        except socket.gaierror as exc:
+            raise Unreachable("DNS unavailable") from exc
+        return False
+    # The scraper's own first read: the section page, for its portal id, which
+    # sits in the first kilobyte of every live section measured.
+    status, body, final = _request(
+        f"https://{host}.taleo.net/careersection/{section}/jobsearch.ftl?lang=en", read_bytes=16_384)
+    if status != 200:
+        return _decide(status)
+    if not (urllib.parse.urlparse(final).hostname or "").endswith(".taleo.net"):
+        return False
+    # No portal: a legacy template the scraper cannot read, or "Career Section
+    # Unavailable", which a section that never existed gets too. A maintenance
+    # window serving that page fleet-wide fails the canaries as well, and the
+    # collapse guard then discards the run.
+    return re.search(rb"portal=\d+", body or b"") is not None
+
+
+def live_avature(slug: str) -> bool:
+    # host/portal. An unknown tenant has no DNS record (measured 2026-10-19:
+    # nosuchtenantzz.avature.net fails, avature.net resolves), as on Taleo.
+    if slug.count("/") != 1:
+        return False
+    host, portal = slug.split("/")
+    try:
+        socket.getaddrinfo(f"{host}.avature.net", 443)
+    except socket.gaierror:
+        try:
+            socket.getaddrinfo("avature.net", 443)
+        except socket.gaierror as exc:
+            raise Unreachable("DNS unavailable") from exc
+        return False
+    # The scraper's own first read. A board may redirect to its default locale
+    # or to the tenant's own domain; either way a live one lands on a search
+    # page, and a sign-in-only portal lands on /Login or an off-host idp.
+    status, _, final = _request(f"https://{host}.avature.net/{portal}/SearchJobs/")
+    if status != 200:
+        return _decide(status)
+    return "/searchjobs" in urllib.parse.urlparse(final).path.lower()
+
+
+def live_eightfold(slug: str) -> bool:
+    # A tenant that does not exist has no DNS record, which _request cannot
+    # tell from a network fault. So: the tenant's name failing to resolve
+    # while Eightfold's own app host resolves is absence; both failing is us.
+    host = f"{slug}.eightfold.ai"
+    try:
+        socket.getaddrinfo(host, 443)
+    except socket.gaierror:
+        try:
+            socket.getaddrinfo("app.eightfold.ai", 443)
+        except socket.gaierror as exc:
+            raise Unreachable("DNS unavailable") from exc
+        return False
+    status, body, _ = _request(f"https://{slug}.eightfold.ai/careers", read_bytes=200_000)
+    if status != 200:
+        return _decide(status)
+    # A retired tenant still serves the app shell, without the domain the job
+    # API needs; the scraper skips those, so they are not live.
+    return b'"domain"' in body or b"&#34;domain&#34;" in body or b"&quot;domain&quot;" in body
+
+
 def live_personio(slug: str) -> bool:
     # Personio serves an unauthenticated XML feed per tenant and 404s an
     # unknown one. A live tenant with no open roles still returns the
@@ -627,6 +763,9 @@ PROBES: dict[str, Callable[[str], bool]] = {
     "jazzhr": live_jazzhr, "recruitee": live_recruitee,
     "jobvite": live_jobvite, "applicantpro": live_applicantpro,
     "oracle": live_oracle, "personio": live_personio,
+    "ukg": live_ukg, "adp": live_adp, "eightfold": live_eightfold,
+    "gem": live_gem, "manatal": live_manatal, "pinpoint": live_pinpoint,
+    "taleo": live_taleo, "avature": live_avature,
 }
 
 

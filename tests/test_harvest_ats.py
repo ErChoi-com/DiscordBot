@@ -1432,6 +1432,25 @@ def test_bulk_includes_the_block_after_the_last_match():
     assert "cdx-AFTER.gz" in [name for name, _, _ in blocks]
 
 
+def test_bulk_reads_the_one_block_a_small_platform_fits_inside():
+    """A range smaller than one block may start no block at all. Every key
+    then sorts either below the prefix or above it, and the block straddling
+    that gap is the one holding the range: Pinpoint read as 0 boards until
+    this, and 59 on CC-MAIN-2026-39 after."""
+    body = _cluster([
+        "aa,skip)/x 1\tcdx-PARTIAL.gz\t0\t1\t0",
+        "com,pinkoi)/a 1\tcdx-EARLIER.gz\t0\t10\t1",
+        "com,pinkpanther)/a 1\tcdx-HOLDS.gz\t10\t10\t2",
+        "com,pinterest)/a 1\tcdx-LATER.gz\t20\t10\t3",
+        "com,zzz)/a 1\tcdx-LAST.gz\t30\t10\t4",
+    ])
+    blocks = hc.bulk_find_blocks(
+        "CC-MAIN-2026-39", "com,pinpointhq,",
+        fetch_range=lambda u, a, b: body, fetch_size=lambda u: len(body),
+        probe_bytes=10 ** 9)
+    assert blocks == [("cdx-HOLDS.gz", 10, 10)]
+
+
 def test_bulk_extra_boundary_blocks_do_not_leak_foreign_slugs():
     """Reading neighbouring blocks is only safe because the prefix check runs
     again on their contents."""

@@ -37,18 +37,43 @@ _URL = re.compile(r"https://[^\"')\s]+")
 _PLACEHOLDER = re.compile(r"\{[^}]*\}")
 
 
-def _hosts(fn) -> set[str]:
+def _hosts_in(text: str) -> set[str]:
     out = set()
-    for url in _URL.findall(inspect.getsource(fn)):
+    for url in _URL.findall(text):
         host = url.split("//", 1)[1].split("/", 1)[0]
         out.add(_PLACEHOLDER.sub("*", host))
     return out
 
 
-@pytest.mark.parametrize("platform", sorted(ats_service.ATS_PLATFORMS))
+def _hosts(fn) -> set[str]:
+    return _hosts_in(inspect.getsource(fn))
+
+
+def _scraper_hosts(fn) -> set[str]:
+    """The scraper's own URLs plus those of the same-module helpers and URL
+    constants it names. The vendor scrapers build URLs one call away
+    (_eightfold_url, _ADP_API); those are still the service the scraper asks.
+    """
+    out = _hosts(fn)
+    module = sys.modules[fn.__module__]
+    for name in fn.__code__.co_names:
+        obj = getattr(module, name, None)
+        if inspect.isfunction(obj) and obj.__module__ == fn.__module__:
+            out |= _hosts(obj)
+        elif isinstance(obj, str):
+            out |= _hosts_in(obj)
+    return out
+
+
+#: Platforms whose slugs ship with the code (Amazon's country codes) rather
+#: than coming from a harvest: there is nothing for the validator to judge.
+_NOT_VALIDATED = set(ats_service._BUILTIN_SLUGS)
+
+
+@pytest.mark.parametrize("platform", sorted(set(ats_service.ATS_PLATFORMS) - _NOT_VALIDATED))
 def test_probe_and_scraper_talk_to_the_same_service(platform):
     probe_hosts = _hosts(v.PROBES[platform])
-    scraper_hosts = _hosts(ats_service._SCRAPERS[platform])
+    scraper_hosts = _scraper_hosts(ats_service._SCRAPERS[platform])
     assert probe_hosts, f"no URL found in the {platform} probe"
     assert scraper_hosts, f"no URL found in the {platform} scraper"
     assert probe_hosts & scraper_hosts, (
@@ -61,10 +86,19 @@ def test_probe_and_scraper_talk_to_the_same_service(platform):
 
 def test_every_platform_is_covered():
     """A platform with no probe or no scraper would be skipped silently."""
-    assert set(ats_service.ATS_PLATFORMS) == set(v.PLATFORMS)
+    assert set(ats_service.ATS_PLATFORMS) - _NOT_VALIDATED == set(v.PLATFORMS)
     for platform in ats_service.ATS_PLATFORMS:
-        assert platform in v.PROBES
+        assert platform in v.PROBES or platform in _NOT_VALIDATED
         assert platform in ats_service._SCRAPERS
+
+
+def test_the_scraper_host_reader_follows_one_helper_call():
+    """Guards the helper-following: without it the vendor scrapers show no URL
+    at all and the check above would have to skip them."""
+    from services import ats_vendors
+    assert "*.eightfold.ai" in _scraper_hosts(ats_vendors.scrape_eightfold)
+    assert "workforcenow.adp.com" in _scraper_hosts(ats_vendors.scrape_adp)
+    assert "*.eightfold.ai" not in _hosts(ats_vendors.scrape_eightfold)
 
 
 def test_the_check_can_actually_fail():

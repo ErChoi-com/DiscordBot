@@ -3,12 +3,16 @@ name: ATS company harvest
 # Weekly discovery and validation of ATS company boards, published to the
 # `ats-harvest` orphan branch that sync_ats_companies.py pulls.
 #
-# Two halves, and both are necessary:
+# Two jobs:
 #
 #   1. Collect. Sweeps the Common Crawl and Wayback URL indexes for company
 #      slugs. The lists we ship come from Feashliaa/job-board-aggregator, which
 #      builds them with a harvester it does not publish, so without this our
 #      lists only grow when that maintainer regenerates theirs.
+#
+#   2. Name. The `names` job reads every harvested company's employer name
+#      off its own name page, one company after another, and publishes the
+#      raw names as _names_<platform>.json. The bot cleans and shows them.
 #
 # Validation deliberately does NOT run here, and that is a standing decision
 # rather than an oversight. Runner IPs are Azure datacenter ranges that Workday
@@ -57,6 +61,7 @@ on:
       - .github/workflows/ats-harvest.yml
       - scripts/harvest_ats.py
       - scripts/validate_ats_slugs.py
+      - scripts/harvest_company_names.py
   workflow_dispatch:
     inputs:
       crawls:
@@ -131,7 +136,7 @@ jobs:
           set -euo pipefail
           mkdir -p data/ats_harvest
           if git fetch --depth=1 origin ats-harvest 2>/dev/null; then
-            for p in greenhouse lever ashby workday icims bamboohr paylocity workable breezy smartrecruiters rippling teamtailor jazzhr recruitee jobvite applicantpro oracle personio; do
+            for p in greenhouse lever ashby workday icims bamboohr paylocity workable breezy smartrecruiters rippling teamtailor jazzhr recruitee jobvite applicantpro oracle personio ukg adp eightfold gem manatal pinpoint taleo avature; do
               git show "FETCH_HEAD:$p.json" > "data/ats_harvest/$p.json" 2>/dev/null \
                 && echo "seeded harvest $p" || echo "no published $p.json yet"
             done
@@ -141,6 +146,12 @@ jobs:
             # collinfo.json is down and it was meant to help.
             git show "FETCH_HEAD:_crawls.json" > "data/ats_harvest/_crawls.json" 2>/dev/null \
               && echo "seeded crawl cache" || echo "no published _crawls.json yet"
+            # The names job's files. This job force-pushes a fresh branch, so a
+            # file it does not carry through is deleted from the branch -- and
+            # every name read so far with it.
+            for f in $(git ls-tree --name-only FETCH_HEAD | grep '^_names_.*\.json$' || true); do
+              git show "FETCH_HEAD:$f" > "data/ats_harvest/$f" && echo "seeded $f"
+            done
           else
             echo "no ats-harvest branch yet - first run"
           fi
@@ -279,7 +290,22 @@ jobs:
                     # sit in (5.6%-23.7% of their own harvests) -- a collapse
                     # guard, not a tight bound, since a single-crawl run is the
                     # smallest sweep the workflow ever does.
-                    "oracle": 140, "personio": 70}
+                    "oracle": 140, "personio": 70,
+                    # Measured 2026-10-19 the same way, on CC-MAIN-2026-39:
+                    # ukg 1,942 boards, adp 1,903, gem 1,090, manatal 273,
+                    # eightfold 106 (most eightfold.ai captures are its app,
+                    # login and sandbox hosts, which the extractor rejects).
+                    "ukg": 190, "adp": 190, "gem": 110, "manatal": 27,
+                    "eightfold": 10,
+                    # pinpoint 59 on CC-MAIN-2026-39: the whole platform fits
+                    # inside one cdx block, which bulk_find_blocks only reads
+                    # since 2026-10-19.
+                    "pinpoint": 6,
+                    # taleo 402 host/section pairs on CC-MAIN-2026-39.
+                    "taleo": 30,
+                    # avature 101 host/portal boards on CC-MAIN-2026-39, the
+                    # locale stripped (184 captured paths across 80 hosts).
+                    "avature": 10}
 
           platforms = json.load(open("harvest.json"))["platforms"]
           failed = []
@@ -364,7 +390,7 @@ jobs:
         run: |
           set -euo pipefail
           changed=false
-          for p in greenhouse lever ashby workday icims bamboohr paylocity workable breezy smartrecruiters rippling teamtailor jazzhr recruitee jobvite applicantpro oracle personio; do
+          for p in greenhouse lever ashby workday icims bamboohr paylocity workable breezy smartrecruiters rippling teamtailor jazzhr recruitee jobvite applicantpro oracle personio ukg adp eightfold gem manatal pinpoint taleo avature; do
             for rel in "$p.json"; do
               [ -f "publish/$rel" ] || continue
               new=$(sha256sum "publish/$rel" | cut -d' ' -f1)
@@ -430,9 +456,135 @@ jobs:
                        "bamboohr", "paylocity", "workable", "breezy",
                        "smartrecruiters", "rippling", "teamtailor", "jazzhr",
                        "recruitee", "jobvite", "applicantpro",
-                       "oracle", "personio"]:
+                       "oracle", "personio", "ukg", "adp", "eightfold", "gem",
+                       "manatal", "pinpoint", "taleo", "avature"]:
               a = h.get(name, {})
               print(f"| {name} | {a.get('harvested', 0)} | {a.get('new', 0)} | "
                     f"{a.get('total', 0)} |")
           PY
           } >> "$GITHUB_STEP_SUMMARY"
+
+  # Employer names, read from each company's own name page. The other half of
+  # what this workflow publishes: the harvest above says which companies
+  # exist, this says who they are, so the bot can print "Definity" for an
+  # Oracle Fusion host instead of the host.
+  #
+  # One job per platform, and within a job one company after another, in
+  # order. Sequential on purpose: one request in flight per platform is the
+  # gentlest load a board can see, and nothing here shares state. Measured
+  # 2026-10-15 at 0.2s (Greenhouse) to 0.6s (BambooHR) a read, so the largest
+  # list, BambooHR's 21.5k, is about 3.6 hours -- over the harvest job's budget
+  # if run there, inside a job of its own.
+  #
+  # Every company is read every run, and a name read replaces the one stored.
+  # A failed read changes nothing and marks nothing dead -- the same rule as
+  # validation above: a runner's view of which boards answer must not reach
+  # the bot as data. A name is either read or left as it was.
+  names:
+    needs: harvest
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    # GitHub's ceiling for a hosted job. --max-minutes stops reading well
+    # before it, so a slow week still saves and publishes what it read, and
+    # the next run starts at the companies this one did not reach.
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        # Every platform services/company_names/resolvers.py can name from a
+        # slug alone (SLUG_RESOLVERS). iCIMS, UKG and Workday need a posting.
+        platform: [adp, applicantpro, ashby, bamboohr, eightfold, gem,
+                   greenhouse, jazzhr, jobvite, lever, manatal, oracle,
+                   personio, pinpoint, rippling]
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+
+      - name: Verify the name reader before running it
+        run: |
+          python -m pip install --upgrade pip
+          # Same reason as the harvest job: tests/conftest.py imports the bot.
+          pip install pytest requests pyyaml beautifulsoup4
+          pytest tests/test_harvest_company_names.py -q
+
+      - name: Fetch the slug list and the names read so far
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          set -euo pipefail
+          mkdir -p data/ats_harvest
+          git fetch --depth=1 origin ats-harvest
+          git show "FETCH_HEAD:$PLATFORM.json" > "data/ats_harvest/$PLATFORM.json"
+          git show "FETCH_HEAD:_names_$PLATFORM.json" > "data/ats_harvest/_names_$PLATFORM.json" 2>/dev/null \
+            && echo "seeded names" || { rm -f "data/ats_harvest/_names_$PLATFORM.json"; echo "no names yet"; }
+
+      - name: Read every company's name
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          set -euo pipefail
+          python scripts/harvest_company_names.py --platform "$PLATFORM" \
+            --dir data/ats_harvest --max-minutes 320 | tee "names-$PLATFORM.out"
+          echo "### $PLATFORM names" >> "$GITHUB_STEP_SUMMARY"
+          cat "names-$PLATFORM.out" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Hand the names to the publish job
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: names-${{ matrix.platform }}
+          path: data/ats_harvest/_names_${{ matrix.platform }}.json
+          if-no-files-found: ignore
+          retention-days: 3
+
+  publish-names:
+    # One push for all platforms, after every platform's job is done: ten jobs
+    # pushing to one branch would each have to rebase onto the others.
+    needs: names
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Collect each platform's names
+        uses: actions/download-artifact@v4
+        with:
+          pattern: names-*
+          path: names
+          merge-multiple: true
+
+      - name: Add the names to the ats-harvest branch
+        # A commit on top of the harvest's, not a force-push: the branch tip
+        # is the harvest job's publish, and that must stay. The next harvest
+        # run carries these files into its own fresh commit.
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          files=(names/_names_*.json)
+          if [ ${#files[@]} -eq 0 ]; then
+            echo "no platform read any names"
+            exit 0
+          fi
+          remote="https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          git init -q branch
+          cd branch
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git fetch -q --depth=1 "$remote" ats-harvest
+          git checkout -q -B ats-harvest FETCH_HEAD
+          cp ../names/_names_*.json .
+          git add ./_names_*.json
+          if git diff --cached --quiet; then
+            echo "names unchanged"
+            exit 0
+          fi
+          git commit -q -m "ATS employer names $(date -u +%Y-%m-%d)"
+          git push -q "$remote" ats-harvest
+          echo "published ${#files[@]} name file(s)"

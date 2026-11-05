@@ -106,10 +106,9 @@ FIELD_FLOORS: dict[str, float] = {
 # floor, and a floor defended by a false consequence is one nobody can weigh.
 FIELD_CONSEQUENCE: dict[str, str] = {
     "description": "invisible to semantic matching, which reads this field.",
-    "location": "kept by both region gates -- an unplaceable location passes "
-                "them, and ATS rows are kept explicitly -- but unable to match "
-                "any search naming a city or region, so it surfaces only for "
-                "searchers who named no place.",
+    "location": "kept by filter_rows_by_region for ATS rows, but unable to "
+                "match any search naming a city or region, so it surfaces only "
+                "for searchers who named no place -- and .bestjobs drops it.",
     "date_posted": "EXEMPT from the 'newer than N hours' filter, so an old "
                    "posting is shown as though it were fresh.",
 }

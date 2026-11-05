@@ -70,5 +70,8 @@ def test_a_missing_upstream_still_warns_loudly(monkeypatch, tmp_path, capsys):
     monkeypatch.setattr(a, "_PLATFORM_FILES", {"greenhouse": "greenhouse.json"})
     monkeypatch.setattr(a, "_harvest_sources", lambda: [])
     a.reload_company_lists()
-    assert a.load_company_lists() == {}
-    assert "WARNING: no company lists found" in capsys.readouterr().out
+    # Only the slugs that ship with the code (Amazon's countries) remain.
+    assert a.load_company_lists() == {p: list(s) for p, s in a._BUILTIN_SLUGS.items()}
+    out = capsys.readouterr().out
+    assert "WARNING: no company lists found" in out
+    assert "ATS scraping will return nothing" in out, "built-in slugs are not a harvest"

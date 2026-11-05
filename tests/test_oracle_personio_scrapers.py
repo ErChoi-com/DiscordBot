@@ -71,11 +71,28 @@ def _offline(monkeypatch):
     A.reset_refusal_breaker("personio")
 
 
-def _serve_oracle(monkeypatch, pages):
-    """Serve `pages` in order; record the URLs requested."""
+def _site_page(site_name: str) -> str:
+    """A Candidate Experience page as Oracle serves it: an empty JS shell whose
+    only employer-bearing markup is the head."""
+    return ('<!DOCTYPE html><html><head>'
+            f'<meta property="og:title" content="{site_name} Careers">'
+            f'<meta property="og:site_name" content="{site_name}">'
+            f'<title>{site_name}</title></head><body><div id="root"></div></body></html>')
+
+
+def _serve_oracle(monkeypatch, pages, site_name="", page_calls=None):
+    """Serve `pages` in order; record the job-API URLs requested.
+
+    The careers page the employer name is read from is answered separately
+    (into `page_calls`), so the paging tests count job-API requests only.
+    """
     calls = []
 
     def _get(url, **kw):
+        if "/hcmUI/" in url:
+            if page_calls is not None:
+                page_calls.append(url)
+            return _Resp(200, text=_site_page(site_name)) if site_name else _Resp(404)
         calls.append(url)
         i = len(calls) - 1
         if i >= len(pages):
@@ -201,6 +218,147 @@ def test_a_row_without_an_id_is_dropped_rather_than_given_a_broken_url():
         mp.setattr(A, "_http_get", lambda url, **kw: _Resp(200, payload))
         rows = A._scrape_oracle("host.example.com", "", "", 0)
     assert rows == []
+
+
+# ── Oracle: the employer name, which the host does not carry ────────────────
+#
+# Driven through scrape_ats_platform, because that is where the name is read:
+# after the fan-out, by the company_names resolver, never inside the scraper.
+
+@pytest.fixture
+def _fanout(tmp_path, monkeypatch):
+    from services import ats_etags
+    monkeypatch.setattr(ats_etags, "_DB_PATH", tmp_path / "etags.db")
+    monkeypatch.setattr(A, "ATS_ARCHIVE_DEDUP_ENABLED", False)
+
+    def run(host):
+        return A.scrape_ats_platform("oracle", "", "", 0, company_slugs=[host],
+                                     max_seconds=30)
+    return run
+
+
+def test_rows_carry_the_employer_named_by_the_careers_page(_fanout, monkeypatch):
+    """The slug is a host like hdks.fa.ca2.oraclecloud.com. Left alone, the
+    Discord label shows no employer at all."""
+    _serve_oracle(monkeypatch, [[("Underwriter", _today(0), "Toronto, ON, Canada", "CA")]],
+                  site_name="Definity")
+    rows = _fanout("hdks.fa.ca2.oraclecloud.com")
+    # The company stays the host: merge_data and the dedup keys read it.
+    assert [r["company"] for r in rows] == ["hdks.fa.ca2.oraclecloud.com"]
+
+    from services import job_service as J
+    item = J.shape_job_item(rows[0], "oracle")
+    assert item["site_label"] == "Oracle/Definity"
+    assert item["company_name"] == "Definity"
+
+
+def test_a_host_without_a_readable_name_still_shows_no_hostname(_fanout, monkeypatch):
+    """A careers page that cannot be read leaves nothing to show, and the
+    display layer must keep hiding the host rather than print it."""
+    _serve_oracle(monkeypatch, [[("J", _today(0), "Austin, TX", "US")]])
+    rows = _fanout("hdks.fa.ca2.oraclecloud.com")
+    assert rows[0]["company"] == "hdks.fa.ca2.oraclecloud.com"
+
+    from services import job_service as J
+    assert J.shape_job_item(rows[0], "oracle")["site_label"] == "Oracle"
+
+
+def test_the_careers_page_is_read_once_per_tenant(_fanout, monkeypatch):
+    page_calls = []
+    job = [("J", _today(0), "Austin, TX", "US")]
+    _serve_oracle(monkeypatch, [job], site_name="Kroll", page_calls=page_calls)
+    _fanout("hcxs.fa.us2.oraclecloud.com")
+    _serve_oracle(monkeypatch, [job], site_name="Kroll", page_calls=page_calls)
+    rows = _fanout("hcxs.fa.us2.oraclecloud.com")
+    assert len(page_calls) == 1
+    # Known by the second cycle, so the row itself carries it to the archive.
+    assert rows[0]["company_name"] == "Kroll"
+
+
+def test_a_tenant_with_nothing_to_label_costs_no_page_read(_fanout, monkeypatch):
+    page_calls = []
+    _serve_oracle(monkeypatch, [[]], site_name="Kroll", page_calls=page_calls)
+    _fanout("hcxs.fa.us2.oraclecloud.com")
+    assert page_calls == []
+
+
+def test_a_failed_page_read_never_dead_marks_the_tenant_and_is_not_kept(
+        _fanout, monkeypatch, tmp_path):
+    """The job API already answered, so a 404 on the page says nothing about
+    whether the tenant exists. The failure waits a day in memory rather than
+    hammering the page every cycle, but it is never written down: the next
+    process asks again."""
+    from services import company_names as N
+    marked = []
+    page_calls = []
+    job = [("J", _today(0), "Austin, TX", "US")]
+    monkeypatch.setattr(A, "_mark_dead", lambda *a, **k: marked.append(a))
+    _serve_oracle(monkeypatch, [job], page_calls=page_calls)
+    _fanout("cva.fa.us1.oraclecloud.com")
+    _fanout("cva.fa.us1.oraclecloud.com")
+    assert marked == []
+    assert len(page_calls) == 1
+
+    N.use_company_names(N.CompanyNames(tmp_path / "company_names.json"))
+    _serve_oracle(monkeypatch, [job], site_name="StandardAero", page_calls=page_calls)
+    rows = _fanout("cva.fa.us1.oraclecloud.com")
+    assert len(page_calls) == 2
+    from services import job_service as J
+    assert J.shape_job_item(rows[0], "oracle")["site_label"] == "Oracle/StandardAero"
+
+
+def test_a_slow_careers_page_costs_the_fan_out_neither_rows_nor_time(_fanout, monkeypatch):
+    """The name pass runs after collection and is bounded on its own clock. A
+    page that hangs is abandoned for a later cycle; every tenant's rows are
+    still collected and the scrape returns on time."""
+    import threading
+    import time
+    release = threading.Event()
+    _serve_oracle(monkeypatch, [[("J", _today(0), "Austin, TX", "US")]])
+    original = A._http_get
+
+    def _get(url, **kw):
+        if "/hcmUI/" in url:
+            release.wait(10)
+            return _Resp(200, text=_site_page("Late"))
+        return original(url, **kw)
+
+    monkeypatch.setattr(A, "_http_get", _get)
+    monkeypatch.setattr(A, "NAME_RESOLVE_SECONDS", 0.3)
+    started = time.monotonic()
+    try:
+        rows = _fanout("slow.fa.us2.oraclecloud.com")
+        elapsed = time.monotonic() - started
+    finally:
+        release.set()
+    assert len(rows) == 1
+    assert A.LAST_FANOUT["oracle"] == {"submitted": 1, "completed": 1}
+    assert elapsed < 5, f"waited out the careers page: {elapsed:.1f}s"
+
+
+def _oracle_name(page: str) -> str:
+    from services.company_names import DEFAULT_RESOLVERS, CompanyNameCleaner
+    return CompanyNameCleaner().clean(DEFAULT_RESOLVERS["oracle"].extract(page))
+
+
+@pytest.mark.parametrize("site_name, expected", [
+    # Measured og:site_name values from live tenants.
+    ("Nokia", "Nokia"),
+    ("WTW External Careers Site", "WTW"),
+    ("Legrand Group Opportunities - Join us", "Legrand Group"),
+    ("Candidate Experience site", ""),   # Oracle's default: names nobody
+    ("Careers", ""),
+    ("AT&amp;T Careers", "AT&T"),
+])
+def test_site_name_is_trimmed_to_the_employer(site_name, expected):
+    assert _oracle_name(_site_page(site_name)) == expected
+
+
+def test_title_is_the_fallback_when_og_site_name_is_absent():
+    page = "<html><head><title>WSP</title></head></html>"
+    assert _oracle_name(page) == "WSP"
+
+
 
 
 # ── Personio ─────────────────────────────────────────────────────────────────

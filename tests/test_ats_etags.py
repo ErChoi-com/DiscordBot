@@ -579,6 +579,7 @@ _BOARDS = {
                   '<script>window.pageData = {"Jobs": []};</script>'),
     "personio": ("https://acme.jobs.personio.de/xml?language=en",
                  "<workzag-jobs></workzag-jobs>"),
+    "pinpoint": ("https://acme.pinpointhq.com/postings.json", '{"data": []}'),
 }
 
 

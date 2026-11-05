@@ -914,6 +914,99 @@ def test_location_matching_is_locality_precise(job_location, search, expected):
     assert a._matches_location(job_location, search) is expected
 
 
+@needs_geo_table
+@pytest.mark.parametrize("job_location, search, expected", [
+    # The search is a hierarchy: the first part must appear, the rest only
+    # rule postings out. "Canada" as a qualifier must not match on its own --
+    # it used to, and "Ontario, Canada" admitted Montreal.
+    ("Toronto, ON, CA", "Ontario, Canada", True),
+    ("Waterloo, Ontario, Canada", "Ontario, Canada", True),
+    ("Remote - Canada", "Ontario, Canada", True),
+    ("Montreal, QC, Canada", "Ontario, Canada", False),
+    ("Vancouver, BC", "Ontario, Canada", False),
+    ("Ontario, CA", "Ontario, Canada", False),
+    ("ON, US", "Ontario, Canada", False),
+    # A region qualifier picks one of several same-named cities.
+    ("Long Beach, NY", "Long Beach, New York", True),
+    ("Long Beach, New York, United States", "Long Beach, New York", True),
+    ("Long Beach, CA", "Long Beach, New York", False),
+    ("Long Beach, California", "Long Beach, New York", False),
+    ("Long Beach, CA", "Long Beach, NY", False),
+    # An unqualified name is its largest bearer, for postings as for
+    # searches: "Long Beach" is California's, the way "London" is England's.
+    ("Long Beach", "Long Beach, New York", False),
+    ("Long Beach", "California", True),
+    # A qualifier never stands in for the place itself.
+    ("Brooklyn, NY", "Long Beach, New York", False),
+    ("London, ON", "London, Canada", True),
+    ("London, United Kingdom", "London, Canada", False),
+])
+def test_search_location_reads_as_a_hierarchy(job_location, search, expected):
+    assert a._matches_location(job_location, search) is expected
+
+
+@needs_geo_table
+@pytest.mark.parametrize("job_location, search, expected", [
+    # A region that does not hold the town before it: a town too small for
+    # GeoNames, not the Canadian one. Found replaying the archive.
+    ("Burlington, TX", "Ontario, Canada", False),
+    ("Burlington, ON", "Ontario, Canada", True),
+    ("Dartmouth, MA, United States, US", "Canada", False),
+    ("Highland Park, CA, United States, US", "Canada", False),
+    # A trailing country qualifies the place, not stands beside it.
+    ("Edinburgh, Midlothian, United Kingdom, GB", "London, UK", False),
+    ("MN-St. Paul (Marian), USA", "New York", False),
+    ("US - US - Houston", "Portland, Maine", False),
+    # One location, however many parts: a higher part that contradicts the
+    # rest wins, and "ou" is not "or".
+    ("Montréal (QC) ou Toronto (ON), Québec, ca", "Ontario, Canada", False),
+    ("Montréal (QC) ou Toronto (ON), Québec, ca", "Montreal, Quebec", True),
+    ("Halifax NS or St John's NL, Nova Scotia", "Halifax, NS", True),
+    ("Halifax NS or St John's NL, Nova Scotia", "St. John's, NL", False),
+    ("Montréal ou Toronto", "Toronto, ON", False),
+    # Found replaying the archive against the one-location reading: a trailing
+    # word that is a village, a board's reversed order, a neighbourhood
+    # GeoNames lacks, a code after a town it does not have.
+    ("Los Angeles, CA, us", "California", True),
+    ("Brampton, Ontario, CA", "Ontario, Canada", True),
+    ("Canada, Stratford", "Ontario, Canada", True),
+    ("CAN, Ontario, London", "London, Canada", True),
+    ("Scarborough, Toronto, ON", "Toronto, ON", True),
+    ("Clapham, London", "London, UK", True),
+    ("Walthamstow, Greater London, United Kingdom, GB", "London, UK", True),
+    ("Truro, Cornwall", "Ontario, Canada", False),
+    ("White City, London", "Ontario, Canada", False),
+    ("Mumbai - Times Square - Andheri East", "Mumbai", True),
+    ("New York - Bayside, Queens", "New York, NY", True),
+    ("Orange County, CA", "Ontario, Canada", False),
+    ("Remote, CA", "Canada", False),
+    # Dotted codes, a floor that is not Florida.
+    ("Washington, D.C.", "Washington, DC", True),
+    ("Seattle, Washington", "Washington, DC", False),
+    ("Remote, U.S.", "California", True),
+    ("NY-NEW YORK, ONE PENN PLAZA, 35TH & 36TH FL", "New York, NY", True),
+    ("NY-NEW YORK, ONE PENN PLAZA, 35TH & 36TH FL", "Florida", False),
+    # The same name twice is one place, not the Bermuda town in the Bermuda
+    # parish of that name.
+    ("LTC - Hamilton - 90 Chedmac Drive, Hamilton, Ontario", "Hamilton, ON", True),
+    ("New York, New York", "New York, NY", True),
+    # Sections of a city are in it; a neighbouring city is not.
+    ("Verdun, QC", "Montreal, Quebec", True),
+    ("Hollywood, CA", "Los Angeles", True),
+    ("Mississauga, ON", "Toronto, ON", False),
+    # A city in another country is a stray word, not a parameter.
+    ("NH-Bow", "London, UK", False),
+    ("Mumbai - Times Square - Andheri East", "New York, NY", False),
+    # "ON, BC" is one location, the higher part: British Columbia, not Ontario
+    # and not Baja California.
+    ("ON, BC", "British Columbia", True),
+    ("ON, BC", "Ontario", False),
+    ("ON, BC", "Mexico", False),
+])
+def test_posting_misreads_found_in_the_archive(job_location, search, expected):
+    assert a._matches_location(job_location, search) is expected
+
+
 def test_region_codes_are_matched_case_sensitively():
     """Two-letter codes are too short to match case-insensitively.
 
@@ -1307,3 +1400,32 @@ def test_the_check_declines_rather_than_guesses(monkeypatch, resp):
     """With no slug or no final URL there is no evidence either way, and a
     wrong dead mark costs a whole recheck window. Both decline."""
     assert a._redirected_off_board(resp, "") is False
+
+
+def test_paylocity_names_the_company_not_the_guid(monkeypatch):
+    """The slug is a board GUID; job posts showed it title-cased as the company
+    ("90E4Fa1F 78Ea 4Fce ..."). pageData.ModuleTitle is the board's own name."""
+    from datetime import date
+
+    page = {
+        "ModuleTitle": "10,000 Degrees",
+        "Jobs": [{
+            "JobId": 123, "JobTitle": "Program Intern", "LocationName": "San Rafael, CA",
+            "PublishedDate": date.today().isoformat() + "T00:00:00", "Description": "<p>Help.</p>",
+        }],
+    }
+    _html_board(monkeypatch, f"<script>window.pageData = {json.dumps(page)};</script>")
+    row = a._scrape_paylocity("03950a95-b278-4adf-9e56-296ee2c0058a", "", "", 5)[0]
+    assert row["company"] == "10,000 Degrees"
+
+
+def test_paylocity_falls_back_to_the_slug_without_a_title(monkeypatch):
+    from datetime import date
+
+    page = {"Jobs": [{
+        "JobId": 1, "JobTitle": "Clerk", "LocationName": "Austin, TX",
+        "PublishedDate": date.today().isoformat() + "T00:00:00",
+    }]}
+    _html_board(monkeypatch, f"<script>window.pageData = {json.dumps(page)};</script>")
+    row = a._scrape_paylocity("abc-guid", "", "", 5)[0]
+    assert row["company"] == "abc-guid"

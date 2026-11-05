@@ -292,7 +292,7 @@ def _host_extractor(domain: str) -> Callable[[str], str | None]:
 
 
 def _subdomain_extractor(
-    domain: str, strip_prefix: str | None = None, allow_numeric: bool = False
+    domain: str | tuple[str, ...], strip_prefix: str | None = None, allow_numeric: bool = False
 ) -> Callable[[str], str | None]:
     """Slug is the leftmost subdomain label: ``https://<slug>.<domain>/...``.
 
@@ -303,10 +303,13 @@ def _subdomain_extractor(
     be a real tenant than debris. `4401.jobs.personio.de` is the company 44.01,
     and rejecting it lost a live board. Off by default so no existing platform
     changes behaviour without being measured first.
+
+    `domain` may be several hosts, for a platform queried under more than one.
     """
 
+    domains = (domain,) if isinstance(domain, str) else domain
     pattern = re.compile(
-        r"^https?://([a-z0-9][a-z0-9-]*)\." + re.escape(domain) + r"(?:[:/]|$)",
+        r"^https?://([a-z0-9][a-z0-9-]*)\.(?:" + "|".join(map(re.escape, domains)) + r")(?:[:/]|$)",
         re.IGNORECASE,
     )
 
@@ -484,6 +487,130 @@ def _extract_paylocity(url: str) -> str | None:
     return m.group(1).lower() if m else None
 
 
+_GUID = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+
+# UKG Pro boards: recruiting2.ultipro.com/<TENANT>/JobBoard/<board guid>/...
+# All three parts are the identifier, stored as "host/tenant/guid" -- the host
+# because a board answers on exactly one of recruiting/recruiting2, the guid
+# because a tenant may run several boards. The tenant is lowercased; UKG
+# matches it without regard to case, and one spelling keeps the set distinct.
+_UKG_RE = re.compile(
+    rf"^https?://(recruiting\d*)\.ultipro\.com/([a-z0-9]{{6,}})/jobboard/({_GUID})",
+    re.IGNORECASE,
+)
+
+
+def _extract_ukg(url: str) -> str | None:
+    m = _UKG_RE.match(url)
+    return "/".join(g.lower() for g in m.groups()) if m else None
+
+
+# ADP Workforce Now names a career center by its client id, a GUID in the
+# query string (?cid=...) of every recruitment page.
+_ADP_RE = re.compile(
+    rf"^https?://workforcenow\.adp\.com/mascsr/default/[^?#]*\?(?:[^#]*&)?cid=({_GUID})",
+    re.IGNORECASE,
+)
+
+
+def _extract_adp(url: str) -> str | None:
+    m = _ADP_RE.match(url)
+    return m.group(1).lower() if m else None
+
+
+_EIGHTFOLD_SUBDOMAIN = _subdomain_extractor("eightfold.ai")
+
+
+def _extract_eightfold(url: str) -> str | None:
+    """<tenant>.eightfold.ai, minus Eightfold's own hosts and test tenants.
+
+    app and app-eu are the recruiter product, and "-sandbox" tenants
+    (aarp-sandbox, bms-dev-sandbox) are customers' test copies of a board.
+    """
+    slug = _EIGHTFOLD_SUBDOMAIN(url)
+    if not slug or slug.startswith("app-") or slug.endswith("sandbox"):
+        return None
+    return slug
+
+
+_MANATAL_PATH = _path_segment_extractor("careers-page.com")
+_MANATAL_SUBDOMAIN = _subdomain_extractor("careers-page.com")
+
+
+def _extract_manatal(url: str) -> str | None:
+    """A Manatal board is www.careers-page.com/<board> or <board>.careers-page.com.
+
+    The API takes the same name either way, and the www link opens a posting
+    on either kind of board. Measured 2026-10-19 on CC-MAIN-2026-39: of 3,904
+    captures, the path form named 4 boards and the subdomain form 273 hosts.
+    """
+    host = (urllib.parse.urlsplit(url).hostname or "").lower()
+    if host in ("careers-page.com", "www.careers-page.com"):
+        return _MANATAL_PATH(url)
+    return _MANATAL_SUBDOMAIN(url)
+
+
+_PINPOINT_SUBDOMAIN = _subdomain_extractor("pinpointhq.com")
+
+
+def _extract_pinpoint(url: str) -> str | None:
+    """<tenant>.pinpointhq.com, minus Pinpoint's own developer docs host.
+
+    app (the recruiter product) is already infrastructure to every platform;
+    developers is Pinpoint's API documentation, which no tenant answers on.
+    """
+    slug = _PINPOINT_SUBDOMAIN(url)
+    return None if slug == "developers" else slug
+
+
+_TALEO_PAGE = re.compile(
+    r"^https?://([a-z0-9][a-z0-9-]*)\.taleo\.net(?::\d+)?/careersection/"
+    r"([A-Za-z0-9][A-Za-z0-9_.+-]*)/[a-z]+\.ftl",
+    re.IGNORECASE,
+)
+
+
+def _extract_taleo(url: str) -> str | None:
+    """host/careersection from a Taleo Enterprise section page.
+
+    The tenant runs several sections (external, internal, campus) and the
+    REST search addresses one, so both halves are the slug. Taleo Business
+    Edition (<x>.tbe.taleo.net) is a different product with no careersection
+    path, and the label pattern already excludes its dotted host. The section
+    keeps its case: the server routes on it as written. Any of its FreeMarker
+    pages names it: on CC-MAIN-2026-39, 60 of 402 pairs appear only on apply,
+    saved-search or profile pages, and 24 of those were live boards.
+    """
+    match = _TALEO_PAGE.match(url)
+    if not match:
+        return None
+    return f"{match.group(1).lower()}/{match.group(2)}"
+
+
+_AVATURE_PAGE = re.compile(
+    r"^https?://([a-z0-9][a-z0-9-]*)\.avature\.net(?::\d+)?/(?:[a-z]{2}_[A-Z]{2}/)?"
+    r"([A-Za-z0-9][A-Za-z0-9_-]*)/(?:SearchJobs|JobDetail|ApplicationMethods|SaveJob)\b",
+    re.IGNORECASE,
+)
+_AVATURE_STAGING = re.compile(r"^(?:sandbox|uat)")
+
+
+def _extract_avature(url: str) -> str | None:
+    """host/portal from an Avature portal's search or posting pages.
+
+    A tenant runs several portals (careers, internal, referral), so both
+    halves are the slug. The locale segment is dropped: the bare portal
+    redirects to the tenant's default, and one portal crawled in three
+    locales is one board. Only a portal's job pages (search, posting, apply,
+    save) name it, and Avature's staging copies of a tenant (sandbox*, uat*)
+    are not boards anyone applies through.
+    """
+    match = _AVATURE_PAGE.match(url)
+    if not match or _AVATURE_STAGING.match(match.group(1).lower()):
+        return None
+    return f"{match.group(1).lower()}/{match.group(2)}"
+
+
 PLATFORMS: tuple[Platform, ...] = (
     Platform(
         "greenhouse",
@@ -616,8 +743,30 @@ PLATFORMS: tuple[Platform, ...] = (
         (("jobs.personio.de", "domain"),
          # The .com host exists alongside the German one for newer tenants.
          ("jobs.personio.com", "domain")),
-        _subdomain_extractor("jobs.personio.de", allow_numeric=True),
+        # Both hosts, or every .com capture the query above returns is dropped.
+        # The scraper reads the .de feed, which serves .com tenants too, and
+        # validation drops any slug that does not answer there.
+        _subdomain_extractor(("jobs.personio.de", "jobs.personio.com"), allow_numeric=True),
     ),
+    # Third wave (2026-10-19): the large vendors that do not publish a
+    # per-tenant hostname list anywhere, so the crawl indexes are the only
+    # directory. Each scraper was read against live boards first.
+    Platform("ukg", (("ultipro.com", "domain"),), _extract_ukg),
+    Platform("adp", (("workforcenow.adp.com/mascsr/*", "prefix"),), _extract_adp),
+    Platform("eightfold", (("eightfold.ai", "domain"),), _extract_eightfold),
+    Platform("gem", (("jobs.gem.com/*", "prefix"),), _path_segment_extractor("jobs.gem.com")),
+    Platform(
+        "manatal",
+        (("careers-page.com", "domain"),),
+        _extract_manatal,
+    ),
+    Platform(
+        "pinpoint",
+        (("pinpointhq.com", "domain"),),
+        _extract_pinpoint,
+    ),
+    Platform("taleo", (("taleo.net", "domain"),), _extract_taleo),
+    Platform("avature", (("avature.net", "domain"),), _extract_avature),
 )
 
 PLATFORM_BY_NAME = {p.name: p for p in PLATFORMS}
@@ -679,7 +828,7 @@ def cdx_request(
             # 503 is what the index returns when it is shedding load, and it is
             # common enough during a large sweep that giving up on the first one
             # would make full runs unreliable.
-            if exc.code in (429, 500, 502, 503, 504) and attempt < MAX_RETRIES - 1:
+            if exc.code in (429, 500, 502, 503, 504) and attempt < attempts - 1:
                 last_exc = exc
                 sleep(2.0 * (2 ** attempt))
                 continue
@@ -1181,19 +1330,28 @@ def bulk_find_blocks(
         window = fetch_range(url, start, start + span).decode("utf-8", "replace")
     except Exception as exc:  # noqa: BLE001
         raise HarvestError(f"cluster.idx read failed for {crawl}: {exc}") from exc
+    return _blocks_for_prefix(window, surt_prefix)
 
-    blocks: list[tuple[str, int, int]] = []
-    previous: tuple[str, int, int] | None = None
+
+def _cluster_entries(window: str) -> Iterator[tuple[str, tuple[str, int, int]]]:
+    """(first key, (cdx file, offset, length)) per readable cluster.idx line."""
     # Skip the first line: a byte-range read almost always starts mid-line.
     for line in window.split("\n")[1:-1]:
         fields = line.split("\t")
         if len(fields) < 4:
             continue
-        key = fields[0].split(" ", 1)[0]
         try:
             entry = (fields[1], int(fields[2]), int(fields[3]))
         except ValueError:
             continue
+        yield fields[0].split(" ", 1)[0], entry
+
+
+def _blocks_for_prefix(window: str, surt_prefix: str) -> list[tuple[str, int, int]]:
+    """The blocks of a cluster.idx window that can hold keys under the prefix."""
+    blocks: list[tuple[str, int, int]] = []
+    previous: tuple[str, int, int] | None = None
+    for key, entry in _cluster_entries(window):
         if key.startswith(surt_prefix):
             # cluster.idx names each block by its *first* key, so a prefix that
             # begins partway through a block leaves that block's key sorting
@@ -1208,6 +1366,14 @@ def bulk_find_blocks(
             # ends the region. Keep it too, for the mirror-image reason -- the
             # tail of the range can share that block.
             blocks.append(entry)
+            break
+        elif key > surt_prefix:
+            # No block starts inside the range, so the whole range, if the
+            # crawl has it at all, sits inside the block before this one: a
+            # platform smaller than one block (Pinpoint's ~5k captures) read
+            # as empty until this.
+            if previous is not None:
+                blocks.append(previous)
             break
         previous = entry
     return blocks
@@ -1404,6 +1570,14 @@ WAYBACK_QUERIES: dict[str, tuple[str, ...]] = {
     "recruitee": (),
     "jobvite": (),
     "applicantpro": (),
+    "ukg": (),
+    "adp": (),
+    "eightfold": (),
+    "gem": (),
+    "manatal": (),
+    "pinpoint": (),
+    "taleo": (),
+    "avature": (),
 }
 
 # Rows per request. Wayback truncates large responses reliably, so this stays
@@ -1774,6 +1948,21 @@ _IDENTIFIER_PROBES: dict[str, Callable[[str], str | None]] = {
     "workday": _workday_probe_url,
     "paylocity": lambda s: (
         f"https://recruiting.paylocity.com/recruiting/jobs/All/{s}/X"),
+    "ukg": lambda s: (
+        "https://{}.ultipro.com/{}/JobBoard/{}/".format(*s.split("/"))
+        if s.count("/") == 2 else None),
+    "adp": lambda s: (
+        f"https://workforcenow.adp.com/mascsr/default/mdf/recruitment/recruitment.html?cid={s}"),
+    "eightfold": lambda s: f"https://{s}.eightfold.ai/careers",
+    "gem": lambda s: f"https://jobs.gem.com/{s}",
+    "manatal": lambda s: f"https://www.careers-page.com/{s}",
+    "pinpoint": lambda s: f"https://{s}.pinpointhq.com/",
+    "taleo": lambda s: (
+        "https://{}.taleo.net/careersection/{}/jobsearch.ftl".format(*s.split("/"))
+        if s.count("/") == 1 else None),
+    "avature": lambda s: (
+        "https://{}.avature.net/{}/SearchJobs".format(*s.split("/"))
+        if s.count("/") == 1 else None),
 }
 
 

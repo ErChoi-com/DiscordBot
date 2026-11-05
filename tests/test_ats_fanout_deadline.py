@@ -240,8 +240,8 @@ def test_the_fleet_order_is_still_passed_with_it(monkeypatch):
 
 
 def test_log_jobs_error_does_not_drop_scraped_results(monkeypatch):
-    """If log_jobs raises an exception (e.g. transient sqlite lock), the scraped
-    jobs must still be returned rather than wiping out the scrape."""
+    """If log_jobs raises an exception (e.g. transient sqlite lock), the scrape
+    must still count what it fetched rather than report nothing."""
     recorder: dict = {}
 
     def _spy(**kwargs):
@@ -252,7 +252,8 @@ def test_log_jobs_error_does_not_drop_scraped_results(monkeypatch):
 
     monkeypatch.setattr("watchers.manager._scrape_ats_platform", _spy)
     monkeypatch.setattr("services.jba.merge_data.log_jobs", _failing_log_jobs)
-    results = WatcherManager._scrape_one_platform(_watcher(recorder), PLATFORM)
-    assert len(results) == 1
-    assert results[0]["title"] == "job1"
+    scraped = WatcherManager._scrape_one_platform(_watcher(recorder), PLATFORM)
+    assert scraped == 1
+    (_, count), kw = recorder["health"]
+    assert (count, kw["new_count"]) == (1, 0)
 

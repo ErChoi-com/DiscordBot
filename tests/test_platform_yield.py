@@ -271,7 +271,7 @@ def test_each_consequence_says_what_actually_happens():
     """
     location = y.FIELD_CONSEQUENCE["location"]
     assert "DROPPED" not in location, (
-        "both region gates keep an unplaceable location; saying otherwise "
+        "filter_rows_by_region keeps an unplaceable ATS location; saying otherwise "
         "defends the floor with a consequence that does not happen"
     )
     assert "kept" in location
@@ -291,7 +291,7 @@ def test_a_thin_location_is_reported_with_its_own_consequence(
     out = capsys.readouterr().out
     assert rc == 0
     assert "Thin location" in out and "greenhouse" in out.split("Thin location")[1]
-    assert "kept by both region gates" in out
+    assert "kept by filter_rows_by_region" in out
 
 
 def test_a_thin_date_is_reported_as_an_exemption_not_a_loss(

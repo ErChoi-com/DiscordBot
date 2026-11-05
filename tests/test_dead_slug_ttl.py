@@ -135,7 +135,9 @@ def test_missing_company_lists_warn_loudly(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(ats_service, "_HARVEST_CI_DIR", tmp_path / "absent-ci")
     ats_service.reload_company_lists()
 
-    assert ats_service.load_company_lists() == {}
+    # Only the slugs that ship with the code (Amazon's countries) remain.
+    assert ats_service.load_company_lists() == {
+        p: list(s) for p, s in ats_service._BUILTIN_SLUGS.items()}
     out = capsys.readouterr().out
     assert "WARNING" in out and "sync_ats_companies.py" in out
     ats_service.reload_company_lists()

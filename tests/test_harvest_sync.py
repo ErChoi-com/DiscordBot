@@ -377,3 +377,28 @@ def test_a_newer_local_mark_is_not_aged_backwards(env):
 
     S._sync_harvest()
     assert json.loads((env.dead / "lever.json").read_text()) == {"co": "2026-09-01"}
+
+
+# ── employer names ───────────────────────────────────────────────────────────
+
+def test_published_names_are_copied_for_the_bot_to_take_in(env):
+    names = {"acme": {"raw": "Acme Inc - Career Page", "checked": "2026-10-15"}}
+    files = {**_fleet(["jazzhr"]), "_names_jazzhr.json": names}
+    _publish(env.root / "upstream", files)
+    env.add_remote("DiscordBot", env.root / "upstream")
+
+    assert S._sync_harvest() == (1, 1)
+    assert json.loads((env.harvest / "_names_jazzhr.json").read_text(encoding="utf-8")) == names
+    # Names are not a company list and never count as one.
+    assert not (env.harvest / "_crawls.json").exists()
+
+
+def test_an_unreadable_names_file_keeps_the_local_copy(env):
+    env.harvest.mkdir(parents=True)
+    good = {"acme": {"raw": "Acme", "checked": "2026-10-08"}}
+    (env.harvest / "_names_lever.json").write_text(json.dumps(good), encoding="utf-8")
+    _publish(env.root / "upstream", {**_fleet(["lever"]), "_names_lever.json": b"{not json"})
+    env.add_remote("DiscordBot", env.root / "upstream")
+
+    S._sync_harvest()
+    assert json.loads((env.harvest / "_names_lever.json").read_text(encoding="utf-8")) == good

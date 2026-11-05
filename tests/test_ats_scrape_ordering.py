@@ -91,9 +91,9 @@ def test_every_enabled_channel_is_represented():
     assert set(mgr._priority_countries()) == {"CA", "DE"}
 
 
-def test_allow_north_america_adds_the_us():
-    mgr = _manager({1: {"enabled": True, "location": "Canada", "allow_north_america": True}})
-    assert set(mgr._priority_countries()) == {"CA", "US"}
+def test_us_channel_adds_the_us():
+    mgr = _manager({1: {"enabled": True, "location": "United States"}})
+    assert set(mgr._priority_countries()) == {"US"}
 
 
 def test_a_country_is_not_repeated_when_several_channels_share_it():

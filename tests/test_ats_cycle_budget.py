@@ -181,3 +181,17 @@ def test_degenerate_inputs_do_not_produce_a_zero_budget():
     """A zero bound would cancel the cycle instantly, every time."""
     assert M.ats_cycle_timeout(0, 0) >= M.ATS_PLATFORM_TIMEOUT_S
     assert M.ats_cycle_timeout(1, 0) >= M.ATS_PLATFORM_TIMEOUT_S
+
+
+def test_a_finished_platform_hands_back_a_count_not_its_rows():
+    """The rows are archived inside _scrape_one_platform; the cycle only counts
+    them. Returned whole, every platform's list stayed pinned by its finished
+    task until the slowest platform ended the gather: 347,855 rows and 1.6
+    billion characters of descriptions in the live bot, most of its 7GB.
+    """
+    import inspect
+    loop_src = " ".join(inspect.getsource(M.WatcherManager._run_ats_scrape_loop).split())
+    assert "return self._scrape_one_platform(platform)" in loop_src
+    assert inspect.signature(M.WatcherManager._scrape_one_platform).return_annotation in (int, "int")
+    assert "scraped_total = sum(per_platform_counts)" in loop_src
+    assert "all_results" not in loop_src
