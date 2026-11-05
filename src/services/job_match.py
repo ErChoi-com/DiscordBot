@@ -43,7 +43,7 @@ from dataclasses import dataclass, field
 from datetime import date, timedelta
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Iterable, Sequence
 
 from services import capacity
 from services import job_level
@@ -582,6 +582,147 @@ def _infer_seniority(baseinfo_text: str, today: date) -> str:
     return "professional"
 
 
+#: Below this many characters of real content (entry notes, preamble, skill
+#: anchors), baseinfo.txt is the unfilled skeleton the seeding step writes --
+#: "[job] Job Title Company / Notes:" -- and scoring against it ranks postings
+#: on the words "title", "project" and "vice". Measured on the live cache:
+#: three of the four real profiles held only that skeleton, with the actual
+#: resume in template.tex, and every one of their .bestjobs top tens was Title
+#: Clerks, Project Managers and Vice Presidents.
+_SKELETON_SUBSTANCE_CHARS: int = 120
+
+_TEX_COMMENT_RE = re.compile(r"(?<!\\)%.*")
+_TEX_HREF_RE = re.compile(r"\\href\{[^{}]*\}\{([^{}]*)\}")
+_TEX_SECTION_RE = re.compile(r"\\section\*?\{([^{}]*)\}")
+_TEX_BOLD_RE = re.compile(r"\\textbf\{([^{}]{2,40})\}")
+_TEX_COMMAND_RE = re.compile(r"\\[a-zA-Z]+\*?(?:\[[^\]]*\])?")
+_TEX_SPACING_RE = re.compile(r"\\(?:vspace|hspace|begin|end)\*?\{[^{}]*\}(?:\{[^{}]*\}|\[[^\]]*\])?|\\(?:hfill|smallskip|medskip|bigskip|noindent|centering)\b")
+_TEX_MATH_RE = re.compile(r"\$[^$]*\$")
+#: "Toronto, ON" -> "Toronto ON", the form _LOCATION_RE reads.
+_COMMA_PROVINCE_RE = re.compile(r"\b([A-Z][a-zA-Z.]+), (ON|BC|AB|QC|NS|MB|SK|NB|NL|PE|YT|NT|NU)\b")
+
+
+def _baseinfo_substance(baseinfo_text: str) -> int:
+    """Characters of baseinfo that are actual content rather than scaffold."""
+    first_section = re.search(r"^==\s", baseinfo_text, re.MULTILINE)
+    preamble = baseinfo_text[: first_section.start()] if first_section else ""
+    total = len(" ".join(preamble.split())) + len(_skill_anchor_section(baseinfo_text))
+    for match in _ENTRY_BLOCK_RE.finditer(baseinfo_text):
+        lines = match.group(2).strip().splitlines()[1:]
+        body = " ".join(" ".join(lines).split())
+        total += len(re.sub(r"^notes:\s*", "", body, flags=re.IGNORECASE))
+    return total
+
+
+def _latex_plain(tex: str) -> str:
+    """Readable text of a LaTeX fragment: commands dropped, arguments kept."""
+    text = "\n".join(_TEX_COMMENT_RE.sub("", line) for line in tex.splitlines())
+    text = _TEX_HREF_RE.sub(r"\1", text)
+    text = _TEX_SPACING_RE.sub(" ", text)
+    text = _TEX_MATH_RE.sub(" ", text)
+    text = text.replace("\\\\", "\n").replace("---", "\u2014").replace("--", "\u2013")
+    for escaped in ("&", "%", "$", "_", "#"):
+        text = text.replace("\\" + escaped, escaped)
+    text = text.replace("~", " ")
+    text = _TEX_COMMAND_RE.sub(" ", text)
+    text = text.replace("{", " ").replace("}", " ")
+    lines = (" ".join(line.split()) for line in text.splitlines())
+    return "\n".join(line for line in lines if line)
+
+
+def _first_brace_group(text: str) -> str:
+    """Contents of the first balanced ``{...}`` in ``text``, else ``""``."""
+    start = text.find("{")
+    if start < 0:
+        return ""
+    depth = 0
+    for index in range(start, len(text)):
+        char = text[index]
+        if char == "{":
+            depth += 1
+        elif char == "}":
+            depth -= 1
+            if depth == 0:
+                return text[start + 1 : index]
+    return ""
+
+
+def _template_sections(*blocks: str) -> list[tuple[str, str]]:
+    """``(section name, body)`` for every ``\\section`` in the given blocks."""
+    found: list[tuple[str, str]] = []
+    for block in blocks:
+        matches = list(_TEX_SECTION_RE.finditer(block or ""))
+        for index, match in enumerate(matches):
+            end = matches[index + 1].start() if index + 1 < len(matches) else len(block)
+            found.append((match.group(1).strip(), block[match.end() : end]))
+    return found
+
+
+def _baseinfo_from_template(template_text: str) -> str:
+    """A baseinfo-shaped document rebuilt from the profile's own template.tex.
+
+    For a profile whose baseinfo.txt is still the seeding skeleton, the resume
+    itself is the only real description of the candidate. Rewriting it into
+    baseinfo's own conventions -- ``[tags] Title, header`` blocks with their
+    bullets as notes, a SKILL ANCHORS section from the Skills lines -- lets every
+    parser below (anchors, roles, entries, places, seniority) run unchanged.
+
+    The template's header block (name, phone, email) is deliberately skipped:
+    it says nothing about fit, and this text reaches the judge prompt.
+    Read-only; returns ``""`` when the template does not use the ``% [tag]``
+    entry convention.
+    """
+    from services.resumes.structured import parse_template_catalog
+
+    try:
+        catalog = parse_template_catalog(template_text)
+    except Exception:
+        catalog = None
+    if catalog is None or not catalog.entries:
+        return ""
+
+    sections = _template_sections(catalog.head_sections, catalog.tail)
+    education = " ".join(
+        _latex_plain(body).replace("\n", " ")
+        for name, body in sections if "education" in name.lower()
+    )
+    skill_lines: list[str] = []
+    for name, body in sections:
+        if "skill" not in name.lower():
+            continue
+        for line in _latex_plain(body).splitlines():
+            line = line.replace("|", ",").strip(" ,")
+            if line and "," in line:
+                skill_lines.append(line)
+
+    blocks: list[str] = []
+    bolded: list[str] = []
+    for entry in catalog.entries:
+        title = _latex_plain(_first_brace_group(entry.header) or entry.title).replace("\n", " ")
+        title = title.strip(" ,|") or entry.title
+        first_word = title.split()[0].lower() if title.split() else ""
+        # The seeding step tags an entry with its own first word when it has
+        # no better label ("[vice] Vice President of Finance"); as a role term
+        # that tag matches every executive posting, so it is dropped.
+        tags = [tag for tag in entry.categories if tag and tag.lower() != first_word]
+        header = _COMMA_PROVINCE_RE.sub(r"\1 \2", _latex_plain(entry.header).replace("\n", " "))
+        notes = " ".join(
+            _COMMA_PROVINCE_RE.sub(r"\1 \2", _latex_plain(bullet).replace("\n", " "))
+            for bullet in entry.bullets
+        )
+        for bullet in entry.bullets:
+            bolded.extend(" ".join(_latex_plain(term).split()) for term in _TEX_BOLD_RE.findall(bullet))
+        blocks.append(f"[{', '.join(tags) or 'general'}] {title.replace(',', ' ')}, {header}\nNotes: {notes}")
+
+    terms = [term for term in dict.fromkeys(bolded) if term and "," not in term]
+    if terms:
+        skill_lines.append("Evidenced: " + ", ".join(terms))
+    parts = [f"Education: {education}" if education else "", "== EXPERIENCE ==", *blocks]
+    if skill_lines:
+        parts += ["== SKILL ANCHORS ==", *skill_lines]
+    return "\n".join(part for part in parts if part) + "\n"
+
+
 def build_profile_signal(
     profile_dir: Path,
     profile_key: str | None = None,
@@ -602,6 +743,14 @@ def build_profile_signal(
         baseinfo_text = (profile_dir / "baseinfo.txt").read_text(encoding="utf-8")
     except OSError:
         baseinfo_text = ""
+    if _baseinfo_substance(baseinfo_text) < _SKELETON_SUBSTANCE_CHARS:
+        try:
+            template_text = (profile_dir / "template.tex").read_text(encoding="utf-8")
+        except OSError:
+            template_text = ""
+        rebuilt = _baseinfo_from_template(template_text) if template_text else ""
+        if rebuilt:
+            baseinfo_text = rebuilt
 
     anchors = tuple(
         anchor for anchor in parse_skill_anchors(baseinfo_text)
@@ -695,8 +844,14 @@ def _normalize_record(record: dict[str, Any]) -> ArchivedJob | None:
         title=title,
         # ATS records carry the board's slug ("abnormalsecurity", "2k") where the
         # send path carries a real name ("General Motors"); _readable_company
-        # opens the slug up and leaves an already-readable name untouched.
-        company=_readable_company(fix_text_encoding(record.get("company") or "").strip()),
+        # finds the name the posting spells the slug as and leaves an
+        # already-readable name untouched -- the listing's own company. The
+        # employer the board itself named, when the scrape recorded one, wins.
+        company=_readable_company(
+            fix_text_encoding(record.get("company") or "").strip(), description, title,
+            platform=str(record.get("_source_site") or record.get("site") or "").strip().lower(),
+            name=str(record.get("company_name") or ""),
+        ),
         location=fix_text_encoding(record.get("location") or "").strip(),
         link=link,
         site_label=site_label or "unknown",
@@ -795,10 +950,6 @@ def _company_matches(left: str, right: str) -> bool:
     if left == right:
         return True
     if not left or not right:
-        # An empty name is a prefix of everything, which would make one
-        # nameless posting absorb every other job with the same title.
-        # `_job_identity` already withholds a title identity in that case; this
-        # is here so the rule cannot be misused from anywhere else.
         return False
     left_tokens, right_tokens = left.split(), right.split()
     return (
@@ -895,62 +1046,47 @@ def _country_from_location(location: str) -> str | None:
 
 
 def _job_country(job: ArchivedJob) -> str | None:
-    """The country a posting is in, from whichever field carries its location.
+    """The country a posting is in, from whichever field carries its location."""
+    return _country_from_location(_job_location(job))
+
+
+def _job_location(job: ArchivedJob) -> str:
+    """The posting's location, from the title fold when the field is empty.
 
     A send-path record has an empty location field -- the watcher folded it
-    into the title -- so the remainder of that fold is used instead.
+    into the title as "(company, location)".
     """
-    location = job.location
-    if not location:
-        head, inner = _split_trailing_paren(job.title)
-        if head and "," in inner:
-            location = inner.partition(",")[2].strip()
-    return _country_from_location(location)
+    if job.location:
+        return job.location
+    head, inner = _split_trailing_paren(job.title)
+    if head and "," in inner:
+        return inner.partition(",")[2].strip()
+    return ""
 
 
-def _matches_channel_region(job: ArchivedJob, allow_north_america: bool | None) -> bool:
-    """Same policy as job_service.filter_rows_by_region: Canada is always
-    kept, the US only when the channel allows North America broadly, and a
-    location the geo parser could not place is kept regardless.
-
-    That last rule diverges from filter_rows_by_region, which keeps an
-    unresolved location only for ATS-sourced rows. Deliberate, but not because
-    the archive is ATS-only -- it is not (_normalize_record reads two
-    producers). It holds because both producers already passed the live region
-    gate before reaching the archive.
-
-    ``None`` means no channel context was given at all (e.g. a caller outside
-    the Discord command path) and skips the gate entirely, as opposed to
-    ``False`` which is a channel actively scoped to Canada only.
+def _matches_channel_region(
+    job: ArchivedJob, location: str = ""
+) -> bool:
+    """The live gate, applied to the archive: the posting must match the
+    channel's ``location`` string via job_service.matches_channel_location.
+    If no location is specified, all postings are permitted.
     """
-    if allow_north_america is None:
-        return True
-    country = _job_country(job)
-    if country == "CA":
-        return True
-    if country == "US":
-        return allow_north_america
-    return country is None
+    clean_loc = str(location or "").strip()
+    if clean_loc:
+        from services.job_service import matches_channel_location
+        return matches_channel_location(_job_location(job), clean_loc)
+    return True
 
 
 def _matches_channel_scope(
     job: ArchivedJob,
     role_filters: Iterable[str],
     exclusion_terms: Iterable[str],
-    allow_north_america: bool | None,
+    location: str = "",
 ) -> bool:
     """Whether ``job`` is something this channel's job-watcher settings would
     actually surface -- otherwise .bestjobs ranks the entire cross-channel
-    archive, including postings for a completely different search than the
-    channel invoking the command cares about.
-
-    Deliberately does not filter on the channel's free-text ``keywords``: a
-    single-word match ("developer") is too loose (an unrelated "Frontend
-    Developer" posting would pass a "Python Developer" channel) and requiring
-    every word is too strict (a genuine "Python Software Engineer" match would
-    be silently dropped for lacking the literal word "developer"). Domain
-    relevance is left to the resume-fit scoring below, which matches against
-    the profile's own terms instead of a coarse channel setting.
+    archive.
     """
     from services import job_service
 
@@ -960,7 +1096,7 @@ def _matches_channel_scope(
         {"title": job.title, "company": job.company}, list(exclusion_terms)
     ):
         return False
-    return _matches_channel_region(job, allow_north_america)
+    return _matches_channel_region(job, location=location)
 
 
 def _seen_before(
@@ -1232,10 +1368,10 @@ def score_level(title: str, signal: ProfileSignal, description: str = "",
     return 0.2 if early else 1.0
 
 
-def score_location(location: str, signal: ProfileSignal) -> float:
-    if not signal.locations:
+def score_location(location: str | None, signal: ProfileSignal) -> float:
+    if not signal.locations or not location:
         return 0.5
-    lowered = location.lower()
+    lowered = str(location).lower().strip()
     if not lowered:
         return 0.5
     for place in signal.locations:
@@ -1730,33 +1866,124 @@ def judge_jobs(
 
 
 def judge_jobs_neural(
-    signal: ProfileSignal,
-    jobs: list[ArchivedJob],
+    signal: ProfileSignal | str | dict[str, Any] | None,
+    jobs: Sequence[ArchivedJob | dict[str, Any] | str | None] | None,
     dim: int | None = None,
 ) -> tuple[dict[int, JudgeVerdict] | None, str]:
     """Offline neural ranking of candidate jobs using pure Nomic embeddings.
 
     Scores full resume text against complete job descriptions at dynamically
-    resolved dimension dim, factoring in semantic similarity and seniority alignment
-    without requiring external LLM APIs or network roundtrips.
+    resolved dimension dim, factoring in semantic similarity, seniority alignment,
+    location fit, and matching candidate resume entries without requiring external
+    LLM APIs or network roundtrips.
+
+    Modular inputs: accepts ProfileSignal, raw string, or dict for signal;
+    accepts ArchivedJob instances, raw job dicts, or strings for jobs.
     """
-    if not jobs or not signal.document_text:
+    if signal is None:
+        return None, "skipped: nothing to judge"
+
+    # Normalize signal input
+    if isinstance(signal, str):
+        sig = ProfileSignal(
+            profile_key="direct",
+            document_text=signal.strip(),
+        )
+    elif isinstance(signal, dict):
+        raw_entries = signal.get("entries") or ()
+        normalized_entries: list[ProfileEntry] = []
+        for e in raw_entries:
+            if isinstance(e, ProfileEntry):
+                normalized_entries.append(e)
+            elif isinstance(e, dict):
+                normalized_entries.append(
+                    ProfileEntry(
+                        entry_id=str(e.get("entry_id") or e.get("id") or "entry"),
+                        title=str(e.get("title") or ""),
+                        categories=tuple(e.get("categories") or ()),
+                        text=str(e.get("text") or e.get("description") or ""),
+                        anchors=tuple(e.get("anchors") or ()),
+                        role_terms=tuple(e.get("role_terms") or ()),
+                    )
+                )
+        sig = ProfileSignal(
+            profile_key=str(signal.get("profile_key", "direct")),
+            anchors=tuple(signal.get("anchors", ())),
+            role_terms=tuple(signal.get("role_terms", ())),
+            locations=tuple(signal.get("locations", ())),
+            seniority=str(signal.get("seniority", "professional")),
+            document_text=str(signal.get("document_text", "")).strip(),
+            entries=tuple(normalized_entries),
+        )
+    else:
+        sig = signal
+
+    if not sig or not sig.document_text:
+        return None, "skipped: nothing to judge"
+
+    if not jobs:
+        return None, "skipped: nothing to judge"
+
+    # Normalize jobs input
+    normalized_jobs: list[ArchivedJob] = []
+    for j in jobs:
+        if j is None:
+            continue
+        if isinstance(j, str):
+            clean_str = j.strip()
+            if clean_str:
+                normalized_jobs.append(
+                    ArchivedJob(
+                        title=clean_str,
+                        company="",
+                        location="",
+                        link="",
+                        site_label="Direct",
+                        date_posted="",
+                    )
+                )
+        elif isinstance(j, dict):
+            normalized_jobs.append(
+                ArchivedJob(
+                    title=str(j.get("title") or "").strip(),
+                    company=str(j.get("company") or "").strip(),
+                    location=str(j.get("location") or "").strip(),
+                    link=str(j.get("link") or "").strip(),
+                    site_label=str(j.get("site_label") or j.get("site") or "Direct"),
+                    date_posted=str(j.get("date_posted") or ""),
+                    description=str(
+                        j.get("description")
+                        or j.get("snippet")
+                        or j.get("summary")
+                        or j.get("job_description")
+                        or ""
+                    ).strip(),
+                    employment_type=str(j.get("employment_type") or "").strip(),
+                    level=str(j.get("level") or "").strip(),
+                )
+            )
+        elif isinstance(j, ArchivedJob):
+            normalized_jobs.append(j)
+
+    if not normalized_jobs:
         return None, "skipped: nothing to judge"
 
     try:
+        import numpy as np
         from services.semantic.engine import get_semantic_engine
+        from services.semantic.prompts import TASK_SEARCH_DOC, TASK_SEARCH_QUERY
         engine = get_semantic_engine()
         # No auto-scaling: the fit score is combined with the level score at
         # fixed weights, and a narrower slice shifts the cosine scale.
         target_dim = engine.resolve_dynamic_dimension(
-            workload="neural_judge", batch_size=len(jobs), requested_dim=dim, auto_scale=False
+            workload="neural_judge", batch_size=len(normalized_jobs), requested_dim=dim, auto_scale=False
         )
     except Exception as exc:
         return None, f"failed: {exc}"
 
     # Extract job texts
     job_texts: list[str] = []
-    for j in jobs:
+    for j in normalized_jobs:
         desc = (j.description or "").strip()
         header = " | ".join(p for p in [j.title, j.company, j.location] if p)
         text = f"{header}\n{desc}" if desc else header
@@ -1765,31 +1992,69 @@ def judge_jobs_neural(
     # Batch score semantic fit (Nomic 8192-token context window)
     try:
         fit_scores = engine.score_resume_fit_batch(
-            signal.document_text,
+            sig.document_text,
             job_texts,
             dim=target_dim,
         )
     except Exception as exc:
         return None, f"failed: {exc}"
 
+    # Pre-encode candidate entries and batch-encode job vectors for instant plan entry selection
+    entry_vecs: np.ndarray | None = None
+    job_vecs: np.ndarray | None = None
+    if sig.entries:
+        entry_texts = [
+            f"{e.title}\n{e.text}" if e.text else e.title for e in sig.entries
+        ]
+        try:
+            entry_vecs = engine.encode(
+                entry_texts, dim=target_dim, task_type=TASK_SEARCH_QUERY, normalize=True
+            )
+            job_vecs = engine.encode(
+                job_texts, dim=target_dim, task_type=TASK_SEARCH_DOC, normalize=True
+            )
+        except Exception:
+            entry_vecs = None
+            job_vecs = None
+
     verdicts: dict[int, JudgeVerdict] = {}
-    for idx, (job, fit) in enumerate(zip(jobs, fit_scores)):
+    for idx, (job, fit) in enumerate(zip(normalized_jobs, fit_scores)):
         # Calculate level alignment
         lvl_score = score_level(
             job.title,
-            signal,
+            sig,
             description=job.description,
             employment_type=job.employment_type,
             level=job.level,
         )
-        # Combined score: 75% semantic fit + 25% level alignment
-        final_score = round(0.75 * fit + 0.25 * lvl_score, 4)
-        pct = int(round(final_score * 100))
+        # Location alignment
+        loc_score = score_location(job.location, sig)
+
+        # Plan entries selection via Nomic embedding alignment
+        plan_entries: tuple[str, ...] = ()
+        if entry_vecs is not None and job_vecs is not None and len(sig.entries) > 0:
+            try:
+                job_vec = job_vecs[idx]
+                sims = entry_vecs @ job_vec
+                ranked_indices = np.argsort(-sims)
+                best_sim = float(sims.max()) if len(sims) > 0 else 0.0
+                entry_threshold = max(0.58, best_sim - 0.12)
+                top_entries = [
+                    sig.entries[i].entry_id
+                    for i in ranked_indices[:MAX_PLAN_ENTRIES]
+                    if float(sims[i]) >= entry_threshold
+                ]
+                plan_entries = tuple(top_entries)
+            except Exception:
+                plan_entries = ()
+
+        # Combined score: 70% semantic fit + 20% level alignment + 10% location alignment
+        final_score = round(0.70 * fit + 0.20 * lvl_score + 0.10 * loc_score, 4)
         reason = f"Nomic neural fit: {int(round(fit*100))}% semantic match, level score {int(round(lvl_score*100))}%"
         verdicts[idx] = JudgeVerdict(
             score=max(0.0, min(1.0, final_score)),
             reason=reason[:120],
-            entries=(),
+            entries=plan_entries,
             gap="",
         )
 
@@ -1871,16 +2136,16 @@ def rank_jobs(
                 [job for job, _ in shortlist], max_fetches=fetch_budget
             )
         rankings = None
-        if settings is not None:
-            rankings, ranker = judge_jobs(
-                signal, [job for job, _ in shortlist], settings, client_factory
-            )
-        if rankings is None and use_neural_judge:
+        if use_neural_judge:
             neural_rankings, neural_ranker = judge_jobs_neural(
                 signal, [job for job, _ in shortlist], dim=neural_dim
             )
             if neural_rankings is not None:
                 rankings, ranker = neural_rankings, neural_ranker
+        if rankings is None and settings is not None:
+            rankings, ranker = judge_jobs(
+                signal, [job for job, _ in shortlist], settings, client_factory
+            )
 
         if rankings is not None:
             judged: list[tuple[ArchivedJob, JobScore]] = []
@@ -1922,13 +2187,13 @@ def best_jobs(
     enrich_candidates: int | None = None,
     role_filters: Iterable[str] = (),
     exclusion_terms: Iterable[str] = (),
-    allow_north_america: bool | None = None,
+    location: str = "",
     use_neural_judge: bool = True,
     neural_dim: int | None = None,
 ) -> MatchReport:
     """Top-``limit`` archived jobs for ``profile_key`` over ``window``.
 
-    ``role_filters``/``exclusion_terms``/``allow_north_america`` scope the
+    ``role_filters``/``exclusion_terms``/``location`` scope the
     archive to one channel's job-watcher settings first -- without them this
     ranks the entire cross-channel archive, so a channel searching for one
     thing would see its best matches diluted by postings for whatever every
@@ -1946,7 +2211,9 @@ def best_jobs(
     jobs, dates = load_window_jobs(days, end_date=end_date)
     jobs = [
         job for job in jobs
-        if _matches_channel_scope(job, role_filters, exclusion_terms, allow_north_america)
+        if _matches_channel_scope(
+            job, role_filters, exclusion_terms, location=location
+        )
     ]
     return rank_jobs(
         signal,

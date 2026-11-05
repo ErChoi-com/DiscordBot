@@ -701,7 +701,6 @@ def job_tier_classification(title):
         r"\b(?:trainee|graduate|new\s*grad)\b": -25,  # trainee, graduate, new grad
         r"\bentry[\s-]?level\b": -25,  # entry-level
         r"\b(?:i|1)\b(?!\s*-|\d)": -15,  # "I" or "1" but not "1-2" or "10"
-        r"\b(?:trainee|graduate|new\s*grad)\b": -25,  # trainee, graduate, new grad
         r"\b(?:paralegal|clerk)\b": -15,  # entry-level legal
         r"\b(?:resident|clinical\s*fellow)\b": -15,  # medical residency = entry-ish
         r"\b(?:aide|assistant|tech)\b": -10,  # nurse aide, medical assistant

@@ -39,13 +39,21 @@ class AppConfig:
     semantic_description_char_limit: int = 2200
 
     # ── Deduplication ─────────────────────────────────────────────────────────
-    dedup_months_threshold: int = 1
+    dedup_months_threshold: int = 1  # Reddit watchers
+    # Job watchers: a "[Platform/Company] Title" line already sent is held back
+    # this many days (~1.5 months).
+    dedup_job_window_days: int = 45
+    # Job watchers with Repeats: Blocked: the same "[Company] Title" off another
+    # platform is held back this many days, then may be sent. Follows
+    # dedup_job_window_days unless cross_platform_window_days is set.
+    dedup_cross_platform_window_days: int = 45
     dedup_max_fifo_files: int = 6
-    # Busiest measured channel: 146.1 postings/day mean, 246/day peak. A 30-day
-    # window at that peak needs 7,380 entries; 6 files x 1500 = 9,000 gives
-    # margin (6 x 500 = 3,000 was only ~20.5 days -- evicting ~10 days before
-    # the promised 30-day window). ~30 bytes/entry -> ~270KB/channel, negligible.
-    dedup_max_entries_per_file: int = 1500
+    # Busiest measured channel: 146.1 postings/day mean, 246/day peak. A Blocked
+    # channel records two rows per send (platform line + company line), so the
+    # 45-day window at that peak needs 2 x 45 x 246 = 22,140 rows; 6 files x
+    # 4,000 = 24,000 keeps it. The FIFO evicts oldest-first by row count, so a
+    # smaller cap silently shortens the window. ~30 bytes/row -> ~720KB/channel.
+    dedup_max_entries_per_file: int = 4000
 
     # ── Network timeouts (seconds) ────────────────────────────────────────────
     http_timeout_seconds: int = 20
@@ -97,7 +105,6 @@ class AppConfig:
     job_default_results_wanted: int = 999
     job_default_refresh_seconds: int = 900
     job_default_country_indeed: str = "AUTO"
-    job_default_allow_north_america: bool = False
 
     # ── Reddit-watcher defaults ───────────────────────────────────────────────
     reddit_default_subreddit: str = "wallpapers"
@@ -212,12 +219,15 @@ def load_config(base_dir: Path | None = None) -> AppConfig:
     )
     jobspy_python_exe = os.getenv("JOBSPY_PYTHON_EXE", env_values.get("JOBSPY_PYTHON_EXE"))
     gemini_model = os.getenv("GEMINI_MODEL", env_values.get("GEMINI_MODEL", "gemini-2.5-flash"))
-    gemini_resume_cache_ttl_seconds = int(
-        os.getenv(
-            "GEMINI_RESUME_CACHE_TTL_SECONDS",
-            env_values.get("GEMINI_RESUME_CACHE_TTL_SECONDS", "86400"),
+    try:
+        gemini_resume_cache_ttl_seconds = int(
+            os.getenv(
+                "GEMINI_RESUME_CACHE_TTL_SECONDS",
+                env_values.get("GEMINI_RESUME_CACHE_TTL_SECONDS", "86400"),
+            )
         )
-    )
+    except (TypeError, ValueError):
+        gemini_resume_cache_ttl_seconds = 86400
     resume_normalize_json_latex = _env_bool("RESUME_NORMALIZE_JSON_LATEX", env_values, True)
     try:
         resume_max_pages = max(1, int(os.getenv("RESUME_MAX_PAGES", env_values.get("RESUME_MAX_PAGES", "1"))))
@@ -263,8 +273,12 @@ def load_config(base_dir: Path | None = None) -> AppConfig:
         semantic_description_char_limit=int(sem.get("description_char_limit", 2200)),
         # dedup
         dedup_months_threshold=int(dd.get("months_threshold", 1)),
+        dedup_job_window_days=int(dd.get("job_window_days", 45)),
+        dedup_cross_platform_window_days=int(
+            dd.get("cross_platform_window_days", dd.get("job_window_days", 45))
+        ),
         dedup_max_fifo_files=int(dd.get("max_fifo_files", 6)),
-        dedup_max_entries_per_file=int(dd.get("max_entries_per_file", 1500)),
+        dedup_max_entries_per_file=int(dd.get("max_entries_per_file", 4000)),
         # network
         http_timeout_seconds=int(net.get("http_timeout_seconds", 20)),
         subprocess_scrape_timeout_seconds=int(net.get("subprocess_scrape_timeout_seconds", 90)),
@@ -295,7 +309,6 @@ def load_config(base_dir: Path | None = None) -> AppConfig:
         job_default_results_wanted=int(jd.get("results_wanted", 10)),
         job_default_refresh_seconds=int(jd.get("refresh_seconds", 900)),
         job_default_country_indeed=str(jd.get("country_indeed", "AUTO")),
-        job_default_allow_north_america=bool(jd.get("allow_north_america", False)),
         # reddit defaults
         reddit_default_subreddit=str(rd.get("subreddit", "wallpapers")),
         reddit_default_sort=str(rd.get("sort", "new")),

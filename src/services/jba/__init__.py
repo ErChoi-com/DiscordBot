@@ -12,13 +12,19 @@ ADOPTED -- owned by this repo, imported directly, edit freely:
     geolocation       location parsing; 4
     archive_index     the SQLite dedup index behind merge_data
     description_cache descriptions keyed by URL
+    db_release        daily jobs.db snapshot as a GitHub release, called from
+                      the ATS scrape loop next to merge_data's archive commit
     geo_priority      which boards post in which country, which decides fleet
                       order in watchers.manager._ordered_slugs
 
-VENDORED -- still an unmodified copy, imported by nothing:
+VENDORED -- an upstream copy, imported by nothing:
 
     scraper           the aggregator's own ATS fetchers, superseded by
-                      services.ats_service. Its "TODO - Add Workable" is
+                      services.ats_service. One local edit: a duplicated
+                      "trainee|graduate|new grad" key in
+                      job_tier_classification's pattern dict was dropped (the
+                      second copy silently overwrote the first anyway). Otherwise
+                      upstream's text. Its "TODO - Add Workable" is
                       upstream's text, not an open item here; ats_service has
                       scraped Workable for as long as the platform list has
                       existed. Kept as the reference the adopted modules were
@@ -32,7 +38,7 @@ UNWIRED -- written here, exercised, but nothing in the bot imports it:
                       tests/stress_test_*.py files) and not vendored (it is
                       not an upstream copy; it was written for this repo), so
                       it had no honest home until this list existed.
-                      SEMANTIC_MODEL_DOCS.md documents a
+                      docs/semantic-models.md documents a
                       semantic_dedup_threshold of 0.92 that no running code
                       reads, and 0.92 measures near-zero recall on full job
                       text -- where an unused default drifts to. Wiring it in

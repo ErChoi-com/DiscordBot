@@ -187,6 +187,29 @@ def test_html_to_text_still_unescapes_then_strips():
     assert a._html_to_text(None) == "" and a._html_to_text("") == ""
 
 
+BOM, ZWSP, WJ, SHY, ZWJ = map(chr, (0xFEFF, 0x200B, 0x2060, 0x00AD, 0x200D))
+
+
+@pytest.mark.parametrize(("raw", "expected"), [
+    # Shapes taken from archived Workday, Oracle and Recruitee bodies.
+    (f"{BOM} {BOM} As a Lead Consultant", "As a Lead Consultant"),
+    (f"{WJ * 7}Partners with senior management", "Partners with senior management"),
+    # The zero-width space is often the only thing between two words.
+    (f"acuity{ZWSP} patient{ZWSP}populations, or{ZWSP}quaternary",
+     "acuity patient populations, or quaternary"),
+    # A soft hyphen is inside a word, and the word must come back whole.
+    (f"tions and guide{SHY}lines. The dut", "tions and guidelines. The dut"),
+    # The same characters arriving as entities.
+    ("guide&shy;lines&#8203;and&#xFEFF;more", "guidelines and more"),
+    (f"<p>{ZWSP}</p><p>Benefits</p>", "Benefits"),
+    # A joiner holds an emoji sequence together and is kept.
+    (f"Team 👩{ZWJ}💻 hiring", f"Team 👩{ZWJ}💻 hiring"),
+    ("Café crème — Zürich", "Café crème — Zürich"),
+])
+def test_html_to_text_drops_invisible_characters(raw, expected):
+    assert a._html_to_text(raw) == expected
+
+
 def test_html_to_text_skips_the_entity_pass_for_plain_text(monkeypatch):
     calls = {"n": 0}
     real = a.html.unescape

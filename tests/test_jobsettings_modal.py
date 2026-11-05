@@ -198,9 +198,10 @@ def test_resume_file_modal_edits_one_file_per_modal(tmp_path: Path) -> None:
 
 def test_resume_file_modal_labels_respect_discord_limits(tmp_path: Path) -> None:
     profile_dir = _profile(tmp_path, baseinfo_txt="x")
-    for file_name in ("baseinfo.txt", "instructions.txt"):
+    for file_name in ("baseinfo.txt", "instructions.txt", "template.tex"):
         modal = ResumeFileEditModal(profile_dir=profile_dir, file_name=file_name)
-        assert len(modal.children) == RESUME_FILE_MODAL_PARTS
+        # Every box Discord allows (5 per modal), so the editors hold 20k chars.
+        assert len(modal.children) == RESUME_FILE_MODAL_PARTS == 5
         assert len(modal.title) <= 45
         for child in modal.children:
             assert 1 <= len(getattr(child, "label", "") or "") <= 45

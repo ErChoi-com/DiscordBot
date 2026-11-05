@@ -378,7 +378,7 @@ def test_window_load_stops_at_the_record_cap(monkeypatch):
 def test_mojibake_in_archived_titles_is_repaired(monkeypatch):
     _patch_archive(monkeypatch, {
         "2026-08-25": [{
-            "title": "Stagiaire en dÃ©veloppement IA",
+            "title": "Stagiaire en dÃ©veloppement IA",  # quality: allow QH006 (misdecoded on purpose)
             "company": "Autodesk", "link": "https://example.com/a",
         }],
     })
@@ -391,39 +391,93 @@ def test_mojibake_in_archived_titles_is_repaired(monkeypatch):
 # would actually surface, not the whole cross-channel archive)
 # ---------------------------------------------------------------------------
 
+
+def _geo_table_loaded() -> bool:
+    from services import ats_service
+    ats_service._ensure_geo_loaded()
+    return bool(ats_service._geo_cities)
+
+
+# Placing "Boston, MA" in the US or "Ontario, CA" in California takes the geo
+# table. Without one -- CI, a geo.db the running bot holds locked, or one of a
+# schema sync_geonames has not rebuilt yet -- ats_service falls back to text
+# matching, and these would be asserting against that fallback instead.
+needs_geo_table = pytest.mark.skipif(
+    not _geo_table_loaded(),
+    reason="needs the geo table (data/geo.db, gitignored; sync_geonames.py builds it)",
+)
+
+
 def test_region_filter_always_keeps_canada():
     job = _job("Dev", location="Toronto, ON")
-    assert job_match._matches_channel_region(job, allow_north_america=False)
-    assert job_match._matches_channel_region(job, allow_north_america=True)
+    assert job_match._matches_channel_region(job, location="Canada")
+    assert job_match._matches_channel_region(job, location="Ontario")
 
 
-def test_region_filter_drops_us_unless_north_america_is_allowed():
+@needs_geo_table
+def test_region_filter_drops_us_unless_us_location_configured():
     job = _job("Dev", location="Boston, MA")
-    assert not job_match._matches_channel_region(job, allow_north_america=False)
-    assert job_match._matches_channel_region(job, allow_north_america=True)
+    assert not job_match._matches_channel_region(job, location="Canada")
+    assert job_match._matches_channel_region(job, location="United States")
 
 
-def test_region_filter_keeps_a_location_the_geo_parser_cannot_place():
-    """The archive is entirely ATS-sourced -- fail open, same as the live
-    scrape's filter_rows_by_region policy for unresolved ATS postings."""
-    job = _job("Dev", location="Somewhereville")
-    assert job_match._matches_channel_region(job, allow_north_america=False)
+def test_region_filter_drops_a_location_that_cannot_be_placed():
+    """The archive holds the whole global ATS pool, not rows that already
+    passed a channel's gate. Keeping unplaceable locations admitted "US
+    Remote", "2 Locations" and blanks."""
+    for location in ("Somewhereville", "US Remote", "2 Locations", ""):
+        job = _job("Dev", location=location)
+        assert not job_match._matches_channel_region(job, location="Ontario"), location
+
+
+@needs_geo_table
+def test_region_filter_scopes_to_the_channel_province():
+    """An "Ontario" channel is not a Canada channel: BC is out, country-wide
+    and remote-in-Canada postings stay."""
+    def keeps(location):
+        return job_match._matches_channel_region(
+            _job("Dev", location=location), location="Ontario",
+        )
+    assert keeps("Toronto, ON, CA")
+    assert keeps("Waterloo, Ontario, Canada")
+    assert keeps("Canada")
+    assert keeps("Remote - Canada")
+    assert not keeps("Vancouver, BC")
+    assert not keeps("Montreal, QC, Canada")
+
+
+@needs_geo_table
+def test_region_filter_rejects_ontario_california():
+    """Indeed abbreviates Ontario, California as "On, CA"/"ON, US"; the leading
+    "ON" used to be read as the province."""
+    for location in ("Ontario, CA", "On, California, United States", "ON, US", "ON, California"):
+        job = _job("Dev", location=location)
+        assert not job_match._matches_channel_region(
+            job, location="Ontario",
+        ), location
+
+
+def test_region_filter_reads_the_location_folded_into_a_send_path_title():
+    job = _job("Dev (Acme, Toronto, ON)", location="")
+    assert job_match._matches_channel_region(job, location="Ontario")
+    job = _job("Dev (Acme, Boston, MA)", location="")
+    assert not job_match._matches_channel_region(job, location="Ontario")
 
 
 def test_region_filter_is_skipped_entirely_with_no_channel_context():
-    """None (no channel at all) must not be treated as 'Canada only'."""
+    """Empty location string skips filtering entirely."""
     job = _job("Dev", location="Boston, MA")
-    assert job_match._matches_channel_region(job, allow_north_america=None)
+    assert job_match._matches_channel_region(job, location="")
 
 
 def test_channel_scope_applies_role_and_exclusion_filters_too():
     job = _job("Senior Backend Engineer")
     assert not job_match._matches_channel_scope(
-        job, role_filters=["internship"], exclusion_terms=(), allow_north_america=None,
+        job, role_filters=["internship"], exclusion_terms=(), location="",
     )
     excluded = _job("Backend Developer", company="Cognizant")
     assert not job_match._matches_channel_scope(
-        excluded, role_filters=[], exclusion_terms=["cognizant"], allow_north_america=None,
+        excluded, role_filters=[], exclusion_terms=["cognizant"], location="",
     )
 
 
@@ -439,7 +493,7 @@ def test_channel_scope_does_not_filter_on_the_free_text_keywords_setting():
     """
     mechanical = _job("Mechanical Engineering Intern")
     assert job_match._matches_channel_scope(
-        mechanical, role_filters=[], exclusion_terms=[], allow_north_america=None,
+        mechanical, role_filters=[], exclusion_terms=[], location="",
     )
     assert "keywords" not in inspect.signature(job_match.best_jobs).parameters
 
@@ -469,7 +523,7 @@ def test_best_jobs_scopes_the_archive_to_the_channel_before_ranking(tmp_path, mo
         enrich=False,
         role_filters=["internship"],
         exclusion_terms=["BlockedCo"],
-        allow_north_america=False,
+        location="Canada",
     )
 
     kept = [(match.job.title, match.job.company) for match in report.matches]
@@ -2075,6 +2129,7 @@ def test_the_same_url_stays_one_job_whatever_the_location_says(monkeypatch):
     assert len(jobs) == 1
 
 
+@needs_geo_table
 def test_a_bare_city_is_placed_by_the_geo_table():
     """The string parser needs a country or admin token, so it gives up on a
     location that names only a city. The geo table places those by population,
@@ -2082,35 +2137,19 @@ def test_a_bare_city_is_placed_by_the_geo_table():
     assert job_match._country_from_location("Basingstoke") == "GB"
     assert job_match._country_from_location("Dublin") == "IE"
     assert job_match._country_from_location("New York City") == "US"
+    # Many Springfields, all of the comparable ones American: the country is
+    # certain even though the city is not.
+    assert job_match._country_from_location("Springfield") == "US"
 
 
-def test_an_ambiguous_city_name_resolves_to_nothing():
-    """A wrong country is worse than an unknown one: unknown still merges
-    duplicates, wrong splits them apart. "Springfield" has no dominant
-    claimant, so it stays unresolved rather than being guessed."""
+@needs_geo_table
+def test_a_city_name_that_countries_share_resolves_to_the_largest():
+    """Waterloo, Ontario outnumbers Waterloo, Iowa and Waterloo, Belgium; a
+    posting that means one of those says so."""
     from services.jba.geo_db import country_for_city
 
-    assert country_for_city("springfield") is None
-    assert country_for_city("nowherecity") is None
-    assert country_for_city("") is None
-
-
-def test_a_bare_city_is_placed_by_the_geo_table():
-    """The string parser needs a country or admin token, so it gives up on a
-    location that names only a city. The geo table places those by population,
-    which lifts country coverage from 62% to 77% of the archive."""
-    assert job_match._country_from_location("Basingstoke") == "GB"
-    assert job_match._country_from_location("Dublin") == "IE"
-    assert job_match._country_from_location("New York City") == "US"
-
-
-def test_an_ambiguous_city_name_resolves_to_nothing():
-    """A wrong country is worse than an unknown one: unknown still merges
-    duplicates, wrong splits them apart. "Springfield" has no dominant
-    claimant, so it stays unresolved rather than being guessed."""
-    from services.jba.geo_db import country_for_city
-
-    assert country_for_city("springfield") is None
+    assert country_for_city("waterloo") == "CA"
+    assert country_for_city("waterloo, iowa") == "US"
     assert country_for_city("nowherecity") is None
     assert country_for_city("") is None
 

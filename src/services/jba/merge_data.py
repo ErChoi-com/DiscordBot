@@ -14,11 +14,12 @@ import re
 import sqlite3
 import subprocess
 import threading
+import time
 import zipfile
 from services import platform_support
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 from urllib.parse import parse_qs, urlparse
 
 _JOBS_DIR = Path(__file__).resolve().parent.parent.parent.parent / "data" / "jba" / "jobs"
@@ -183,6 +184,8 @@ def _archive_old_weeks(today: str) -> None:
     current_week = _week_label(today)
 
     if _last_archive_week == current_week:
+        if _reclaim_retry_at is not None and time.monotonic() >= _reclaim_retry_at:
+            _reclaim_free_pages(_get_conn())
         return
     _last_archive_week = current_week
 
@@ -200,6 +203,7 @@ def _archive_old_weeks(today: str) -> None:
     if not weeks_to_archive:
         return
 
+    archived_any = False
     for wl, dates in weeks_to_archive.items():
         month = wl[:7]
         zpath = _JOBS_DIR / month / f"{wl}.zip"
@@ -236,10 +240,74 @@ def _archive_old_weeks(today: str) -> None:
                 dates,
             )
             conn.commit()
+            archived_any = True
             print(f"[jba-log] Archived {wl}: {len(dates)} days -> {zpath.name}")
         except Exception as exc:
             _last_archive_week = None
             print(f"[jba-log] Failed to archive {wl}: {exc}")
+
+    if archived_any:
+        _reclaim_free_pages(conn)
+
+
+_AUTO_VACUUM_INCREMENTAL = 2
+_RECLAIM_RETRY_S = 3600
+
+#: Monotonic time after which a failed reclaim is tried again, or None. The
+#: rollover itself runs once a week, so without this a reclaim that lost a
+#: lock race would leave the file at its high-water mark for another week.
+_reclaim_retry_at: float | None = None
+
+
+def _reclaim_free_pages(conn: sqlite3.Connection) -> bool:
+    """Give the pages freed by a weekly archive back to the filesystem.
+
+    A DELETE only moves pages onto SQLite's freelist; the file stays at the
+    size of the biggest week it ever held (1.35 GB on disk against 0.27 GB of
+    rows was measured). With auto_vacuum=INCREMENTAL, `incremental_vacuum`
+    truncates the freelist off the end of the file, so the file tracks the
+    rows it actually holds.
+
+    auto_vacuum only takes effect through a full VACUUM on an existing file.
+    That rewrite is done here, the first time, because right after the
+    week's rows are deleted is when the database is smallest and the rewrite
+    cheapest. Later rollovers only run the incremental pass.
+
+    In WAL mode none of it reaches the main file until a checkpoint copies
+    the pages back, and a checkpoint cannot complete while another
+    connection is mid-read. That failure is silent -- VACUUM and the pragma
+    both succeed, and wal_checkpoint reports busy in its result row rather
+    than raising -- so the busy flag is what schedules the retry.
+
+    Returns True when the file was fully reclaimed.
+    """
+    global _reclaim_retry_at
+    reason = ""
+    try:
+        if conn.execute("PRAGMA auto_vacuum").fetchone()[0] != _AUTO_VACUUM_INCREMENTAL:
+            conn.execute(f"PRAGMA auto_vacuum = {_AUTO_VACUUM_INCREMENTAL}")
+            conn.execute("VACUUM")
+        else:
+            # Each result row is one step; the pragma stops early unless drained.
+            conn.execute("PRAGMA incremental_vacuum").fetchall()
+            conn.commit()
+        # TRUNCATE also resets the WAL file itself.
+        busy, _, _ = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+        if conn.execute("PRAGMA auto_vacuum").fetchone()[0] != _AUTO_VACUUM_INCREMENTAL:
+            reason = "auto_vacuum conversion did not take"
+        elif busy:
+            reason = "checkpoint blocked by an open reader"
+    except sqlite3.Error as exc:
+        # Usually another thread holding a transaction past the timeout.
+        reason = str(exc)
+    if reason:
+        # Housekeeping only; the archive itself already landed.
+        _reclaim_retry_at = time.monotonic() + _RECLAIM_RETRY_S
+        print(f"[jba-log] Could not reclaim free pages in jobs.db ({reason}); "
+              f"retrying in {_RECLAIM_RETRY_S // 60} min")
+        return False
+    _reclaim_retry_at = None
+    return True
 
 
 # ---------------------------------------------------------------------------
@@ -617,6 +685,8 @@ _RE_UUID_PATH = re.compile(
 _RE_WORKDAY_REQ = re.compile(r"_([A-Za-z]{0,4}-?\d{3,}[\w-]*)$")
 _RE_WORKDAY_NUMERIC = re.compile(r"/(\d{4,})(?:$|\?)")
 _RE_BAMBOO_PATH = re.compile(r"^/careers/(\d+)")
+_RE_TALEO_PATH = re.compile(r"^/careersection/[^/]+/jobdetail\.ftl$")
+_RE_AVATURE_PATH = re.compile(r"/JobDetail/[^/]*/(\d+)/?$")
 
 
 def _ats_job_id(job: dict[str, Any]) -> str | None:
@@ -675,6 +745,27 @@ def _ats_job_id(job: dict[str, Any]) -> str | None:
         if match:
             return f"workday:{host}:{match.group(1)}"
 
+    # Taleo ids are per-tenant, and one posting is listed under several
+    # careersections of that tenant, so the section stays out of the key. No
+    # stored row had a taleo.net URL when this was added (2026-10-19), so
+    # archive_index's schema needed no bump.
+    if host.endswith(".taleo.net") and _RE_TALEO_PATH.match(path):
+        try:
+            job_no = (parse_qs(parsed.query).get("job") or [""])[0]
+        except ValueError:
+            job_no = ""
+        if job_no.isdigit():
+            return f"taleo:{host}:{job_no}"
+
+    # Avature ids are per tenant and shared by its portals and locales
+    # (/en_US/careers/... and /careers/...), and the title slug before the id
+    # is mutable. A tenant on its own domain keys by URL: its host alone does
+    # not say Avature. No stored row had an avature.net URL (2026-10-19).
+    if host.endswith(".avature.net"):
+        match = _RE_AVATURE_PATH.search(path)
+        if match:
+            return f"avature:{host}:{match.group(1)}"
+
     return None
 
 
@@ -699,7 +790,7 @@ def _today_str() -> str:
 
 
 _WRITE_FRESHNESS_SECONDS = 7 * 86_400  # 7 days
-_DATELESS_PLATFORMS = frozenset({"bamboohr", "ashby"})
+_DATELESS_PLATFORMS = frozenset({"bamboohr", "ashby", "manatal", "pinpoint", "taleo", "avature"})
 
 
 # seen_urls.json entries carried over from the pre-timestamp era record this
@@ -762,6 +853,23 @@ def _merge_sightings(into: dict[str, set[str]], other: dict[str, set[str]]) -> d
     return into
 
 
+def _keys_logged_on(conn: sqlite3.Connection, date_str: str, keys: list[str]) -> set[str]:
+    """Which of *keys* already have a row on *date_str*. Uses the UNIQUE index."""
+    found: set[str] = set()
+    unique = list(dict.fromkeys(keys))
+    for i in range(0, len(unique), 500):
+        batch = unique[i:i + 500]
+        placeholders = ",".join("?" for _ in batch)
+        found.update(
+            row[0]
+            for row in conn.execute(
+                f"SELECT dedup_key FROM jobs WHERE date_key = ? AND dedup_key IN ({placeholders})",
+                (date_str, *batch),
+            )
+        )
+    return found
+
+
 def _already_logged(conn: sqlite3.Connection, keys: list[str]) -> dict[str, set[str]]:
     """base_key -> date_posted values already in the jobs table, on ANY day.
 
@@ -815,7 +923,10 @@ def _already_archived(jobs: list[dict[str, Any]]) -> dict[str, set[str]]:
 
         archive_index.ensure_index()
         return archive_index.recent_sightings(_dedup_key(job) for job in jobs)
-    except Exception:
+    except Exception as exc:
+        # Logged: with no archive sightings every older posting reads as new,
+        # so a broken index shows up as duplicates in the archive.
+        print(f"[jba-log] archive index unavailable, dedup sees this week only: {exc}")
         return {}
 
 
@@ -861,16 +972,17 @@ def log_jobs(jobs: list[dict[str, Any]], date_str: str | None = None) -> int:
         # Key-only, deliberately: UNIQUE(date_key, dedup_key) means one row per
         # key per day regardless of date_posted, so a same-day repeat cannot be
         # stored even if the date rule would call it new.
-        existing_keys: set[str] = {
-            row[0]
-            for row in conn.execute(
-                "SELECT dedup_key FROM jobs WHERE date_key = ?", (date_str,)
-            )
-        }
+        identities = [(_identity(job), job) for job in jobs]
+        # Only this batch's keys are looked up, not the whole day's: a busy
+        # day holds 60k-100k rows, and building a set of all their keys for
+        # every 2,000-row chunk a scrape writes cost ~60ms of GIL-held time a
+        # chunk on a 99k-row day, against ~8ms through the unique index.
+        existing_keys = _keys_logged_on(
+            conn, date_str, [key for (key, _), _ in identities if key]
+        )
 
         candidates: list[tuple[str, str, dict[str, Any]]] = []
-        for job in jobs:
-            key, posted = _identity(job)
+        for (key, posted), job in identities:
             if not key or key in existing_keys:
                 continue
             if not _is_fresh_enough(job, now):
@@ -890,6 +1002,11 @@ def log_jobs(jobs: list[dict[str, Any]], date_str: str | None = None) -> int:
 
         new_rows: list[tuple[str, str, str, str]] = []
         for key, posted, job in candidates:
+            # A second in-batch copy with another date_posted passes the date
+            # rule, but UNIQUE(date_key, dedup_key) drops its insert, so it
+            # was counted as added without being stored.
+            if key in existing_keys:
+                continue
             if _collides(posted, sightings.get(key, set())):
                 continue
             job.setdefault("scraped_at", now)
@@ -918,20 +1035,38 @@ def log_jobs(jobs: list[dict[str, Any]], date_str: str | None = None) -> int:
 
 def load_daily_log(date_str: str) -> list[dict[str, Any]]:
     """Load a specific day's job log (DB -> weekly zip -> monthly zip)."""
+    return list(iter_daily_log(date_str))
+
+
+def iter_daily_log(date_str: str) -> Iterator[dict[str, Any]]:
+    """One day's jobs, one at a time, in the order load_daily_log returns them.
+
+    A day in the DB is 50-60k postings, ~800MB once parsed. A caller that keeps
+    a few of them should filter this stream instead of building that list.
+    """
     conn = _get_conn()
-    rows = conn.execute(
+    cursor = conn.execute(
         "SELECT data FROM jobs WHERE date_key = ? ORDER BY scraped_at",
         (date_str,),
-    ).fetchall()
-    if rows:
-        result = []
-        for (blob,) in rows:
+    )
+    found = False
+    try:
+        for (blob,) in cursor:
+            found = True
             try:
-                result.append(json.loads(blob))
+                record = json.loads(blob)
             except Exception:
-                pass
-        return result
+                continue
+            yield record
+    finally:
+        # An abandoned stream must not leave its read transaction open.
+        cursor.close()
+    if not found:
+        yield from _load_zipped_day(date_str)
 
+
+def _load_zipped_day(date_str: str) -> list[dict[str, Any]]:
+    """A day that has left the DB, from its weekly or monthly zip."""
     # Try weekly zip (per-day entries)
     zpath = _week_zip_path(date_str)
     if zpath.exists():

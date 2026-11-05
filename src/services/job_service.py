@@ -1,7 +1,8 @@
 from __future__ import annotations
 
-import bisect
+import difflib
 import json
+import math
 import os
 import re
 import shutil
@@ -11,29 +12,37 @@ import hashlib
 import threading
 import time
 from contextlib import contextmanager
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import parse_qs, urlencode, urlparse, urlunparse
 
-import requests
 from bs4 import BeautifulSoup
 
-from services import capacity, platform_support
+from services import capacity, jobspy_vendor, platform_support, ziprecruiter_page
 from services.net_util import parse_proxy_pool, pick_proxy, retry_backoff_delay
 
 DEFAULT_JOBSPY_EXE = Path(sys.executable)
+# The job boards come from vendor/JobSpy, a clone of upstream python-jobspy that
+# sync_jobspy.py fast-forwards on every launch (services/jobspy_vendor.py says
+# where it lives). It runs only in the JobSpy interpreter, never in the bot's own.
+JOBSPY_REPO_DIR = jobspy_vendor.REPO_DIR
+JOBSPY_MISSING = jobspy_vendor.MISSING
+jobspy_import_prelude = jobspy_vendor.import_prelude
+
+
 FALLBACK_JOBSPY_SITES = [
     "bayt",
     "bdjobs",
+    "glassdoor",
     "google",
     "indeed",
     "linkedin",
     "naukri",
     "zip_recruiter",
 ]
-CUSTOM_SCRAPER_SITES = {"glassdoor", "zip_recruiter", "greenhouse", "lever", "ashby", "workday", "icims", "bamboohr"}
+CUSTOM_SCRAPER_SITES = {"zip_recruiter", "greenhouse", "lever", "ashby", "workday", "icims", "bamboohr"}
 
 
 def custom_scraper_sites() -> set[str]:
@@ -98,6 +107,31 @@ JOBSPY_SITE_LABELS = {
     "ashby": "Ashby",
     "workday": "Workday",
     "icims": "iCIMS",
+    # The rest of the ATS fleet. Without an entry a key falls through to
+    # .title(), and "[Smartrecruiters/...]" or "[Bamboohr/...]" sat next to
+    # "[LinkedIn/...]" in the same channel.
+    "bamboohr": "BambooHR",
+    "workable": "Workable",
+    "breezy": "Breezy HR",
+    "smartrecruiters": "SmartRecruiters",
+    "recruitee": "Recruitee",
+    "teamtailor": "Teamtailor",
+    "rippling": "Rippling",
+    "jazzhr": "JazzHR",
+    "jobvite": "Jobvite",
+    "applicantpro": "ApplicantPro",
+    "paylocity": "Paylocity",
+    "oracle": "Oracle",
+    "personio": "Personio",
+    "ukg": "UKG",
+    "adp": "ADP",
+    "eightfold": "Eightfold",
+    "amazon": "Amazon Jobs",
+    "gem": "Gem",
+    "manatal": "Manatal",
+    "pinpoint": "Pinpoint",
+    "taleo": "Taleo",
+    "avature": "Avature",
 }
 DISTANCE_UNSUPPORTED_SITES = {"bayt"}
 JOB_BOARD_HOST_PATTERNS = {
@@ -129,47 +163,6 @@ TRACKING_QUERY_KEYS = {
 SPACE_PATTERN = re.compile(r"\s+")
 NON_ALNUM_PATTERN = re.compile(r"[^a-z0-9]+")
 _TITLE_CHUNK_RE = re.compile(r"\s+[-–/]\s+")
-CANADIAN_PROVINCE_NAMES = {
-    "alberta": "AB",
-    "british columbia": "BC",
-    "manitoba": "MB",
-    "new brunswick": "NB",
-    "newfoundland and labrador": "NL",
-    "nova scotia": "NS",
-    "ontario": "ON",
-    "prince edward island": "PE",
-    "quebec": "QC",
-    "saskatchewan": "SK",
-    "northwest territories": "NT",
-    "nunavut": "NU",
-    "yukon": "YT",
-}
-CANADIAN_PROVINCE_CODES = {value: value for value in CANADIAN_PROVINCE_NAMES.values()}
-PROVINCE_ABBR_TO_FULL = {
-    "AB": "Alberta",
-    "BC": "British Columbia",
-    "MB": "Manitoba",
-    "NB": "New Brunswick",
-    "NL": "Newfoundland and Labrador",
-    "NS": "Nova Scotia",
-    "ON": "Ontario",
-    "PE": "Prince Edward Island",
-    "QC": "Quebec",
-    "SK": "Saskatchewan",
-    "NT": "Northwest Territories",
-    "NU": "Nunavut",
-    "YT": "Yukon",
-}
-COUNTRY_CODE_TO_NAME = {
-    "CA": "Canada",
-    "US": "United States",
-    "GB": "United Kingdom",
-    "UK": "United Kingdom",
-}
-GLASSDOOR_LOCATION_LOCALITY_PATTERN = re.compile(r'"addressLocality"\s*:\s*"([^"]+)"', re.IGNORECASE)
-GLASSDOOR_LOCATION_REGION_PATTERN = re.compile(r'"addressRegion"\s*:\s*"([^"]+)"', re.IGNORECASE)
-GLASSDOOR_LOCATION_COUNTRY_PATTERN = re.compile(r'"addressCountry"\s*:\s*"([^"]+)"', re.IGNORECASE)
-GLASSDOOR_CARD_AGE_PATTERN = re.compile(r'(?<!\d)(\d+)\s*([hd])\+?(?!\d)', re.IGNORECASE)
 # ── Semantic plugin (overridden at startup from settings.toml via configure_job_service) ──
 SEMANTIC_PLUGIN_ENABLED: bool = True
 SEMANTIC_PLUGIN_MODEL_NAME: str = "nomic-ai/nomic-embed-text-v1.5"
@@ -220,13 +213,20 @@ def semantic_encode_batch() -> int:
 # ── Dedup FIFO constants (overridden at startup) ──────────────────────────────
 DEDUP_MAX_FIFO_FILES: int = 6
 # Measured: busiest real channel runs 146.1 postings/day mean, 246/day peak.
-# 6 files x 500 = 3,000 entries is only ~20.5 days of capacity at that peak --
-# it silently evicts rows ~10 days before the promised 30-day dedup window
-# expires. 30 days at the 246/day peak needs 7,380 entries; 6 x 1,500 = 9,000
-# gives margin. Each entry is a short line (~30 bytes), so 9,000/channel is
-# ~270KB -- negligible.
-DEDUP_MAX_ENTRIES_PER_FILE: int = 1500
-DEDUP_MONTHS_THRESHOLD: int = 1
+# The FIFO evicts by row count, so too small a cap silently shortens the
+# window. A Repeats: Blocked channel writes two rows per send (platform line
+# and company line); 45 days at the 246/day peak is 2 x 45 x 246 = 22,140
+# rows, and 6 x 4,000 = 24,000 covers it. ~30 bytes/row -> ~720KB/channel.
+DEDUP_MAX_ENTRIES_PER_FILE: int = 4000
+DEDUP_MONTHS_THRESHOLD: int = 1  # Reddit watchers; job watchers use the day windows below.
+# Job watchers: how long a "[Platform/Company] Title (Location)" line already
+# sent keeps the same posting out of the channel (about 1.5 months).
+DEDUP_JOB_WINDOW_DAYS: int = 45
+# Job watchers with Repeats: Blocked: how long a "[Company] Title (Location)"
+# line keeps the same employer's posting from being re-sent off another
+# platform. Follows the job window, so a posting is held the same length of
+# time whether it comes back on the same platform or a different one.
+DEDUP_CROSS_PLATFORM_WINDOW_DAYS: int = DEDUP_JOB_WINDOW_DAYS
 DEDUP_SEEN_LINKS_CAP: int = 80_000
 
 # ── Network timeouts (overridden at startup) ──────────────────────────────────
@@ -377,6 +377,18 @@ def extract_title_from_message(message_content: str) -> str:
     return title_line
 
 
+def dedup_line_from_message(message_content: str) -> str:
+    """The line a dedup signature is built from: the whole first line.
+
+    The "[Platform/Company]" prefix stays in. Without it, two companies
+    posting the same generic title in the same city ("Intern (Columbus,
+    Ohio, United States)": EY and two others in one 30-day window) shared a
+    key, and whichever came second never reached the channel.
+    """
+    lines = message_content.strip().split('\n')
+    return lines[0].strip() if lines else ""
+
+
 def dedup_namespace_from_listing_file(listing_file: Path) -> str:
     """Build a safe, collision-resistant dedup namespace key.
 
@@ -516,6 +528,19 @@ def _row_timestamp(row: str) -> int:
         return 0
 
 
+_dedup_global_lock = threading.Lock()
+_dedup_namespace_locks: dict[str, threading.RLock] = {}
+
+def _get_dedup_lock(listing_file: Path) -> threading.RLock:
+    namespace = dedup_namespace_from_listing_file(listing_file)
+    with _dedup_global_lock:
+        lock = _dedup_namespace_locks.get(namespace)
+        if lock is None:
+            lock = threading.RLock()
+            _dedup_namespace_locks[namespace] = lock
+        return lock
+
+
 def enforce_dedup_fifo_structure_for_listing_file(listing_file: Path) -> bool:
     """Enforce FIFO structure limits for watcher-scoped dedup storage.
 
@@ -525,19 +550,20 @@ def enforce_dedup_fifo_structure_for_listing_file(listing_file: Path) -> bool:
     - Rows are sorted newest-first (descending timestamp) so the cascade
       insert's rows.pop() always evicts the oldest entry.
     """
-    try:
-        listings_dir = ensure_dedup_directory_for_listing_file(listing_file)
-    except Exception:
-        return False
+    with _get_dedup_lock(listing_file):
+        try:
+            listings_dir = ensure_dedup_directory_for_listing_file(listing_file)
+        except Exception:
+            return False
 
-    rows = _read_fifo_rows(listings_dir, include_extra=True)
-    rows.sort(key=_row_timestamp, reverse=True)
-    return _write_fifo_rows(listings_dir, rows)
+        rows = _read_fifo_rows(listings_dir, include_extra=True)
+        rows.sort(key=_row_timestamp, reverse=True)
+        return _write_fifo_rows(listings_dir, rows)
 
 
 def dedup_signature_for_message(message_content: str, listing_file: Path) -> str | None:
     """Return watcher-scoped numeric signature (ascii sums + namespace token)."""
-    title = extract_title_from_message(message_content)
+    title = dedup_line_from_message(message_content)
     if not title:
         return None
     title_sig = message_to_ascii_signature(title)
@@ -555,7 +581,7 @@ def dedup_legacy_scheme_signature_for_message(message_content: str, listing_file
     scheme. Used only to MATCH rows written by the old scheme before it was
     replaced; new rows are never written with this signature.
     """
-    title = extract_title_from_message(message_content)
+    title = dedup_line_from_message(message_content)
     if not title:
         return None
     title_sig = message_to_legacy_ascii_signature(title)
@@ -651,8 +677,17 @@ def normalize_dedup_storage_for_listing_file(listing_file: Path) -> bool:
     return changed
 
 
-def is_message_duplicate(message_content: str, listing_file: Path, months_threshold: int = 1) -> bool:
-    """Check whether message title exists inside threshold in watcher-scoped dedup storage."""
+def is_message_duplicate(
+    message_content: str,
+    listing_file: Path,
+    months_threshold: int = 1,
+    days_threshold: int | None = None,
+) -> bool:
+    """Check whether message title exists inside threshold in watcher-scoped dedup storage.
+
+    days_threshold, when given, replaces the months window (job watchers pass
+    DEDUP_JOB_WINDOW_DAYS or DEDUP_CROSS_PLATFORM_WINDOW_DAYS).
+    """
     ascii_sig = dedup_signature_for_message(message_content, listing_file)
     if not ascii_sig:
         return False
@@ -668,7 +703,10 @@ def is_message_duplicate(message_content: str, listing_file: Path, months_thresh
     )
 
     current_time = compress_timestamp()
-    threshold_seconds = months_threshold * 30 * 24 * 3600
+    if days_threshold is not None:
+        threshold_seconds = int(days_threshold) * 24 * 3600
+    else:
+        threshold_seconds = months_threshold * 30 * 24 * 3600
 
     try:
         listings_dir = ensure_dedup_directory_for_listing_file(listing_file)
@@ -677,35 +715,50 @@ def is_message_duplicate(message_content: str, listing_file: Path, months_thresh
 
     expired_cutoff = current_time - threshold_seconds
 
-    for file_idx in range(DEDUP_MAX_FIFO_FILES):
-        file_path = listings_dir / f"listing_{file_idx}.json"
-        if not file_path.exists():
-            continue
-        try:
-            file_exhausted = False
-            for line in file_path.read_text(encoding="utf-8").splitlines():
-                line = line.lstrip("\ufeff").strip()
-                if not line:
-                    continue
-                parts = line.split()
-                if len(parts) <= 1:
-                    continue
-                try:
-                    timestamp = int(parts[-1])
-                except ValueError:
-                    continue
-                if timestamp < expired_cutoff:
-                    file_exhausted = True
+    with _get_dedup_lock(listing_file):
+        for file_idx in range(DEDUP_MAX_FIFO_FILES):
+            file_path = listings_dir / f"listing_{file_idx}.json"
+            if not file_path.exists():
+                continue
+            try:
+                file_exhausted = False
+                for line in file_path.read_text(encoding="utf-8").splitlines():
+                    line = line.lstrip("\ufeff").strip()
+                    if not line:
+                        continue
+                    parts = line.split()
+                    if len(parts) <= 1:
+                        continue
+                    try:
+                        timestamp = int(parts[-1])
+                    except ValueError:
+                        continue
+                    if timestamp < expired_cutoff:
+                        file_exhausted = True
+                        break
+                    sig = " ".join(parts[:-1])
+                    if sig == ascii_sig or sig == legacy_sig or sig == old_scheme_sig or sig == old_scheme_legacy_sig:
+                        return True
+                if file_exhausted:
                     break
-                sig = " ".join(parts[:-1])
-                if sig == ascii_sig or sig == legacy_sig or sig == old_scheme_sig or sig == old_scheme_legacy_sig:
-                    return True
-            if file_exhausted:
-                break
-        except Exception:
-            continue
+            except Exception:
+                continue
 
     return False
+
+
+def is_job_message_duplicate(dedup_key: str, cross_platform_key: str | None, listing_file: Path) -> bool:
+    """The job watcher's FIFO verdict, for read-only callers (diagnostics).
+
+    Mirrors WatcherManager.send_watcher_message: the platform line within the
+    job window, then (Repeats: Blocked only) the company line within the
+    cross-platform window.
+    """
+    if is_message_duplicate(dedup_key, listing_file, days_threshold=DEDUP_JOB_WINDOW_DAYS):
+        return True
+    return bool(cross_platform_key) and is_message_duplicate(
+        cross_platform_key, listing_file, days_threshold=DEDUP_CROSS_PLATFORM_WINDOW_DAYS
+    )
 
 
 def record_message_for_dedup(message_content: str, listing_file: Path) -> bool:
@@ -723,36 +776,37 @@ def record_message_for_dedup(message_content: str, listing_file: Path) -> bool:
     current_time = compress_timestamp()
     new_entry = f"{ascii_sig} {current_time}"
 
-    try:
-        listings_dir = ensure_dedup_directory_for_listing_file(listing_file)
-        enforce_dedup_fifo_structure_for_listing_file(listing_file)
-    except Exception:
-        return False
-
-    overflow: str | None = new_entry
-    for file_idx in range(DEDUP_MAX_FIFO_FILES):
-        if overflow is None:
-            break
-
-        file_path = listings_dir / f"listing_{file_idx}.json"
-        rows: list[str] = []
-        if file_path.exists():
-            try:
-                rows = [line.strip() for line in file_path.read_text(encoding="utf-8").splitlines() if line.strip()]
-            except Exception:
-                rows = []
-
-        rows.insert(0, overflow)
-
-        if len(rows) > DEDUP_MAX_ENTRIES_PER_FILE:
-            overflow = rows.pop()
-        else:
-            overflow = None
-
+    with _get_dedup_lock(listing_file):
         try:
-            file_path.write_text("\n".join(rows) + "\n", encoding="utf-8")
+            listings_dir = ensure_dedup_directory_for_listing_file(listing_file)
+            enforce_dedup_fifo_structure_for_listing_file(listing_file)
         except Exception:
             return False
+
+        overflow: str | None = new_entry
+        for file_idx in range(DEDUP_MAX_FIFO_FILES):
+            if overflow is None:
+                break
+
+            file_path = listings_dir / f"listing_{file_idx}.json"
+            rows: list[str] = []
+            if file_path.exists():
+                try:
+                    rows = [line.strip() for line in file_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+                except Exception:
+                    rows = []
+
+            rows.insert(0, overflow)
+
+            if len(rows) > DEDUP_MAX_ENTRIES_PER_FILE:
+                overflow = rows.pop()
+            else:
+                overflow = None
+
+            try:
+                file_path.write_text("\n".join(rows) + "\n", encoding="utf-8")
+            except Exception:
+                return False
 
     return True
 
@@ -775,8 +829,8 @@ def check_and_record_message(message_content: str, listing_file: Path, months_th
         True if title is a duplicate (should be filtered), False if new
         
     Uses split FIFO files in dedup_listings/<namespace>/ folder:
-    - Max 6 JSON files
-    - Max 500 entries per file
+    - Max DEDUP_MAX_FIFO_FILES JSON files
+    - Max DEDUP_MAX_ENTRIES_PER_FILE entries per file (both overridable via config)
     - listing_0 stores newest segment of the queue
     - New rows are inserted at top of listing_0 and overflow cascades downward
     - Rows beyond the last segment are dropped (oldest removed)
@@ -795,7 +849,7 @@ def jobspy_runtime_metadata(configured_exe: str | None = None) -> dict[str, tupl
     if python_executable is None:
         return {"sites": tuple(FALLBACK_JOBSPY_SITES), "params": tuple()}
 
-    code = (
+    code = jobspy_import_prelude() + (
         "import inspect, json\n"
         "payload={'sites': [], 'params': []}\n"
         "try:\n"
@@ -830,19 +884,9 @@ def jobspy_runtime_metadata(configured_exe: str | None = None) -> dict[str, tupl
                     return {"sites": sites, "params": params}
             except Exception:
                 pass
-
-    try:
-        import inspect
-
-        from jobspy import Site as JobSpySite
-        from jobspy import scrape_jobs
-
-        return {
-            "sites": tuple(sorted(str(name).lower() for name in JobSpySite.__members__.keys())),
-            "params": tuple(sorted(str(name) for name in inspect.signature(scrape_jobs).parameters.keys())),
-        }
-    except Exception:
-        return {"sites": tuple(FALLBACK_JOBSPY_SITES), "params": tuple()}
+    # No in-process fallback: the bot's own interpreter could only import a
+    # pip copy, which is exactly the stale JobSpy the prelude refuses.
+    return {"sites": tuple(FALLBACK_JOBSPY_SITES), "params": tuple()}
 
 
 def supported_jobspy_sites(configured_exe: str | None = None) -> list[str]:
@@ -903,48 +947,88 @@ def infer_job_region(row: dict[str, Any]) -> str:
     return "unknown"
 
 
-def _posting_age_ok(row: dict[str, Any], hours_old: int) -> bool:
+# A date with no time of day, or a naive midnight standing in for one
+# (applicantpro sends "2026-10-12 00:00:00" on every posting).
+_DATE_ONLY_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})(?:[T ]00:00(?::00(?:\.0+)?)?)?$")
+
+
+def _posting_age_ok(row: dict[str, Any], hours_old: int, now: datetime | None = None) -> bool:
     """Return True if the job's date_posted is within hours_old of now.
     Rows with no date_posted (bamboohr, ashby) always pass.
+
+    A bare date is a whole day in the poster's timezone, not midnight UTC.
+    Read as midnight UTC, a Workday "Posted Yesterday" was already past a 24h
+    window when first scraped: 24-48% of new Canadian workday/oracle/bamboohr/
+    jazzhr postings never reached a channel, and the only ones that did were
+    reposts whose date had just been reset. The day D spans UTC D-14h (UTC+14)
+    to D+36h (UTC-12); the row passes if any of that overlaps the window.
     """
     posted = str(row.get("date_posted") or "").strip()
     if not posted:
         return True
+    now = now or datetime.now(timezone.utc)
     try:
+        day = _DATE_ONLY_RE.match(posted)
+        if day:
+            midnight = datetime.fromisoformat(day.group(1)).replace(tzinfo=timezone.utc)
+            return (
+                midnight - timedelta(hours=14) <= now
+                and midnight + timedelta(hours=36) >= now - timedelta(hours=hours_old)
+            )
         posted_dt = datetime.fromisoformat(posted.replace("Z", "+00:00"))
         if posted_dt.tzinfo is None:
-            from datetime import timezone as _tz
-            posted_dt = posted_dt.replace(tzinfo=_tz.utc)
-        age_hours = (datetime.now(posted_dt.tzinfo) - posted_dt).total_seconds() / 3600
+            posted_dt = posted_dt.replace(tzinfo=timezone.utc)
+        age_hours = (now - posted_dt).total_seconds() / 3600
         return 0 <= age_hours <= hours_old
     except (ValueError, TypeError):
         return True
 
 
-def filter_rows_by_region(rows: list[dict[str, Any]], allow_north_america: bool = False) -> list[dict[str, Any]]:
+def filter_rows_by_region(
+    rows: list[dict[str, Any]],
+    location: str = "",
+) -> list[dict[str, Any]]:
+    """Filter rows based on what was typed in as the target location.
+
+    Removes hardcoded regional gates (Canada / Canada+US) so any location
+    typed by the user (provinces, US states, UK, Europe, etc.) is respected directly.
+    """
     if not rows:
         return []
-    from services.ats_service import ATS_PLATFORMS as _ats_plats
-    _ats_set = set(_ats_plats)
-    allowed_regions = {"canada", "us"} if allow_north_america else {"canada"}
-    result = []
-    for row in rows:
-        region = infer_job_region(row)
-        if region in allowed_regions:
-            result.append(row)
-        elif region == "unknown":
-            sites = set(row.get("_source_sites") or [row.get("_source_site", "")])
-            if sites & _ats_set:
-                result.append(row)
-    return result
+    clean_loc = str(location or "").strip()
+    if clean_loc:
+        return [row for row in rows if matches_channel_location(str(row.get("location") or ""), clean_loc)]
+    return rows
+
+
+def matches_channel_location(
+    item_location: str, target_location: str
+) -> bool:
+    """Check if a job posting's location satisfies the channel's target location.
+
+    Respects whatever target location is set (e.g. Ontario, Canada, US, UK).
+    """
+    clean_target = str(target_location or "").strip()
+    clean_item = str(item_location or "").strip()
+    if not clean_target:
+        return True
+    if not clean_item:
+        return False
+
+    from services.ats_service import _matches_location
+    return _matches_location(clean_item, clean_target)
+
 
 
 def _python_has_jobspy(executable: Path) -> bool:
+    """Whether `executable` can import vendor/JobSpy: the import is the test,
+    so a missing pandas or curl_cffi rules an interpreter out the same way the
+    scrape itself would fail. Importing pandas takes about a second."""
     try:
         proc = subprocess.run(
-            [str(executable), "-c", "import importlib.util; raise SystemExit(0 if importlib.util.find_spec('jobspy') else 1)"],
+            [str(executable), "-c", jobspy_import_prelude()],
             capture_output=True,
-            timeout=15,
+            timeout=30,
             check=False,
             **platform_support.no_window_kwargs(),
         )
@@ -958,7 +1042,7 @@ def jobspy_python_executable(configured_exe: str | None = None) -> Path | None:
     """Which interpreter can run JobSpy. Cached, because finding out is not free.
 
     Discovery costs up to twelve child processes: four `py -3.x` probes on
-    Windows plus an `import jobspy` check per candidate. That ran on EVERY
+    Windows plus a jobspy import check per candidate. That ran on EVERY
     scrape -- once per channel per refresh -- and every one of those children
     opened a console window. Six channels refreshing on their own timers meant
     a steady drizzle of probe processes all day, re-deriving an answer that
@@ -976,6 +1060,9 @@ def jobspy_python_executable(configured_exe: str | None = None) -> Path | None:
     env_override = os.getenv("JOBSPY_PYTHON_EXE")
     if env_override:
         candidates.append(Path(env_override).expanduser())
+    # The venv sync_jobspy.py builds from requirements-jobspy.txt, ahead of
+    # every interpreter that merely happens to import it.
+    candidates.append(jobspy_vendor.venv_python())
     candidates.append(DEFAULT_JOBSPY_EXE)
     candidates.append(Path(sys.executable))
     # `py` is the Windows Python launcher. On Linux this spawned four doomed
@@ -1023,6 +1110,95 @@ def job_site_from_url(url: str) -> str | None:
 def normalize_job_text(value: Any) -> str:
     compact = SPACE_PATTERN.sub(" ", str(value or "").strip().lower())
     return NON_ALNUM_PATTERN.sub(" ", compact).strip()
+
+
+_COMPANY_SUFFIX_RE = re.compile(
+    r"\b(incorporated|inc|llc|ltd|limited|corp|corporation|company|co|plc|gmbh"
+    r"|pty|llp|lp|group|holdings?|canada|usa|us|uk|international|global)\b",
+    re.IGNORECASE,
+)
+
+_COMPANY_QUALIFIERS = {
+    "inc", "incorporated", "llc", "ltd", "limited", "corp", "corporation",
+    "co", "company", "plc", "gmbh", "pty", "llp", "lp", "sa", "sarl", "bv",
+    "group", "holdings", "holding", "operations", "financial", "services",
+    "solutions", "technologies", "technology", "systems", "labs", "software",
+    "canada", "usa", "us", "uk", "international", "global", "north america",
+    "america", "com", "org", "net", "the", "of", "and",
+}
+
+
+_COMPANY_PREFIX_RE = re.compile(r"^(the|a|an)\s+", re.IGNORECASE)
+
+
+@lru_cache(maxsize=8192)
+def normalize_company_name(name: Any) -> str:
+    """Identity form of a company name, ignoring board-specific decoration and legal suffixes."""
+    base = normalize_job_text(name)
+    # Strip leading articles ('The Boeing Company' -> 'Boeing Company')
+    base = _COMPANY_PREFIX_RE.sub("", base).strip()
+    current, previous = base, None
+    while previous != current:
+        previous = current
+        current = re.sub(r"\s+", " ", _COMPANY_SUFFIX_RE.sub(" ", current)).strip()
+    return current or base
+
+
+@lru_cache(maxsize=8192)
+def company_matches(left: str, right: str, min_ratio: float = 0.82) -> bool:
+    """Check whether two company names match, permitting substring/prefix collisions
+    ONLY IF they are a decently close match.
+    
+    Prevents false positive collisions like 'Square' vs 'Square Enix', 'American'
+    vs 'American Airlines', 'Target' vs 'Target Logistics', and 'Ford' in 'Oxford'.
+    """
+    norm1 = normalize_company_name(left)
+    norm2 = normalize_company_name(right)
+    if not norm1 or not norm2:
+        return False
+    if norm1 == norm2:
+        return True
+
+    ratio = difflib.SequenceMatcher(None, norm1, norm2).ratio()
+    if ratio >= min_ratio:
+        return True
+
+    tokens1 = norm1.split()
+    tokens2 = norm2.split()
+
+    if len(tokens1) > len(tokens2):
+        short_tokens, long_tokens = tokens2, tokens1
+        short_str, long_str = norm2, norm1
+    elif len(tokens1) < len(tokens2):
+        short_tokens, long_tokens = tokens1, tokens2
+        short_str, long_str = norm1, norm2
+    else:
+        return False
+
+    # Check if short_tokens appear as a contiguous subsegment in long_tokens (on word boundaries)
+    k = len(short_tokens)
+    found_idx = -1
+    for i in range(len(long_tokens) - k + 1):
+        if long_tokens[i : i + k] == short_tokens:
+            found_idx = i
+            break
+
+    if found_idx == -1:
+        return False
+
+    # Extract all remaining tokens outside the matched subsegment
+    remaining_tokens = long_tokens[:found_idx] + long_tokens[found_idx + k :]
+
+    # If all remaining tokens are known qualifiers or stop words
+    if remaining_tokens and all(tok in _COMPANY_QUALIFIERS for tok in remaining_tokens):
+        return True
+
+    # Otherwise, require a decently close match (high ratio and length coverage >= 75%)
+    len_coverage = len(short_str) / len(long_str)
+    return ratio >= 0.80 and len_coverage >= 0.75
+
+
+is_decently_close_company_match = company_matches
 
 
 def canonicalize_job_link(url: str) -> str:
@@ -1078,7 +1254,7 @@ def fix_text_encoding(value: Any) -> str:
     s = s.replace('\u2013', '-').replace('\u2014', '-')
 
     # Try ftfy if available (best-effort repair of mojibake and garbled text)
-    if "�" in s or "Ã" in s or "Â" in s:
+    if "\ufffd" in s or "Ã" in s or "Â" in s:
         try:
             import ftfy
 
@@ -1098,111 +1274,45 @@ def fix_text_encoding(value: Any) -> str:
                 return s.encode("utf-8").decode("latin1")
             except Exception:
                 # Final fallback: replace replacement character with apostrophe
-                return s.replace("�", "'")
+                return s.replace("\ufffd", "'")
 
     return s
 
 
-def normalize_canadian_province(value: Any) -> str:
-    text = fix_text_encoding(value).strip()
-    if not text:
-        return ""
-    normalized = SPACE_PATTERN.sub(" ", text).strip().rstrip(".")
-    lowered = normalized.lower()
-    if lowered in CANADIAN_PROVINCE_NAMES:
-        return PROVINCE_ABBR_TO_FULL[CANADIAN_PROVINCE_NAMES[lowered]]
-    upper = lowered.upper()
-    if upper in PROVINCE_ABBR_TO_FULL:
-        return PROVINCE_ABBR_TO_FULL[upper]
-    return normalized
+def repeats_allowed(settings: dict[str, Any]) -> bool:
+    """Whether a job channel's "Repeats" toggle is set to Allowed.
+
+    allow_repeats is the key the panel button writes, so it wins. The
+    cross_platform_repeats alias is only a fallback: reading it first meant a
+    channel the MCP tool had once set to Allowed ignored the button forever.
+    """
+    if "allow_repeats" in settings:
+        return bool(settings.get("allow_repeats"))
+    return bool(settings.get("cross_platform_repeats", False))
 
 
-def normalize_country_name(value: Any) -> str:
-    text = fix_text_encoding(value).strip()
-    if not text:
-        return ""
-    normalized = SPACE_PATTERN.sub(" ", text).strip().rstrip(".")
-    upper = normalized.upper()
-    if upper in COUNTRY_CODE_TO_NAME:
-        return COUNTRY_CODE_TO_NAME[upper]
-    return normalized
-
-
-def glassdoor_location_from_detail_page(session: requests.Session, job_url: str, fallback_location: str) -> str:
-    fallback = fix_text_encoding(fallback_location).strip()
-    detail_url = str(job_url or "").strip()
-    if not detail_url:
-        return fallback
-
-    try:
-        resp = session.get(detail_url, timeout=15)
-    except Exception:
-        return fallback
-
-    if resp.status_code != 200:
-        return fallback
-
-    # Glassdoor sometimes embeds this JSON-LD as an escaped string inside another
-    # JSON blob (\"addressLocality\":\"...\"), so unescape before matching.
-    text = (resp.text or "").replace('\\"', '"')
-    city = ""
-    region = ""
-    country = ""
-
-    match = GLASSDOOR_LOCATION_LOCALITY_PATTERN.search(text)
-    if match:
-        city = fix_text_encoding(match.group(1)).strip()
-
-    match = GLASSDOOR_LOCATION_REGION_PATTERN.search(text)
-    if match:
-        region = normalize_canadian_province(match.group(1))
-
-    match = GLASSDOOR_LOCATION_COUNTRY_PATTERN.search(text)
-    if match:
-        country = normalize_country_name(match.group(1))
-
-    parts = [part for part in (city, region, country) if part]
-    if parts:
-        return ", ".join(parts)
-    return fallback
-
-
-def glassdoor_base_url(country_indeed: str | None, location: str) -> str:
-    country = normalize_indeed_country(country_indeed, location)
-    if country == "CANADA":
-        return "https://www.glassdoor.ca"
-    return "https://www.glassdoor.com"
-
-
-def glassdoor_card_age_hours(job_card: Any) -> int | None:
-    text = fix_text_encoding(job_card.get_text(" ", strip=True)).lower()
-    if not text:
-        return None
-    if any(token in text for token in ("just posted", "today", "new")):
-        return 0
-    match = GLASSDOOR_CARD_AGE_PATTERN.search(text)
-    if not match:
-        return None
-    amount = int(match.group(1))
-    unit = match.group(2).lower()
-    return amount if unit == "h" else amount * 24
-
-
-def job_row_dedupe_keys(row: dict[str, Any]) -> list[str]:
+def job_row_dedupe_keys(row: dict[str, Any], allow_cross_platform_repeats: bool = False) -> list[str]:
     keys: list[str] = []
     link = canonicalize_job_link(str(row.get("job_url") or row.get("url") or row.get("job_url_direct") or ""))
     if link:
         keys.append(f"link:{link}")
 
     title = normalize_job_text(row.get("title"))
-    company = normalize_job_text(row.get("company"))
+    company = normalize_company_name(row.get("company"))
     location = normalize_job_text(row.get("location"))
+
+    site_prefix = ""
+    if allow_cross_platform_repeats:
+        site = str(row.get("_source_site") or row.get("site") or "").lower().strip()
+        if site:
+            site_prefix = f"site:{site}|"
+
     if title and company:
-        keys.append(f"role:{title}|{company}|{location}")
+        keys.append(f"role:{site_prefix}{title}|{company}|{location}")
     elif title and location:
-        keys.append(f"role:{title}|{location}")
+        keys.append(f"role:{site_prefix}{title}|{location}")
     elif title:
-        keys.append(f"role:{title}")
+        keys.append(f"role:{site_prefix}{title}")
     return keys
 
 
@@ -1225,14 +1335,30 @@ def site_labels_for_sites(site_names: list[str]) -> str:
     return ", ".join(labels)
 
 
-def dedupe_job_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def dedupe_job_rows(rows: list[dict[str, Any]], allow_repeats: bool = False) -> list[dict[str, Any]]:
     deduped: list[dict[str, Any]] = []
     seen_rows_by_key: dict[str, dict[str, Any]] = {}
+    seen_by_title_loc_tok: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
     for row in rows:
         if not isinstance(row, dict):
             continue
-        keys = job_row_dedupe_keys(row)
+        keys = job_row_dedupe_keys(row, allow_cross_platform_repeats=allow_repeats)
         existing = next((seen_rows_by_key[key] for key in keys if key in seen_rows_by_key), None)
+
+        if existing is None and not allow_repeats:
+            norm_title = normalize_job_text(row.get("title"))
+            norm_loc = normalize_job_text(row.get("location"))
+            norm_comp = normalize_company_name(row.get("company"))
+            first_tok = (norm_comp.split() or [""])[0]
+            if norm_title and first_tok:
+                candidates = seen_by_title_loc_tok.get((norm_title, norm_loc, first_tok), [])
+                row_comp = str(row.get("company") or "")
+                for cand in candidates:
+                    cand_comp = str(cand.get("company") or "")
+                    if company_matches(cand_comp, row_comp):
+                        existing = cand
+                        break
+
         if existing is not None:
             merged_sites = collect_job_sites(existing)
             for site in collect_job_sites(row):
@@ -1249,6 +1375,13 @@ def dedupe_job_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
         deduped.append(normalized)
         for key in keys:
             seen_rows_by_key[key] = normalized
+        if not allow_repeats:
+            norm_title = normalize_job_text(row.get("title"))
+            norm_loc = normalize_job_text(row.get("location"))
+            norm_comp = normalize_company_name(row.get("company"))
+            first_tok = (norm_comp.split() or [""])[0]
+            if norm_title and first_tok:
+                seen_by_title_loc_tok.setdefault((norm_title, norm_loc, first_tok), []).append(normalized)
     return deduped
 
 
@@ -1419,8 +1552,7 @@ def compact_job_description(
         lines.append(f"Company: {resolved_company}")
     if resolved_location:
         from services.location_norm import normalize_location
-        norm_loc = normalize_location(resolved_location) or resolved_location
-        lines.append(f"Location: {norm_loc}")
+        lines.append(f"Location: {normalize_location(resolved_location)}")
     if apply_link:
         lines.append(f"Apply link: {apply_link}")
     if contact_emails:
@@ -1437,6 +1569,36 @@ def compact_job_description(
     return compact[:safe_limit].rstrip()
 
 
+# LinkedIn and Indeed hand back a search in relevance order (JobSpy sends no
+# date sort; LinkedIn's guest API ignores sortBy anyway), and results_wanted
+# cuts that list off. A channel asking for 10 saw only the 10 most relevant
+# postings of the last day: measured 2026-10-13, "mechanical engineering
+# intern" in Canada had 50 postings in the 24h window, and a posting made two
+# minutes earlier sat at position 46. Nothing below the cut was ever posted
+# until older postings aged out of the window or a repost pushed it up, which
+# is why jobs showed up "only when reposted". Reading the whole window costs
+# a few more pages, since JobSpy stops when a page comes back empty, and the
+# watcher already drops every link it has sent.
+RELEVANCE_ORDERED_SITES = frozenset({"linkedin", "indeed"})
+RELEVANCE_ORDERED_MIN_DEPTH = 100
+
+
+def site_scrape_depth(site: str, results_wanted: int) -> int:
+    """How many results to ask a site for, given the channel's results_wanted."""
+    depth = max(1, int(results_wanted))
+    if site in RELEVANCE_ORDERED_SITES:
+        return max(depth, RELEVANCE_ORDERED_MIN_DEPTH)
+    return depth
+
+
+# stderr lines from a scrape that exited 0 but read less than it should have.
+# JobSpy records every early end of a search (429, other statuses, timeouts) in
+# the result's attrs["errors"] before returning what it has, and the generated
+# program prints each one behind this marker.
+SCRAPE_ERROR_MARKER = "jobspy error: "
+SCRAPE_STDERR_WARNINGS = (SCRAPE_ERROR_MARKER,)
+
+
 def build_site_scrape_code(
     site: str,
     keywords: str,
@@ -1449,7 +1611,8 @@ def build_site_scrape_code(
     selected_proxy: str | None,
 ) -> str:
     return (
-        "import json\n"
+        jobspy_import_prelude()
+        + "import json\n"
         "import inspect\n"
         "from jobspy import scrape_jobs\n"
         f"site_name={site!r}\n"
@@ -1473,64 +1636,9 @@ def build_site_scrape_code(
         "if selected_proxy:\n"
         "    if 'proxies' in params: kwargs['proxies']=[selected_proxy]\n"
         "    elif 'proxy' in params: kwargs['proxy']=selected_proxy\n"
-        "\nif site_name == 'bdjobs':\n"
-        "    # Proactive patch: some JobSpy builds pass user_agent to BDJobs.__init__, which it doesn't accept.\n"
-        "    try:\n"
-        "        from jobspy.bdjobs import BDJobs\n"
-        "        original_init = BDJobs.__init__\n"
-        "        init_params = set(inspect.signature(original_init).parameters)\n"
-        "\n        def patched_init(self, *args, **inner_kwargs):\n"
-        "            filtered = {k: v for k, v in inner_kwargs.items() if k in init_params}\n"
-        "            return original_init(self, *args, **filtered)\n"
-        "\n        BDJobs.__init__ = patched_init\n"
-        "    except Exception:\n"
-        "        pass\n"
-        "\ndef run_with_bdjobs_patch(run_kwargs):\n"
-        "    try:\n"
-        "        return scrape_jobs(**run_kwargs)\n"
-        "    except TypeError as exc:\n"
-        "        # Workaround for python-jobspy BDJobs constructor mismatch in some versions.\n"
-        "        if site_name == 'bdjobs' and 'unexpected keyword argument' in str(exc):\n"
-        "            from jobspy.bdjobs import BDJobs\n"
-        "            original_init = BDJobs.__init__\n"
-        "            init_params = set(inspect.signature(original_init).parameters)\n"
-        "\n            def patched_init(self, *args, **inner_kwargs):\n"
-        "                filtered = {k: v for k, v in inner_kwargs.items() if k in init_params}\n"
-        "                return original_init(self, *args, **filtered)\n"
-        "\n            BDJobs.__init__ = patched_init\n"
-        "            return scrape_jobs(**run_kwargs)\n"
-        "        raise\n"
-        "\ndef execute_with_site_workarounds(base_kwargs):\n"
-        "    if site_name != 'glassdoor':\n"
-        "        return run_with_bdjobs_patch(base_kwargs)\n"
-        "\n    # Glassdoor often fails location parsing and certain filters; retry with a simpler query shape.\n"
-        "    # Print-and-exit as soon as the first attempt yields results so the subprocess output is\n"
-        "    # flushed before the 90-second kill window; later attempts only run if the earlier ones\n"
-        "    # came back empty.\n"
-        "    location_value = str(base_kwargs.get('location') or '').strip()\n"
-        "    city_only = location_value.split(',')[0].strip() if location_value else location_value\n"
-        "    country_value = str(base_kwargs.get('country_indeed') or '').strip()\n"
-        "    attempts = [dict(base_kwargs)]\n"
-        "\n    normalized = dict(base_kwargs)\n"
-        "    if city_only:\n"
-        "        normalized['location'] = city_only\n"
-        "    if country_value:\n"
-        "        normalized['country_indeed'] = country_value.title()\n"
-        "    attempts.append(normalized)\n"
-        "\n    relaxed = dict(normalized)\n"
-        "    relaxed.pop('hours_old', None)\n"
-        "    relaxed.pop('distance', None)\n"
-        "    attempts.append(relaxed)\n"
-        "\n    last_jobs = None\n"
-        "    for attempt_kwargs in attempts:\n"
-        "        jobs = run_with_bdjobs_patch(attempt_kwargs)\n"
-        "        if jobs is not None and len(jobs) > 0:\n"
-        "            rows = jobs.to_dict('records')\n"
-        "            print(json.dumps(rows, ensure_ascii=True, default=str))\n"
-        "            raise SystemExit(0)\n"
-        "        last_jobs = jobs\n"
-        "    return last_jobs\n"
-        "\njobs=execute_with_site_workarounds(kwargs)\n"
+        "\njobs=scrape_jobs(**kwargs)\n"
+        "for _board, _error in ((getattr(jobs, 'attrs', None) or {}).get('errors') or {}).items():\n"
+        f"    print({SCRAPE_ERROR_MARKER!r} + str(_board) + ': ' + str(_error), file=_sys.stderr)\n"
         "rows=[] if jobs is None else jobs.to_dict('records')\n"
         "print(json.dumps(rows, ensure_ascii=True, default=str))\n"
     )
@@ -1558,6 +1666,14 @@ def run_site_scrape_subprocess(python_executable: Path, site: str, code: str) ->
         if stderr_lines:
             print(f"Job site '{site}' failed: {stderr_lines[-1]}")
         return []
+    # A throttled JobSpy search ends early and still exits 0, so a 429 on page
+    # three is indistinguishable from a three-page window unless it is said.
+    warning = next(
+        (line.strip() for line in (proc.stderr or "").splitlines() if any(m in line for m in SCRAPE_STDERR_WARNINGS)),
+        None,
+    )
+    if warning:
+        print(f"Job site '{site}' cut short: {warning[:300]}")
 
     lines = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
     if not lines:
@@ -1572,28 +1688,125 @@ def run_site_scrape_subprocess(python_executable: Path, site: str, code: str) ->
     return [row for row in rows if isinstance(row, dict)]
 
 
-def _readable_company(company: str) -> str:
+#: A word as postings write company names: "EQ Bank", "AT&T", "McKesson",
+#: "Super.com", "Procter & Gamble" ("&" is its own word, and squashes to nothing).
+_NAME_WORD = re.compile(r"[A-Za-z0-9]+(?:[.'’&-][A-Za-z0-9]+)*|&")
+_SLUG_NAMES: dict[str, str] = {}
+_SLUG_NAMES_LOCK = threading.Lock()
+_SLUG_NAMES_CAP = 50_000
+
+
+def _name_in_text(key: str, texts: tuple[str, ...]) -> str:
+    """The way the posting itself writes the name *key* squashes to, or "".
+
+    "capitalone" is "Capital One" in Capital One's own postings, "eqbank" is
+    "EQ Bank", "mckesson" "McKesson". A run of up to six words whose letters
+    and digits alone spell the key is the name; a run with no capital is a URL
+    or an e-mail address ("careers@capitalone.com"), not how anyone writes it.
+    The spelling seen most often wins, and an ALL-CAPS heading loses a tie.
+    """
+    seen: dict[str, int] = {}
+    for text in texts:
+        if not text:
+            continue
+        words = list(_NAME_WORD.finditer(text[:6000]))
+        squashed = [re.sub(r"[^a-z0-9]", "", w.group().lower()) for w in words]
+        for start, first in enumerate(squashed):
+            if not first or not key.startswith(first):
+                continue
+            spelled = first
+            for end in range(start, min(start + 6, len(words))):
+                if end > start:
+                    spelled += squashed[end]
+                    if not key.startswith(spelled):
+                        break
+                if spelled == key:
+                    name = text[words[start].start():words[end].end()]
+                    if any(ch.isupper() for ch in name) and "\n" not in name:
+                        name = " ".join(name.split())
+                        seen[name] = seen.get(name, 0) + 1
+                    break
+    if not seen:
+        return ""
+    return max(seen, key=lambda name: (seen[name], not name.isupper(), -len(name)))
+
+
+def _ats_employer(platform: str, company: str, name: Any = "") -> str:
+    """The employer an ATS tenant is known by, or "".
+
+    In order: the name the scrape found on the row (*name*), the name recorded
+    for the tenant (services.company_names), and -- for a board that put its
+    careers-page title in `company` itself, as Paylocity's ModuleTitle does --
+    that title cleaned ("Carelink Career Page" -> "Carelink"). Not an ATS
+    platform, or nothing known: "".
+    """
+    from services.ats_service import ATS_PLATFORMS
+
+    company = str(company or "").strip()
+    if platform not in ATS_PLATFORMS or not company:
+        return ""
+    from services.company_names import company_names
+
+    names = company_names()
+    found = names.cleaner.clean(name) if name else ""
+    found = found or names.lookup(platform, company)
+    # Spaces only: a camel-case slug ("BoschGroup") is still a slug, and the
+    # text search below spells it better than the slug itself.
+    if not found and any(ch.isspace() for ch in company):
+        found = names.cleaner.clean(company)
+    return found
+
+
+def _readable_company(company: str, *texts: str, platform: str = "", name: Any = "") -> str:
     """Company name for the "Site/Company" label.
 
-    ATS boards give slugs ("trench-group"), which need the hyphens opened up and
-    titlecasing to read as a name. A name that already reads as one must be left
-    exactly alone: blanket .replace("-", " ").title() turned
-    "CaptiveAire - Region 114 Western PA" into "Captiveaire   Region 114 Western
-    Pa" -- three spaces where the dash was, and the casing of both "CaptiveAire"
-    and "PA" destroyed. A slug has no whitespace and no capitals of its own, so
-    that is the only shape that gets rewritten.
+    ATS boards give the tenant slug ("capitalone", "trench-group"), where
+    LinkedIn and Indeed give the name ("Capital One"). The slug is looked for
+    in the posting's own text (*texts*: description, title), which spells the
+    employer the way the employer does; a name found once is remembered for
+    the same slug's postings that carry no description. Otherwise the slug's
+    hyphens are opened up and it is titlecased.
+
+    A name that already reads as one must be left exactly alone: blanket
+    .replace("-", " ").title() turned "CaptiveAire - Region 114 Western PA"
+    into "Captiveaire   Region 114 Western Pa" -- three spaces where the dash
+    was, and the casing of both "CaptiveAire" and "PA" destroyed. A slug has
+    no whitespace and no capitals of its own, so that is the only shape that
+    gets rewritten. An Oracle tenant's "slug" is its host
+    ("eodr.fa.us2.oraclecloud.com"), which names no employer at all: "" --
+    unless *platform* says it is an ATS row and its employer is known, which is
+    asked first (_ats_employer).
     """
-    if company.strip() and not any(ch.isspace() for ch in company) and company.islower():
-        return company.replace("-", " ").replace("_", " ").title()
-    return company
+    company = company.strip()
+    employer = _ats_employer(platform, company, name) if platform else ""
+    if employer:
+        return employer
+    if not company or any(ch.isspace() for ch in company) or not company.islower():
+        return company
+    if re.fullmatch(r"[a-z0-9-]+(?:\.[a-z0-9-]+){2,}", company):
+        return ""
+    key = re.sub(r"[^a-z0-9]", "", company)
+    with _SLUG_NAMES_LOCK:
+        known = _SLUG_NAMES.get(key)
+    if known:
+        return known
+    name = _name_in_text(key, texts) if key else ""
+    if name:
+        with _SLUG_NAMES_LOCK:
+            if len(_SLUG_NAMES) >= _SLUG_NAMES_CAP:
+                _SLUG_NAMES.clear()
+            _SLUG_NAMES[key] = name
+        return name
+    return company.replace("-", " ").replace("_", " ").title()
 
 
 def shape_job_item(row: dict[str, Any], source: str) -> dict[str, Any]:
     title = fix_text_encoding(row.get("title") or "(job)")
     company = fix_text_encoding(row.get("company") or "").strip()
     raw_location = fix_text_encoding(row.get("location") or "").strip()
-    from services.location_norm import normalize_location, is_likely_location
-    location_text = normalize_location(raw_location) or raw_location
+    from services.location_norm import normalize_location, repeats_location
+    from services.places import fold as places_fold
+    location_text = normalize_location(raw_location)
     source_sites = collect_job_sites(row)
     source_label = site_labels_for_sites(source_sites)
     _company_lower = company.lower().replace("-", " ").replace("_", " ").strip()
@@ -1607,29 +1820,44 @@ def shape_job_item(row: dict[str, Any], source: str) -> dict[str, Any]:
     _is_job_board_name = bool(_company_lower) and _company_lower in _own_sites
     # Every source -- ATS boards and JobSpy sites alike -- labels as "Site/Company"
     # so listings read the same regardless of where they came from.
-    _company_in_label = bool(company and source_sites and not _is_job_board_name)
+    # The name as the employer writes it, not the ATS tenant slug; "" for a
+    # tenant whose slug names no employer (an Oracle host), which then shows
+    # nowhere rather than as "eodr.fa.us2.oraclecloud.com" in the title.
+    platform = str(row.get("_source_site") or (source_sites[0] if source_sites else "")).lower()
+    employer = (
+        _ats_employer(platform, company, row.get("company_name"))
+        if company and not _is_job_board_name else ""
+    )
+    shown_company = employer or (
+        _readable_company(company, str(row.get("description") or ""), title)
+        if company and not _is_job_board_name else ""
+    )
+    _company_in_label = bool(shown_company and source_sites)
     if _company_in_label:
-        source_label = f"{source_label}/{_readable_company(company)}"
+        source_label = f"{source_label}/{shown_company}"
     # The parenthetical is the location; the company belongs in the label. It
     # stays here only when the label could not carry it, and a "company" that is
     # just the board's own name is dropped rather than repeated next to the city.
-    _keep_company = bool(company) and not _company_in_label and not _is_job_board_name
+    _keep_company = bool(shown_company) and not _company_in_label
 
-    # Strip any trailing parenthetical from title if it already contains redundant location or company
+    # A trailing parenthetical that is the location or the company again would
+    # print twice once the location is appended. Anything else is the title's.
     m_trailing = re.search(r"\s*\(([^)]+)\)\s*$", title)
     if m_trailing:
         inside = m_trailing.group(1).strip()
-        if is_likely_location(inside) or (company and inside.lower() == company.lower()):
+        if repeats_location(inside, raw_location) or (
+            company and places_fold(inside) in {places_fold(company), places_fold(shown_company)}
+        ):
             title = title[:m_trailing.start()].strip()
 
-    _suffix_parts = [company, location_text] if _keep_company else [location_text]
+    _suffix_parts = [shown_company, location_text] if _keep_company else [location_text]
     suffix = ", ".join(part for part in _suffix_parts if part)
     if suffix:
         title = f"{title} ({suffix})"
 
-    # Final normalization: replace replacement characters and collapse whitespace
-    title = title.replace('\uFFFD', 'e')
     title = SPACE_PATTERN.sub(' ', title).strip()
+    # "Engineer , Platform" -> "Engineer, Platform". Not "." -- ".NET" is a word.
+    title = re.sub(r"\s+([,;:])", r"\1", title)
 
     link = canonicalize_job_link(str(row.get("job_url") or row.get("url") or row.get("job_url_direct") or source)) or source
     item = {
@@ -1648,6 +1876,10 @@ def shape_job_item(row: dict[str, Any], source: str) -> dict[str, Any]:
     # and let job_match._job_identity collapse unrelated postings that share it.
     if company and not _is_job_board_name:
         item["company"] = company
+    # The employer beside the slug, so the archived item keeps it and later
+    # readers (job_match, the MCP tools) need not look it up again.
+    if employer:
+        item["company_name"] = employer
     if location_text:
         item["location"] = location_text
     # Carry the posting date the scraper extracted. Without this the watcher
@@ -1676,152 +1908,6 @@ def shape_job_item(row: dict[str, Any], source: str) -> dict[str, Any]:
     if apply_link:
         item["apply_link"] = apply_link
     return item
-
-
-def scrape_glassdoor_postings(
-    keywords: str,
-    location: str,
-    hours_old: int | None = None,
-    radius_miles: int | None = None,
-    country_indeed: str | None = None,
-    results_wanted: int = 20,
-) -> list[dict[str, Any]]:
-    """
-    Glassdoor job scraper that bypasses 403 Forbidden by:
-    1. First fetching homepage to get session cookies
-    2. Then requesting search results with valid session
-    3. Parsing job listings with tested CSS selectors
-    """
-    results = []
-    try:
-        hours_old = 168 if hours_old is None else int(hours_old)
-        radius_miles = 25 if radius_miles is None else int(radius_miles)
-        country_indeed = country_indeed or "AUTO"
-
-        # Create session with realistic browser headers
-        session = requests.Session()
-        session.headers.update({
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36",
-            "Accept-Language": "en-US,en;q=0.9",
-        })
-        
-        # Step 1: Get cookies from homepage (required to bypass 403)
-        try:
-            session.get("https://www.glassdoor.com/", timeout=10)
-        except Exception:
-            pass  # Continue anyway
-
-        # Resolve location to Glassdoor's internal locId/locT via autocomplete API
-        from services.jba.geo_db import resolve_glassdoor_location
-        loc_id, loc_type = resolve_glassdoor_location(location, session)
-
-        # Step 2: Request job search page with valid session
-        search_url = f"{glassdoor_base_url(country_indeed, location)}/Job/jobs.htm"
-        params = {
-            "sc.keyword": keywords,
-            "locT": loc_type,
-            "locId": loc_id,
-        }
-        if radius_miles:
-            params["radius"] = str(max(1, int(radius_miles)))
-        url_str = f"{search_url}?{urlencode(params)}"
-        
-        resp = session.get(url_str, timeout=15)
-        
-        # Only process if we got a successful response
-        if resp.status_code != 200:
-            return results
-        
-        # Ensure requests uses the best available encoding before parsing
-        try:
-            resp.encoding = resp.apparent_encoding or "utf-8"
-        except Exception:
-            resp.encoding = "utf-8"
-        # Prefer parsing from raw bytes so BeautifulSoup can detect encoding
-        soup = BeautifulSoup(resp.content or resp.text, "html.parser")
-        
-        # Step 3: Extract job listings using tested CSS selectors
-        # .jobCard is the container, tested and working
-        for job_card in soup.select('.jobCard'):
-            try:
-                card_age_hours = glassdoor_card_age_hours(job_card)
-                if card_age_hours is not None and card_age_hours > max(1, int(hours_old)):
-                    continue
-
-                # Extract title - works with tested selector
-                title_elem = job_card.select_one('a[class*="jobtitle"], a[class*="jobTitle"]')
-                if not title_elem:
-                    continue
-                title_text = title_elem.get_text(strip=True)
-                title_text = fix_text_encoding(title_text)
-                if not title_text:
-                    continue
-                
-                # Extract company name - tested selector
-                company_elem = job_card.select_one('span[class*="EmployerProfile_compactEmployerName"]')
-                company_text = company_elem.get_text(strip=True) if company_elem else ""
-                company_text = fix_text_encoding(company_text)
-                
-                # Extract location - try multiple selectors
-                location_elem = job_card.select_one('[class*="jobLocation"]') or \
-                                job_card.select_one('[data-test="job-location"]') or \
-                                job_card.select_one('[class*="location"]')
-                location_text = location_elem.get_text(strip=True) if location_elem else location
-                location_text = fix_text_encoding(location_text)
-                
-                # Extract job URL - tested selector that works
-                link_elem = job_card.select_one('a[href*="/job-listing"]')
-                if not link_elem:
-                    continue
-                job_url = link_elem.get("href", "")
-                if not job_url:
-                    continue
-                
-                # Make absolute URL if relative
-                if job_url and not job_url.startswith("http"):
-                    job_url = f"https://www.glassdoor.com{job_url}"
-
-                enriched_location = glassdoor_location_from_detail_page(session, job_url, location_text)
-
-                row = {
-                    "title": title_text,
-                    "company": company_text,
-                    "location": enriched_location,
-                    "job_url": job_url,
-                    "url": job_url,
-                    "job_url_direct": job_url,
-                    "_source_site": "glassdoor",
-                    "_source_sites": ["glassdoor"],
-                }
-                # The card's age was already parsed to filter on it, and was
-                # then thrown away -- so every Glassdoor row reached the
-                # pipeline dateless, and the watcher stamped it with the day it
-                # happened to be scraped. That is a fabricated posting date: a
-                # listing the card called "7d" old was archived as posted
-                # today, and repost detection keys on exactly that field.
-                # Glassdoor was the only source doing this; ZipRecruiter
-                # recovers real timestamps from the page.
-                #
-                # Day granularity because that is what the card carries ("3d",
-                # "24h"). Omitted rather than guessed when the card says
-                # nothing, since no date is honestly "unknown" and is already
-                # handled downstream, whereas a wrong one is not detectable.
-                if card_age_hours is not None:
-                    row["date_posted"] = (
-                        datetime.now(timezone.utc) - timedelta(hours=card_age_hours)
-                    ).strftime("%Y-%m-%d")
-                results.append(row)
-                if len(results) >= results_wanted:
-                    break
-            except Exception:
-                # Skip individual job extraction errors
-                continue
-                
-    except Exception as e:
-        # Silently handle errors - Glassdoor may block or change structure
-        pass
-    
-    return results
 
 
 # ZipRecruiter sits behind a Cloudflare WAF that fingerprints the TLS/JA3
@@ -1874,110 +1960,42 @@ def _note_ziprecruiter_impersonation(impersonate: str) -> None:
         _ziprecruiter_last_good = impersonate
 ZIPRECRUITER_RESULTS_PER_PAGE = 20
 ZIPRECRUITER_MAX_PAGES = 5
-_ZIPRECRUITER_LD_JSON_RE = re.compile(
-    r'<script[^>]+type="application/ld\+json"[^>]*>(.*?)</script>', re.S
-)
-_ZIPRECRUITER_JID_RE = re.compile(r"jid=([0-9a-f]+)")
-_ZIPRECRUITER_SEAT_RE = re.compile(r'"openSeatId":"([0-9a-f]+)"')
-_ZIPRECRUITER_POSTED_RE = re.compile(r'"rollingPostedAtUtc":"([^"]+)"')
-
-
-def _ziprecruiter_ld_json_items(html: str) -> list[dict[str, str]]:
-    """Ordered title/URL pairs from the search page's ld+json ItemList.
-
-    The two-pane layout no longer puts the posting URL on any card anchor --
-    those now point at company profiles (/co/...) and refine-search links --
-    so the ItemList block is the only place the real posting links survive.
-    """
-    for match in _ZIPRECRUITER_LD_JSON_RE.finditer(html):
-        try:
-            data = json.loads(match.group(1).strip())
-        except Exception:
-            continue
-        if not isinstance(data, dict) or data.get("@type") != "ItemList":
-            continue
-        items: list[dict[str, str]] = []
-        for entry in data.get("itemListElement") or []:
-            if not isinstance(entry, dict):
-                continue
-            title = str(entry.get("name") or "").strip()
-            job_url = str(entry.get("url") or "").strip()
-            if title and job_url:
-                items.append({"title": title, "job_url": job_url})
-        if items:
-            return items
-    return []
-
-
-def _ziprecruiter_card_details(html: str) -> list[dict[str, str]]:
-    """Per-card company/location in the same order as the ItemList entries."""
-    soup = BeautifulSoup(html, "html.parser")
-    details: list[dict[str, str]] = []
-    for card in soup.select("div.job_result_two_pane_v2"):
-        # Each card is rendered twice (mobile + desktop panes) with identical
-        # values, so the first node of each kind is the one to read.
-        company = card.select_one('[data-testid="job-card-company"]')
-        card_location = card.select_one('[data-testid="job-card-location"]')
-        details.append({
-            "company": company.get_text(" ", strip=True) if company else "",
-            "location": card_location.get_text(" ", strip=True) if card_location else "",
-        })
-    return details
-
-
-def _ziprecruiter_posted_dates(html: str) -> dict[str, str]:
-    """Map a posting's `jid` to its exact UTC post timestamp.
-
-    ZipRecruiter's own date filter is day-granular (`days=N`), but the page
-    embeds per-job metadata carrying `rollingPostedAtUtc` to the second, which
-    lets callers apply an exact hours_old window client-side.
-
-    The metadata is JSON escaped inside a JS string, and its objects contain
-    nested `listingKey` fields, so splitting on those to group each job's
-    values does NOT work. What is stable is the ordering: every job emits its
-    timestamp before the `openSeatId` that matches the ld+json `jid`, so each
-    seat id pairs with the nearest preceding timestamp.
-    """
-    unescaped = html.replace('\\"', '"')
-    stamps = [(m.start(), m.group(1)) for m in _ZIPRECRUITER_POSTED_RE.finditer(unescaped)]
-    if not stamps:
-        return {}
-    offsets = [offset for offset, _ in stamps]
-    dates: dict[str, str] = {}
-    for match in _ZIPRECRUITER_SEAT_RE.finditer(unescaped):
-        index = bisect.bisect_left(offsets, match.start()) - 1
-        if index >= 0:
-            dates.setdefault(match.group(1), stamps[index][1])
-    return dates
 
 
 def parse_ziprecruiter_search_html(html: str, fallback_location: str = "") -> list[dict[str, Any]]:
     """Turn one ZipRecruiter search page into job rows."""
-    items = _ziprecruiter_ld_json_items(html)
+    items = ziprecruiter_page.ld_json_items(html)
     if not items:
         return []
-    details = _ziprecruiter_card_details(html)
-    posted_dates = _ziprecruiter_posted_dates(html)
-    # Enrichment is positional, so it is only trustworthy when every ItemList
-    # entry has exactly one card. A mismatch (sponsored slots, partial render)
-    # would silently attach the wrong company to a job, which is worse than
-    # shipping the row without one.
+    metadata = ziprecruiter_page.job_metadata(html, [item["job_url"] for item in items])
+    details = ziprecruiter_page.card_details(html)
+    # Card enrichment is positional, so it is only trustworthy when every
+    # ItemList entry has exactly one card. A mismatch (sponsored slots, partial
+    # render) would silently attach the wrong company to a job, which is worse
+    # than shipping the row without one. The redesigned page renders no cards
+    # this reads at all; the jid-keyed metadata above is what carries it.
     aligned = details if len(details) == len(items) else []
 
     rows: list[dict[str, Any]] = []
     for index, item in enumerate(items):
         detail = aligned[index] if index < len(aligned) else {}
+        jid = ziprecruiter_page.JID_RE.search(item["job_url"])
+        meta = metadata.get(jid.group(1), {}) if jid else {}
+        company = (
+            meta.get("company") or detail.get("company")
+            or ziprecruiter_page.slug_company(item["job_url"])
+        )
+        location = meta.get("location") or detail.get("location") or ""
         row = {
             "title": fix_text_encoding(item["title"]),
-            "company": fix_text_encoding(detail.get("company") or ""),
-            "location": fix_text_encoding(detail.get("location") or "") or fallback_location,
+            "company": fix_text_encoding(company or ""),
+            "location": fix_text_encoding(location) or fallback_location,
             "job_url": item["job_url"],
             "_source_site": "zip_recruiter",
             "_source_sites": ["zip_recruiter"],
         }
-        jid = _ZIPRECRUITER_JID_RE.search(item["job_url"])
-        if jid and jid.group(1) in posted_dates:
-            row["date_posted"] = posted_dates[jid.group(1)]
+        if meta.get("date_posted"):
+            row["date_posted"] = meta["date_posted"]
         rows.append(row)
     return rows
 
@@ -2105,6 +2123,56 @@ def clear_job_scrape_cache() -> None:
         _scrape_key_locks.clear()
 
 
+def archived_ats_rows(
+    requested_ats: set[str],
+    keywords: str,
+    location: str,
+    hours_old: int | None,
+    today: date | None = None,
+) -> tuple[list[dict[str, Any]], int, int]:
+    """ATS postings the fleet already archived that suit one channel's search.
+
+    Returns ``(rows, days_read, postings_scanned)``.
+
+    Rows are filtered as they stream past rather than after loading: a day is
+    50-60k postings, ~800MB once parsed, and this keeps a handful of them.
+    Loading first held two whole days (~1.6GB) per channel scrape, several
+    scrapes at once, and left the bot committed at 12GB.
+    """
+    from services.ats_service import _matches_keywords, _matches_location
+    from services.jba.merge_data import iter_daily_log
+
+    # The archive files a posting under its UTC date (merge_data's
+    # _today_str). The local date skipped the newest UTC day every evening
+    # and read a day older than the window needed instead.
+    today = today or datetime.now(timezone.utc).date()
+    # Read enough archive days to cover the channel's own freshness window.
+    # A hardcoded (0, 1) capped every channel at 48h no matter what it asked
+    # for -- hours_old=72 silently became 48, and the rows were dropped before
+    # _posting_age_ok ever saw them, so the setting looked honoured while two
+    # thirds of its range was unreachable. The extra day covers the lag
+    # between a job being posted and the cycle that scrapes it writing that
+    # day's log.
+    span = max(2, -(-int(hours_old or 0) // 24) + 1)
+    seen_keys: set[str] = set()
+    rows: list[dict[str, Any]] = []
+    for delta in range(span):
+        day = (today - timedelta(days=delta)).strftime("%Y-%m-%d")
+        for row in iter_daily_log(day):
+            key = row.get("job_url") or row.get("_dedup_key") or ""
+            if not key or key in seen_keys:
+                continue
+            seen_keys.add(key)
+            if (
+                row.get("_source_site") in requested_ats
+                and _matches_keywords(str(row.get("title") or ""), keywords)
+                and _matches_location(str(row.get("location") or ""), location)
+                and _posting_age_ok(row, hours_old)
+            ):
+                rows.append(row)
+    return rows, span, len(seen_keys)
+
+
 def scrape_job_postings(
     site_names: list[str],
     keywords: str,
@@ -2115,7 +2183,7 @@ def scrape_job_postings(
     radius_miles: int = 25,
     country_indeed: str = "USA",
     source_url: str | None = None,
-    allow_north_america: bool = False,
+    allow_repeats: bool = False,
 ) -> list[dict[str, Any]]:
     if site_names:
         normalized_sites = normalize_requested_sites(site_names, configured_python_exe)
@@ -2147,7 +2215,7 @@ def scrape_job_postings(
         results_wanted,
         radius_miles,
         country_indeed,
-        allow_north_america,
+        allow_repeats,
     )
     with _scrape_cache_lock:
         key_lock = _scrape_key_locks.setdefault(cache_key, threading.Lock())
@@ -2167,18 +2235,21 @@ def scrape_job_postings(
                 results_wanted,
                 radius_miles,
                 country_indeed,
-                allow_north_america,
+                allow_repeats=allow_repeats,
             )
             with _scrape_cache_lock:
                 _scrape_cache[cache_key] = (time.monotonic(), [dict(row) for row in filtered_rows])
                 # Opportunistic purge keeps the dict bounded to live criteria.
+                # The per-key locks stay: an expired key is exactly the one a
+                # thread may be re-scraping under its lock right now, and a
+                # popped lock lets the next caller start a second scrape beside
+                # it. There is one lock per distinct criteria, so they stay few.
                 expired = [
                     k for k, (ts, _) in _scrape_cache.items()
                     if time.monotonic() - ts > JOB_SCRAPE_CACHE_TTL_SECONDS
                 ]
                 for k in expired:
                     _scrape_cache.pop(k, None)
-                    _scrape_key_locks.pop(k, None)
 
     if not filtered_rows:
         return []
@@ -2200,7 +2271,7 @@ def _scrape_filtered_rows_uncached(
     results_wanted: int,
     radius_miles: int,
     country_indeed: str,
-    allow_north_america: bool,
+    allow_repeats: bool = False,
 ) -> list[dict[str, Any]]:
 
     raw: list[dict[str, Any]] = []
@@ -2209,19 +2280,6 @@ def _scrape_filtered_rows_uncached(
     from concurrent.futures import ThreadPoolExecutor, as_completed as _as_completed
 
     scrape_tasks: list[Any] = []
-
-    if "glassdoor" in normalized_sites:
-        def _glassdoor_task():
-            with _site_scrape_slot("glassdoor") as acquired:
-                if not acquired:
-                    print("Skipping glassdoor: concurrency limit reached")
-                    return []
-                return scrape_glassdoor_postings(
-                    keywords, location, hours_old=hours_old,
-                    radius_miles=radius_miles, country_indeed=country_indeed,
-                    results_wanted=target_count,
-                )
-        scrape_tasks.append(_glassdoor_task)
 
     if "zip_recruiter" in normalized_sites:
         def _ziprec_task():
@@ -2235,41 +2293,14 @@ def _scrape_filtered_rows_uncached(
                 )
         scrape_tasks.append(_ziprec_task)
 
-    from services.ats_service import ATS_PLATFORMS as _ATS_PLATFORMS, _matches_keywords, _matches_location
+    from services.ats_service import ATS_PLATFORMS as _ATS_PLATFORMS
     requested_ats = {s for s in normalized_sites if s in _ATS_PLATFORMS}
     if requested_ats:
         try:
-            from services.jba.merge_data import load_daily_log, _today_str
-            from datetime import date, timedelta
-            today = date.today()
-            seen_keys: set[str] = set()
-            cached: list[dict[str, Any]] = []
-            # Read enough archive days to cover the channel's own freshness
-            # window. A hardcoded (0, 1) capped every channel at 48h no matter
-            # what it asked for -- hours_old=72 silently became 48, and the
-            # rows were dropped before _posting_age_ok ever saw them, so the
-            # setting looked honoured while two thirds of its range was
-            # unreachable. The extra day covers the lag between a job being
-            # posted and the cycle that scrapes it writing that day's log.
-            span = max(2, -(-int(hours_old or 0) // 24) + 1)
-            for delta in range(span):
-                d = (today - timedelta(days=delta)).strftime("%Y-%m-%d")
-                for row in load_daily_log(d):
-                    key = row.get("job_url") or row.get("_dedup_key") or ""
-                    if key and key not in seen_keys:
-                        seen_keys.add(key)
-                        cached.append(row)
-            if cached:
-                cached_rows = [
-                    row for row in cached
-                    if row.get("_source_site") in requested_ats
-                    and _matches_keywords(str(row.get("title") or ""), keywords)
-                    and _matches_location(str(row.get("location") or ""), location)
-                    and _posting_age_ok(row, hours_old)
-                ]
-                if cached_rows:
-                    raw.extend(cached_rows)
-                    print(f"[jba-log] {len(cached_rows)} ATS jobs from {span}-day window ({len(cached)} total)")
+            cached_rows, span, scanned = archived_ats_rows(requested_ats, keywords, location, hours_old)
+            if cached_rows:
+                raw.extend(cached_rows)
+                print(f"[jba-log] {len(cached_rows)} ATS jobs from {span}-day window ({scanned} total)")
         except Exception as exc:
             print(f"[jba-log] Failed to read daily log: {exc}")
 
@@ -2293,7 +2324,7 @@ def _scrape_filtered_rows_uncached(
                             proxy = pick_proxy(proxy_pool, si)
                             code = build_site_scrape_code(
                                 site=s, keywords=kv, location=location,
-                                results_wanted=results_wanted, hours_old=hours_old,
+                                results_wanted=site_scrape_depth(s, results_wanted), hours_old=hours_old,
                                 radius_miles=radius_miles,
                                 resolved_country_indeed=resolved_country_indeed,
                                 google_search_term=build_google_search_term(kv, location, hours_old),
@@ -2330,8 +2361,8 @@ def _scrape_filtered_rows_uncached(
     if not raw:
         return []
 
-    deduped_rows = dedupe_job_rows(raw)
-    return filter_rows_by_region(deduped_rows, allow_north_america=allow_north_america)
+    deduped_rows = dedupe_job_rows(raw, allow_repeats=allow_repeats)
+    return filter_rows_by_region(deduped_rows, location=location)
 
 
 def scrape_job_descriptions_from_all_sites(
@@ -2344,7 +2375,6 @@ def scrape_job_descriptions_from_all_sites(
     max_descriptions: int = 60,
     radius_miles: int = 25,
     country_indeed: str = "AUTO",
-    allow_north_america: bool = False,
 ) -> list[dict[str, Any]]:
     """Scrape job descriptions across all supported sites, including Indeed.
 
@@ -2373,7 +2403,6 @@ def scrape_job_descriptions_from_all_sites(
             results_wanted=target_per_site,
             radius_miles=radius_miles,
             country_indeed=country_indeed,
-            allow_north_america=allow_north_america,
         )
 
         for item in site_items:
@@ -2443,34 +2472,40 @@ def matches_role_filters(
 ) -> bool:
     """Does this posting satisfy the channel's role filter?
 
-    Two passes, unioned. The keyword pass below is the original: a substring
-    search over the title. The level pass asks job_level.classify, which reads
-    the term ("Winter 2027") and the platform's own employment_type -- the only
-    signals on a posting whose title carries no level word at all. "Software
-    Developer (Winter 2027)" is a student posting that the keyword pass can
-    never see, and it is the shape this whole classifier was built for.
-
-    Unioned rather than replaced on purpose: every title that matched before
-    still matches, so this can only add results. The keyword pass also stays
-    the authority on filter names the level mapping does not know.
+    Two passes, unioned with safety guards. The level pass asks job_level.classify,
+    which reads the term ("Winter 2027"), student placement markers, and the platform's
+    own employment_type. If job_level classified the posting as STAFF/SENIOR or as a
+    program-role override, a naive keyword match (e.g. "intern" in "Senior Intern Program Manager")
+    is blocked from leaking into the student feed.
     """
     if not role_filters:
         return True
 
+    verdict = None
     try:
         from services import job_level
 
         if job_level.matches_role_filter(title, role_filters, description, employment_type):
             return True
+        verdict = job_level.classify(title, description=description, employment_type=employment_type)
     except Exception:
-        # The keyword pass below is a complete implementation on its own, so a
-        # failure here costs recall, never correctness.
         pass
+
+    # Safety guard: if job_level explicitly classified as STAFF/SENIOR or has conflict/program-role,
+    # do NOT allow substring keyword "intern" to match.
+    if verdict is not None:
+        wanted_early = any(r in ("internship", "entry") for r in role_filters)
+        try:
+            from services import job_level as _jl
+            if wanted_early and (verdict.level in (_jl.SENIOR, _jl.STAFF) or verdict.conflict):
+                return False
+        except Exception:
+            pass
 
     import re as _re
     normalized = title.lower()
     keyword_map = {
-        "internship": ["intern", "internship", "co-op", "coop"],
+        "internship": ["intern", "internship", "co-op", "coop", "student"],
         "entry": ["entry", "entry-level", "new grad", "graduate", "fresher"],
         "junior": ["junior", "jr"],
         "mid": ["mid", "intermediate"],
@@ -2479,39 +2514,49 @@ def matches_role_filters(
     for role in role_filters:
         for keyword in keyword_map.get(role, []):
             if _re.search(r'\b' + _re.escape(keyword) + r'\b', normalized):
+                if role == "internship" and _re.search(r'\b(?:program\s+manager|recruiter|director|lead|affairs)\b', normalized):
+                    continue
+                if role == "senior" and "lead generation" in normalized:
+                    continue
                 return True
     return False
 
 
 def matches_exclusion_terms(job_data: dict[str, Any], exclusion_terms: list[str]) -> bool:
     """Check if job matches any exclusion terms (regex-based filter).
-    
+
     Returns True if job should be EXCLUDED (matches exclusion terms).
     Searches in title and company name.
-    Falls back to literal substring match if regex is invalid.
+
+    A term matches only as a whole term: "AI" excludes "AI Intern" but not
+    "Maintenance", "Stagiaire" or "Hitachi Rail", which an unanchored search
+    silently dropped. A term that is not a valid regex is matched literally,
+    under the same rule. An unescaped "+" is always literal: in a job term it
+    means "C++" or "5+ years", and since Python 3.11 "c++" compiles as a
+    possessive "c+" that matches a bare "C".
     """
     if not exclusion_terms:
         return False
-    
+
     title = str(job_data.get("title") or "").lower()
     company = str(job_data.get("company") or "").lower()
     searchable = f"{title} {company}"
-    
+
     for term in exclusion_terms:
         term = str(term).strip()
         if not term:
             continue
-        
+
+        body = re.sub(r"(?<!\\)\+", r"\\+", term)
         try:
-            # Try regex first
-            pattern = re.compile(term, re.IGNORECASE)
-            if pattern.search(searchable):
-                return True
+            re.compile(body)
         except re.error:
-            # Fall back to literal substring if regex is invalid
-            if term.lower() in searchable:
-                return True
-    
+            body = re.escape(term)
+        # Lookarounds, not \b: \b needs a word character at the term's edge,
+        # so "c++" or "(contract)" could never match under it.
+        if re.search(rf"(?<!\w)(?:{body})(?!\w)", searchable, re.IGNORECASE):
+            return True
+
     return False
 
 
@@ -2521,7 +2566,8 @@ def configure_job_service(config: Any) -> None:
     """
     global SEMANTIC_PLUGIN_ENABLED, SEMANTIC_PLUGIN_MODEL_NAME, SEMANTIC_PLUGIN_THRESHOLD, SEMANTIC_MATCH_TARGET
     global SEMANTIC_DESCRIPTION_CHAR_LIMIT, SEMANTIC_DEFAULT_DIMENSION
-    global DEDUP_MAX_FIFO_FILES, DEDUP_MAX_ENTRIES_PER_FILE, DEDUP_MONTHS_THRESHOLD, DEDUP_SEEN_LINKS_CAP
+    global DEDUP_MAX_FIFO_FILES, DEDUP_MAX_ENTRIES_PER_FILE, DEDUP_MONTHS_THRESHOLD, DEDUP_JOB_WINDOW_DAYS
+    global DEDUP_CROSS_PLATFORM_WINDOW_DAYS, DEDUP_SEEN_LINKS_CAP
     global HTTP_REQUEST_TIMEOUT, SUBPROCESS_SCRAPE_TIMEOUT
     global SITE_CONCURRENCY_LIMIT, SITE_SEMAPHORE_TIMEOUT
 
@@ -2534,6 +2580,10 @@ def configure_job_service(config: Any) -> None:
     DEDUP_MAX_FIFO_FILES = int(getattr(config, "dedup_max_fifo_files", DEDUP_MAX_FIFO_FILES))
     DEDUP_MAX_ENTRIES_PER_FILE = int(getattr(config, "dedup_max_entries_per_file", DEDUP_MAX_ENTRIES_PER_FILE))
     DEDUP_MONTHS_THRESHOLD = int(getattr(config, "dedup_months_threshold", DEDUP_MONTHS_THRESHOLD))
+    DEDUP_JOB_WINDOW_DAYS = int(getattr(config, "dedup_job_window_days", DEDUP_JOB_WINDOW_DAYS))
+    DEDUP_CROSS_PLATFORM_WINDOW_DAYS = int(
+        getattr(config, "dedup_cross_platform_window_days", DEDUP_CROSS_PLATFORM_WINDOW_DAYS)
+    )
     # Scaled down on small hosts: this set is held per watched channel, and the
     # send path builds a second canonicalized copy each cycle, so the configured
     # value is really "memory per channel". Down-only -- a bigger box gains
@@ -2744,9 +2794,9 @@ def semantic_similarity_score_max(texts: list[str], search_text: str) -> float:
 def _semantic_candidate_texts(job_data: dict[str, Any]) -> list[str] | None:
     """The texts an item is judged on; None when it carries nothing to judge.
 
-    Description first, because a title alone produces false positives; the
-    title split into its chunks otherwise, so a long delimited title is
-    matched on its best part rather than on the whole.
+    Includes title chunks (with company and location context) AND the description,
+    so that postings with detailed technical descriptions retain their title and location
+    signals during embedding and scoring.
     """
     listing_text = listing_text_for_semantic_match(job_data)
     if not listing_text:
@@ -2754,12 +2804,22 @@ def _semantic_candidate_texts(job_data: dict[str, Any]) -> list[str] | None:
     title_text = title_text_for_semantic_match(job_data)
     if SEMANTIC_MATCH_TARGET == "title" and title_text:
         return _title_chunk_texts(title_text)
+
+    texts: list[str] = []
+    if title_text:
+        texts.extend(_title_chunk_texts(title_text))
+
     description_text = normalize_description_text(
         job_data.get("description") or job_data.get("snippet") or job_data.get("summary") or job_data.get("job_description")
     )
     if description_text:
-        return [description_text]
-    return _title_chunk_texts(title_text or listing_text)
+        texts.append(description_text)
+        if title_text and title_text not in description_text:
+            texts.append(f"{title_text} | {description_text}")
+
+    if not texts and listing_text:
+        texts.append(listing_text)
+    return texts or None
 
 
 def matches_search_parameters_semantic(
@@ -2853,3 +2913,87 @@ def semantic_filter_items(
         if best >= bar:
             kept.append(item)
     return kept
+
+
+# ---------------------------------------------------------------------------
+# A job channel's filter chain
+# ---------------------------------------------------------------------------
+# The job watcher runs these on every scrape, and anything that wants to say
+# what a channel would post (the MCP server's pipeline dry run) runs the same
+# functions, so the two cannot drift apart.
+
+def _finite_float(value: Any, default: float) -> float:
+    try:
+        result = float(value)
+    except (TypeError, ValueError):
+        return default
+    return result if math.isfinite(result) else default
+
+
+def channel_prefilter(
+    items: list[dict[str, Any]], settings: dict[str, Any],
+) -> tuple[list[dict[str, Any]], dict[str, int]]:
+    """A channel's cheap filters in the watcher's order: role filters,
+    exclusion terms, then location. Returns the survivors and how many
+    each stage dropped, keyed "role", "exclusion" and "location"."""
+    role_filters = list(settings.get("role_filters") or [])
+    exclusion_terms = list(settings.get("exclusion_terms") or [])
+    target_loc = str(settings.get("location") or "")
+    dropped: dict[str, int] = {}
+
+    kept = [
+        item for item in items
+        if matches_role_filters(
+            str(item.get("title", "")),
+            role_filters,
+            description=str(item.get("description", "")),
+            employment_type=str(item.get("employment_type", "")),
+        )
+    ]
+    dropped["role"] = len(items) - len(kept)
+
+    before = len(kept)
+    kept = [item for item in kept if not matches_exclusion_terms(item, exclusion_terms)]
+    dropped["exclusion"] = before - len(kept)
+
+    before = len(kept)
+    if target_loc:
+        kept = [item for item in kept if matches_channel_location(str(item.get("location") or ""), target_loc)]
+    dropped["location"] = before - len(kept)
+    return kept, dropped
+
+
+def channel_semantic_thresholds(settings: dict[str, Any]) -> tuple[float, float]:
+    """(board threshold, ATS threshold). The ATS one falls back to the board one."""
+    from services.semantic.thresholds import DEFAULT_SEMANTIC_THRESHOLD
+
+    board = _finite_float(settings.get("semantic_threshold"), DEFAULT_SEMANTIC_THRESHOLD)
+    return board, _finite_float(settings.get("ats_semantic_threshold"), board)
+
+
+def channel_semantic_filter(items: list[dict[str, Any]], settings: dict[str, Any]) -> list[dict[str, Any]]:
+    """The semantic gate, holding ATS postings to the channel's ATS threshold.
+
+    Blocking (one model call) -- run it off the event loop."""
+    from services.ats_service import ATS_PLATFORMS
+
+    board, ats = channel_semantic_thresholds(settings)
+    ats_set = set(ATS_PLATFORMS)
+    return semantic_filter_items(
+        items,
+        str(settings.get("keywords") or ""),
+        str(settings.get("location") or ""),
+        list(settings.get("role_filters") or []),
+        threshold=lambda item: ats if ats_set.intersection(item.get("sites") or []) else board,
+    )
+
+
+def seen_link_keys(links: Any) -> set[str]:
+    """A channel's sent links as the keys item_link_key compares against."""
+    return {canonicalize_job_link(str(link)) or str(link) for link in links if str(link).strip()}
+
+
+def item_link_key(item: dict[str, Any]) -> str:
+    """The key an item's link is deduplicated under; '' when it has none."""
+    raw_link = str(item.get("link") or "").strip()
+    return canonicalize_job_link(raw_link) or raw_link

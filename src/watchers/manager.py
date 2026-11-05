@@ -4,18 +4,20 @@ import asyncio
 import contextlib
 import math
 import os
+import re
 import subprocess
 import sys
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Awaitable, Callable, TypeVar
+from typing import Any, Awaitable, Callable, Iterator, TypeVar
 
 _T = TypeVar("_T")
 
 import discord
 
 from config import AppConfig
+from services import ats_run_log
 from services import capacity
 from services import job_service, reddit_service
 from services import platform_support
@@ -24,15 +26,6 @@ from services.health import WatcherHealthTracker, compact_age
 from services.priority_scheduler import BACKGROUND, PriorityWorkScheduler
 from services import scheduler_labels
 from state.store import RuntimeStore
-from services.semantic.thresholds import DEFAULT_SEMANTIC_THRESHOLD
-
-
-def _safe_float(value: Any, default: float) -> float:
-    try:
-        result = float(value)
-        return result if math.isfinite(result) else default
-    except (TypeError, ValueError):
-        return default
 
 
 def _sync_geonames() -> bool:
@@ -120,6 +113,12 @@ ATS_VALIDATION_BUDGET_S = 900.0
 # crawl again and reaches further into the fleet; a new Common Crawl snapshot
 # appears roughly monthly, which is weeks of daily runs to work through one.
 ATS_HARVEST_BUDGET_S = 900.0
+
+# Hard ceiling on each daily maintenance child. The budgets above are the
+# scripts' own promises; this is what happens when one is broken (a network
+# read with no timeout, a git fetch waiting on a dead remote): the child is
+# killed rather than holding a scheduler worker for the rest of the process.
+MAINTENANCE_CHILD_GRACE_S = 600.0
 
 
 # Smallest per-platform budget the shrink below may hand out. Under this a
@@ -371,6 +370,9 @@ def dynamic_ats_platform_slots(
 
 
 _ATS_ROTATION_STATE = ".bot_state.ats_rotation.json"
+# The last four ATS cycle times (services.ats_run_log), so a restart keeps the
+# day's count.
+_ATS_RUNS_STATE = ".bot_state.ats_runs.json"
 
 # Platforms are scraped concurrently and share one state file, so the
 # read-modify-write has to be serialised or two platforms landing together lose
@@ -406,6 +408,9 @@ class WatcherManager:
         self.cheatsheet_ensurer: Callable[[int, str], Awaitable[None]] | None = None
         self._ats_scrape_task: asyncio.Task[Any] | None = None
         self._watchdog_task: asyncio.Task[Any] | None = None
+        # The loop keeps only weak references to tasks, so a fire-and-forget
+        # task with no other owner can be collected before it finishes.
+        self._detached_tasks: set[asyncio.Task[Any]] = set()
 
         self._active_send_cycles: int = 0
         self._send_idle_event: asyncio.Event = asyncio.Event()
@@ -480,10 +485,20 @@ class WatcherManager:
     def _schedule_cheatsheet_check(self, channel_id: int, sheet_kind: str) -> None:
         if self.cheatsheet_ensurer is None:
             return
-        asyncio.create_task(self.cheatsheet_ensurer(channel_id, sheet_kind))
+        task = asyncio.create_task(self.cheatsheet_ensurer(channel_id, sheet_kind))
+        self._detached_tasks.add(task)
+        task.add_done_callback(self._detached_tasks.discard)
 
     def dedup_months_threshold(self) -> int:
         return int(getattr(self.config, "dedup_months_threshold", job_service.DEDUP_MONTHS_THRESHOLD))
+
+    def dedup_job_window_days(self) -> int:
+        return int(getattr(self.config, "dedup_job_window_days", job_service.DEDUP_JOB_WINDOW_DAYS))
+
+    def dedup_cross_platform_window_days(self) -> int:
+        return int(getattr(
+            self.config, "dedup_cross_platform_window_days", job_service.DEDUP_CROSS_PLATFORM_WINDOW_DAYS
+        ))
 
     def _dedup_listing_file(self, channel_id: int, watcher_type: str) -> Path:
         """Canonical per-watcher listing key used to derive dedup storage namespace."""
@@ -601,11 +616,23 @@ class WatcherManager:
             content,
             listing_file,
             months_threshold=self.dedup_months_threshold(),
+            days_threshold=self.dedup_job_window_days() if watcher_type == "job" else None,
         ):
             return True
 
         return await self.should_skip_duplicate_message(channel_id, channel, content, watcher_type=watcher_type)
 
+
+    async def _is_cross_platform_duplicate(self, channel_id: int, cross_platform_key: str) -> bool:
+        """Repeats: Blocked check -- same "[Company] Title" sent off any platform
+        inside the cross-platform window (the job window unless configured)."""
+        listing_file = self._attached_listing_file(channel_id, "job")
+        return await asyncio.to_thread(
+            job_service.is_message_duplicate,
+            cross_platform_key,
+            listing_file,
+            days_threshold=self.dedup_cross_platform_window_days(),
+        )
 
     async def _record_dedup_after_send(self, channel_id: int, watcher_type: str, content: str) -> bool:
         """Persist watcher dedup record only after a successful message send.
@@ -628,20 +655,41 @@ class WatcherManager:
         return lock
 
 
-    async def send_watcher_message(self, channel_id: int, content: str, check_duplicate: bool = True, watcher_type: str = "job", dedup_key: str | None = None) -> bool:
+    async def send_watcher_message(
+        self,
+        channel_id: int,
+        content: str,
+        check_duplicate: bool = True,
+        watcher_type: str = "job",
+        dedup_key: str | None = None,
+        cross_platform_key: str | None = None,
+    ) -> bool:
+        """Send unless already sent; record the dedup rows only after the send.
+
+        dedup_key is held for the watcher's full window (45 days for jobs).
+        cross_platform_key, passed only by job channels with Repeats: Blocked,
+        is the platform-free "[Company] Title" line and is held for the
+        cross-platform window (45 days, same as the job window) on top of that.
+        """
         channel = self.client.get_channel(channel_id)
         if channel is None:
             return False
 
         text = content[:1900]
         key = (dedup_key or text)[:1900]
+        cross_key = cross_platform_key[:1900] if cross_platform_key else None
 
         async with self._channel_send_lock(channel_id, watcher_type):
-            if check_duplicate and await self._is_duplicate_message(channel_id, channel, key, watcher_type=watcher_type):
-                return False
+            if check_duplicate:
+                if await self._is_duplicate_message(channel_id, channel, key, watcher_type=watcher_type):
+                    return False
+                if cross_key and await self._is_cross_platform_duplicate(channel_id, cross_key):
+                    return False
 
             await channel.send(text)
             await self._record_dedup_after_send(channel_id, watcher_type, key)
+            if cross_key:
+                await self._record_dedup_after_send(channel_id, watcher_type, cross_key)
             self.remember_message(channel_id, key, watcher_type=watcher_type)
             return True
 
@@ -691,9 +739,9 @@ class WatcherManager:
     @staticmethod
     def format_job_watcher_message(item: dict[str, Any]) -> str:
         site_label = str(item.get("site_label") or "Unknown site")
+        # shape_job_item already ended the title with its location; reading
+        # the location again here printed it twice: "(Philippines) (Philippines)".
         title = str(item.get("title") or "(job)").strip()
-        from services.location_norm import standardize_title_location
-        title = standardize_title_location(title, item.get("location"))
         if len(title) > 220:
             title = f"{title[:217].rstrip()}..."
 
@@ -703,9 +751,14 @@ class WatcherManager:
         if link:
             lines.append(link)
 
+        # Only a link that goes somewhere the posting's does not. Lever's is the
+        # posting's own URL plus "/apply" -- the same page's form, said twice.
         apply_link = str(item.get("apply_link") or "").strip()
         if apply_link:
-            lines.append(f"Apply: {apply_link}")
+            from services.job_service import canonicalize_job_link
+            posting = (canonicalize_job_link(link) or link).rstrip("/")
+            if not posting or not (canonicalize_job_link(apply_link) or apply_link).startswith(posting):
+                lines.append(f"Apply: {apply_link}")
 
         contact_emails = [str(value).strip() for value in item.get("contact_emails", []) if str(value).strip()]
         contact_emails = list(dict.fromkeys(contact_emails))
@@ -718,6 +771,57 @@ class WatcherManager:
             lines.append(f"Phone: {', '.join(contact_phones[:2])}")
 
         return "\n".join(lines).strip()
+
+    @classmethod
+    def job_dedup_keys(
+        cls, item: dict[str, Any], formatted_msg: str, allow_repeats: bool = False
+    ) -> tuple[str, str | None]:
+        """(platform key, cross-platform key or None) for one job message.
+
+        The platform key is the message itself ("[Platform/Company] Title"),
+        held for the full job window whatever the Repeats toggle says. With
+        Repeats: Blocked there is also the "[Company] Title" key, held for the
+        cross-platform window (45 days by default). None when the toggle is Allowed or when
+        the message carries no company to key on.
+        """
+        if allow_repeats:
+            return formatted_msg, None
+        cross = cls.format_job_dedup_key(item, formatted_msg, allow_repeats=False)
+        if job_service.dedup_line_from_message(cross) == job_service.dedup_line_from_message(formatted_msg):
+            return formatted_msg, None
+        return formatted_msg, cross
+
+    @staticmethod
+    def format_job_dedup_key(item: dict[str, Any], formatted_msg: str, allow_repeats: bool = False) -> str:
+        """Derive the dedup key for a job message.
+
+        When allow_repeats is False (the default), normalizes the "[Platform/Company]"
+        prefix to "[Company]" so the same job reposted by the same employer on different
+        platforms generates an identical key and is deduplicated.
+        When allow_repeats is True, keeps the platform in the prefix so repeated postings
+        across different platforms are allowed and sent.
+        """
+        if allow_repeats:
+            return formatted_msg
+
+        lines = formatted_msg.strip().split("\n")
+        if not lines:
+            return formatted_msg
+        first_line = lines[0].strip()
+        m = re.match(r"^\[[^/\]]+/([^\]]+)\]\s*(.*)$", first_line)
+        if m:
+            raw_comp = m.group(1).strip()
+            norm_comp = job_service.normalize_company_name(raw_comp) or raw_comp
+            normalized_first_line = f"[{norm_comp}] {m.group(2).strip()}"
+            return "\n".join([normalized_first_line] + lines[1:])
+        company = str(item.get("company") or "").strip()
+        if company:
+            norm_comp = job_service.normalize_company_name(company) or company
+            m_site = re.match(r"^\[[^\]]+\]\s*(.*)$", first_line)
+            title_rest = m_site.group(1).strip() if m_site else first_line
+            normalized_first_line = f"[{norm_comp}] {title_rest}"
+            return "\n".join([normalized_first_line] + lines[1:])
+        return formatted_msg
 
     @staticmethod
     def format_reddit_watcher_message(item: dict[str, Any], max_len: int = 1850) -> str:
@@ -781,6 +885,19 @@ class WatcherManager:
         task.add_done_callback(lambda completed: self._finalize_channel_task(task_map, channel_id, process_name, completed))
         return task
 
+    async def _archive_sent_jobs(self, channel_id: int, sent_items: list[dict[str, Any]]) -> None:
+        try:
+            from datetime import date as _date
+            from services.jba.merge_data import log_jobs
+            today = _date.today().isoformat()
+            for item in sent_items:
+                if not item.get("date_posted"):
+                    item["date_posted"] = today
+            await asyncio.to_thread(log_jobs, sent_items)
+        except Exception as exc:
+            # The jobs were posted; only the archive copy is lost.
+            print(f"[watcher] archive log failed for channel {channel_id}: {exc}")
+
     async def _run_job_watcher(self, channel_id: int) -> None:
         while self.store.get_job_settings(channel_id)["enabled"]:
             if not await self._channel_exists(channel_id):
@@ -788,6 +905,7 @@ class WatcherManager:
                 self._purge_deleted_job_channel(channel_id)
                 return
             settings = self.store.get_job_settings(channel_id)
+            allow_repeats = job_service.repeats_allowed(settings)
             _scrape_start = self.health.begin_scrape()
             try:
                 items = await self._tracked_to_thread(
@@ -801,17 +919,11 @@ class WatcherManager:
                     int(settings.get("radius_miles", 25)),
                     str(settings.get("country_indeed") or "AUTO"),
                     f"channel:{channel_id}",
-                    bool(settings.get("allow_north_america", False)),
+                    allow_repeats=allow_repeats,
                     label=scheduler_labels.job_scrape_label(channel_id),
                 )
                 raw_count = len(items)
-                role_filters = list(settings.get("role_filters", []))
-                exclusion_terms = list(settings.get("exclusion_terms", []))
-                items = [item for item in items if job_service.matches_role_filters(str(item.get("title", "")), role_filters)]
-                items = [item for item in items if not job_service.matches_exclusion_terms(item, exclusion_terms)]
-                _ats_set = set(_ATS_PLATFORMS)
-                _sem_th = _safe_float(settings.get("semantic_threshold"), DEFAULT_SEMANTIC_THRESHOLD)
-                _ats_th = _safe_float(settings.get("ats_semantic_threshold"), _sem_th)
+                items, _ = job_service.channel_prefilter(items, settings)
 
                 # Already-sent links leave before the model sees them, not
                 # after. A channel with a 24h window re-scrapes the same
@@ -819,43 +931,27 @@ class WatcherManager:
                 # them was re-embedded each time only to be dropped by the
                 # link check below. The model now only ever sees what is new.
                 seen = self.store.channel_job_seen.setdefault(channel_id, set())
-                batch_seen_links = {
-                    job_service.canonicalize_job_link(str(link)) or str(link)
-                    for link in seen
-                    if str(link).strip()
-                }
+                batch_seen_links = job_service.seen_link_keys(seen)
 
                 def _unseen(item: dict[str, Any]) -> bool:
-                    raw_link = str(item.get("link") or "").strip()
-                    canonical = job_service.canonicalize_job_link(raw_link) or raw_link
-                    return bool(canonical) and canonical not in batch_seen_links
+                    key = job_service.item_link_key(item)
+                    return bool(key) and key not in batch_seen_links
 
                 items = [item for item in items if _unseen(item)]
 
-                def _semantic_filter(candidates: list[dict[str, Any]]) -> list[dict[str, Any]]:
-                    # SentenceTransformer inference is CPU-bound and, on first call, loads
-                    # a model from disk -- run off the event loop so it can't freeze Discord
-                    # gateway/interaction handling (this previously ran inline in the
-                    # coroutine and stalled the whole bot for tens of seconds per scrape).
-                    # One model call for the whole batch; see semantic_filter_items.
-                    return job_service.semantic_filter_items(
-                        candidates,
-                        str(settings.get("keywords") or ""),
-                        str(settings.get("location") or ""),
-                        role_filters,
-                        threshold=lambda item: (
-                            _ats_th if _ats_set.intersection(item.get("sites") or []) else _sem_th
-                        ),
-                    )
-
+                # SentenceTransformer inference is CPU-bound and, on first call, loads
+                # a model from disk -- run off the event loop so it can't freeze Discord
+                # gateway/interaction handling (this previously ran inline in the
+                # coroutine and stalled the whole bot for tens of seconds per scrape).
+                # One model call for the whole batch; see semantic_filter_items.
                 items = await self._tracked_to_thread(
-                    _semantic_filter, items, label=scheduler_labels.semantic_filter_label(channel_id)
+                    job_service.channel_semantic_filter, items, settings,
+                    label=scheduler_labels.semantic_filter_label(channel_id),
                 )
                 filtered_count = len(items)
                 fresh: list[dict[str, Any]] = []
                 for item in reversed(items):
-                    raw_link = str(item.get("link") or "").strip()
-                    canonical_link = job_service.canonicalize_job_link(raw_link) or raw_link
+                    canonical_link = job_service.item_link_key(item)
                     if not canonical_link or canonical_link in batch_seen_links:
                         continue
                     batch_seen_links.add(canonical_link)
@@ -868,32 +964,34 @@ class WatcherManager:
                 try:
                     for item in fresh:
                         formatted_msg = self.format_job_watcher_message(item)
-                        sent = await self.send_watcher_message(channel_id, formatted_msg, check_duplicate=True)
+                        dedup_key, cross_key = self.job_dedup_keys(item, formatted_msg, allow_repeats=allow_repeats)
+                        sent = await self.send_watcher_message(
+                            channel_id,
+                            formatted_msg,
+                            check_duplicate=True,
+                            dedup_key=dedup_key,
+                            cross_platform_key=cross_key,
+                        )
                         if sent:
                             sent_count += 1
                             seen.add(str(item.get("link") or "").strip())
-                            self.store.save()
                             sent_items.append(item)
                     cap = job_service.DEDUP_SEEN_LINKS_CAP
                     if len(seen) > cap:
                         excess = len(seen) - cap
                         for _ in range(excess):
                             seen.pop()
-                        self.store.save()
                 finally:
+                    # Once per cycle, not once per sent job: a save rewrites the
+                    # whole state file (over 1 MB) on the event loop. A crash
+                    # mid-cycle still has the channel history check that
+                    # send_watcher_message runs before every post.
+                    if sent_count:
+                        self.store.save()
                     self._exit_send_cycle()
 
                 if sent_items:
-                    try:
-                        from datetime import date as _date
-                        from services.jba.merge_data import log_jobs
-                        today = _date.today().isoformat()
-                        for _item in sent_items:
-                            if not _item.get("date_posted"):
-                                _item["date_posted"] = today
-                        log_jobs(sent_items)
-                    except Exception:
-                        pass
+                    await self._archive_sent_jobs(channel_id, sent_items)
 
                 self.health.record_scrape_success(
                     channel_id, _scrape_start, raw_count, filtered_count, sent_count
@@ -966,8 +1064,7 @@ class WatcherManager:
         starved by the first.
 
         Derived from the settings that already exist rather than a new one:
-        `location` names the region and `allow_north_america` widens it to the
-        US, which are the same two inputs the region gate itself reads.
+        `location` names the target region directly.
         """
         from services.jba import geo_priority
 
@@ -978,8 +1075,6 @@ class WatcherManager:
             code = geo_priority.country_of(str(settings.get("location") or ""))
             if code and code not in wanted:
                 wanted.append(code)
-            if settings.get("allow_north_america") and "US" not in wanted:
-                wanted.append("US")
         return wanted
 
     def _ordered_slugs(self, platform: str) -> list[str] | None:
@@ -1038,6 +1133,10 @@ class WatcherManager:
     def _ats_rotation_state_path(self) -> Path:
         base = getattr(getattr(self, "config", None), "base_dir", None)
         return Path(base or ".") / _ATS_ROTATION_STATE
+
+    def _ats_runs_state_path(self) -> Path:
+        base = getattr(getattr(self, "config", None), "base_dir", None)
+        return Path(base or ".") / _ATS_RUNS_STATE
 
     def _fanout_cap(self, platform: str, fleet_size: int, head_size: int) -> int:
         """ats_fanout_cap for this platform, from what its last fan-out reached.
@@ -1273,6 +1372,7 @@ class WatcherManager:
                     [sys.executable, str(script)],
                     cwd=str(self.config.base_dir),
                     capture_output=True, text=True,
+                    timeout=MAINTENANCE_CHILD_GRACE_S,
                     **platform_support.no_window_kwargs(),
                 ).returncode
 
@@ -1344,6 +1444,7 @@ class WatcherManager:
                     cwd=str(self.config.base_dir),
                     **platform_support.no_window_kwargs(),
                     capture_output=True, text=True,
+                    timeout=ATS_HARVEST_BUDGET_S + MAINTENANCE_CHILD_GRACE_S,
                 )
                 return proc.returncode, (proc.stdout or "").strip()
 
@@ -1405,6 +1506,7 @@ class WatcherManager:
                      "--total-budget-seconds", str(ATS_VALIDATION_BUDGET_S)],
                     cwd=str(self.config.base_dir),
                     capture_output=True, text=True,
+                    timeout=ATS_VALIDATION_BUDGET_S + MAINTENANCE_CHILD_GRACE_S,
                     **platform_support.no_window_kwargs(),
                 )
                 return proc.returncode, (proc.stdout or "").strip()
@@ -1453,6 +1555,7 @@ class WatcherManager:
                     [sys.executable, str(script), "--days", "7"],
                     cwd=str(self.config.base_dir),
                     capture_output=True, text=True,
+                    timeout=MAINTENANCE_CHILD_GRACE_S,
                     **platform_support.no_window_kwargs(),
                 )
                 return proc.returncode, (proc.stdout or "").strip()
@@ -1511,13 +1614,18 @@ class WatcherManager:
 
     async def _run_ats_scrape_loop(self) -> None:
         ATS_PLATFORMS, BAMBOOHR, scrape_ats_platform = _ATS_PLATFORMS, _BAMBOOHR, _scrape_ats_platform
+        from services.jba.db_release import publish_daily as publish_db_release_daily
         from services.jba.merge_data import commit_archives_daily, log_jobs
 
-        ATS_SCRAPES_PER_DAY = 4
+        ATS_SCRAPES_PER_DAY = ats_run_log.KEEP
         ATS_SCRAPE_INTERVAL = 86400 // ATS_SCRAPES_PER_DAY  # 6 hours
+        # Read from disk, not started at zero: a restart used to forget the
+        # day's cycles and run up to four more, the first one immediately.
+        runs_path = self._ats_runs_state_path()
+        runs = ats_run_log.load(runs_path)
         scrapes_today: int = 0
         current_date: str | None = None
-        last_scrape_ts: float = 0.0
+        last_scrape_ts: float = runs[-1] if runs else 0.0
         self.health.set_ats_task_alive(True)
 
         while True:
@@ -1525,7 +1633,8 @@ class WatcherManager:
             if today != current_date:
                 rolled_over = self._is_new_utc_day(today, current_date)
                 current_date = today
-                scrapes_today = 0
+                scrapes_today = ats_run_log.count_on_day(runs, today)
+                self.health.restore_ats_runs(scrapes_today, last_scrape_ts, ATS_SCRAPES_PER_DAY)
                 if rolled_over:
                     await self._refresh_company_lists()
                     # Second, because the sync only collects what other people
@@ -1573,13 +1682,20 @@ class WatcherManager:
                 disabled=[p for p in ATS_PLATFORMS if p not in platforms],
             )
 
-            def _scrape_one(platform: str) -> list[dict[str, Any]]:
+            def _scrape_one(platform: str) -> int:
+                # The count, not the rows. _scrape_one_platform has already
+                # written them to the archive, and the cycle only ever counted
+                # them -- but returned, each platform's list stayed pinned by
+                # its finished task until the slowest platform ended the
+                # gather. Measured in the live bot: 347,855 rows carrying 1.6
+                # billion characters of descriptions (workday alone 104k), the
+                # bulk of its 7GB, held for no reader.
                 return self._scrape_one_platform(platform)
 
             self._ats_cycle_platform_count = len(platforms)
             cycle_started_ts = datetime.now(timezone.utc).timestamp()
             try:
-                async def _scrape_one_bounded(platform: str) -> list[dict[str, Any]]:
+                async def _scrape_one_bounded(platform: str) -> int:
                     try:
                         # The same shrink the cycle bound is derived from. Taking
                         # the configured value here instead would let a platform
@@ -1626,7 +1742,7 @@ class WatcherManager:
                                 platform, 0, error=exception_text(exc),
                                 submitted=fan["submitted"], completed=fan["completed"],
                             )
-                        return []
+                        return 0
 
                 # Each platform is its own scheduler submission (BACKGROUND tier,
                 # labeled per-platform) rather than a nested ThreadPoolExecutor --
@@ -1636,20 +1752,21 @@ class WatcherManager:
                 # commands rely on during this up-to-30-minute cycle. This also
                 # gives each platform its own measured cost instead of one
                 # blended "ats_scrape" bucket.
-                per_platform_results = await self._gather_ats_platforms(
+                per_platform_counts = await self._gather_ats_platforms(
                     platforms, _scrape_one_bounded
                 )
                 # After the gather, not before: each platform resets its own
                 # breaker as its fan-out starts, so only once every platform
                 # has finished does this describe the cycle that just ran.
                 health_tracker.set_ats_refusing(self._ats_refusing())
-                all_results = [item for chunk in per_platform_results for item in chunk]
+                scraped_total = sum(per_platform_counts)
 
-                if all_results:
-                    print(f"[ats-scrape] Logged {len(all_results)} jobs across {len(platforms)} platforms")
+                if scraped_total:
+                    print(f"[ats-scrape] Logged {scraped_total} jobs across {len(platforms)} platforms")
                 scrapes_today += 1
                 last_scrape_ts = datetime.now(timezone.utc).timestamp()
-                self.health.record_ats_scrape_complete(len(all_results), scrapes_today, ATS_SCRAPES_PER_DAY)
+                runs = ats_run_log.record(runs_path, last_scrape_ts)
+                self.health.record_ats_scrape_complete(scraped_total, scrapes_today, ATS_SCRAPES_PER_DAY)
                 print(f"[ats-scrape] Scrape {scrapes_today}/{ATS_SCRAPES_PER_DAY} complete for {today}")
 
                 # Publish whatever archive zips have landed since yesterday.
@@ -1660,6 +1777,13 @@ class WatcherManager:
                 # network push, so it goes to a thread rather than the loop.
                 await self._tracked_to_thread(
                     commit_archives_daily, label=scheduler_labels.ATS_SCRAPE
+                )
+
+                # And a dated GitHub release of jobs.db itself, which holds the
+                # current archive week and is otherwise only on this host. Once
+                # a UTC day; off unless JBA_DB_RELEASE is set.
+                await self._tracked_to_thread(
+                    publish_db_release_daily, label=scheduler_labels.ATS_SCRAPE
                 )
 
                 # Pick up republished GeoNames data. Checked every scrape
@@ -1685,6 +1809,7 @@ class WatcherManager:
                 if last_scrape_ts < cycle_started_ts:
                     scrapes_today += 1
                     last_scrape_ts = datetime.now(timezone.utc).timestamp()
+                    runs = ats_run_log.record(runs_path, last_scrape_ts)
                 # Told to health as well, so `.health` shows a cycle that
                 # errored instead of a day that quietly has fewer scrapes.
                 self.health.record_ats_cycle_error(
@@ -1724,18 +1849,35 @@ class WatcherManager:
         )
         return max(60, effective - int(margin))
 
-    def _scrape_one_platform(self, platform: str) -> list[dict[str, Any]]:
-        """Scrape one platform and record what it managed to reach.
+    def _scrape_one_platform(self, platform: str) -> int:
+        """Scrape one platform, write its postings, and return how many it scraped.
 
         A method rather than a closure in the cycle loop so that the arguments
         it passes are reachable by a test. They were not, and a mutant that
         simply dropped max_seconds -- reverting the whole fan-out bound --
         survived the suite untouched.
+
+        Postings are written in chunks as the fan-out produces them (on_rows)
+        rather than all at the end: holding every company's rows until the
+        last one answered kept 215k postings in memory across the platforms
+        running at once.
         """
         from services.jba.merge_data import log_jobs
 
+        written = {"scraped": 0, "new": 0, "failed": False}
+
+        def _log(rows: list[dict[str, Any]]) -> None:
+            written["scraped"] += len(rows)
+            try:
+                written["new"] += log_jobs(rows)
+            except Exception as log_exc:
+                print(f"[ats-scrape] {platform}: error logging jobs to DB ({log_exc})")
+                # Later chunks are still written; only the validator commit
+                # below is withheld. See the comment there.
+                written["failed"] = True
+
         try:
-            result = _scrape_ats_platform(
+            leftover = _scrape_ats_platform(
                 platform=platform,
                 keywords="",
                 location="",
@@ -1752,19 +1894,22 @@ class WatcherManager:
                 # and without this it did not -- the fan-out's own budget ran
                 # to hours while its caller allowed ten minutes.
                 max_seconds=self._ats_fanout_budget_seconds(),
+                on_rows=_log,
             )
+            if leftover:
+                # A scrape that returned its rows instead of streaming them.
+                _log(leftover)
+                del leftover
             from services import ats_etags
 
-            try:
-                new_count = log_jobs(result) if result else 0
-            except Exception as log_exc:
-                print(f"[ats-scrape] {platform}: error logging jobs to DB ({log_exc})")
-                new_count = 0
-                # The archive write failed, so nothing this fan-out fetched is
-                # stored. Simply not committing is the discard: the buffer lives
-                # only in memory until ats_etags.reset clears it at the start of
-                # the next fan-out, which then asks for those boards in full --
-                # the only way the rows lost here come back.
+            scraped, new_count = written["scraped"], written["new"]
+            if written["failed"]:
+                # Some chunk's archive write failed, so part of what this
+                # fan-out fetched is not stored. Simply not committing is the
+                # discard: the buffer lives only in memory until
+                # ats_etags.reset clears it at the start of the next fan-out,
+                # which then asks for those boards in full -- the only way the
+                # rows lost here come back.
                 pass
             else:
                 # AFTER the write, never before it. A cached validator makes the
@@ -1777,18 +1922,18 @@ class WatcherManager:
             unchanged = ats_etags.unchanged_count(platform)
             fan = self._ats_last_fanout(platform)
             self._remember_fanout(platform, fan)
-            if result or unchanged:
+            if scraped or unchanged:
                 skipped = f", {unchanged:,} unchanged (304)" if unchanged else ""
                 print(
-                    f"[ats-scrape] {platform}: {len(result):,} scraped, "
+                    f"[ats-scrape] {platform}: {scraped:,} scraped, "
                     f"{new_count:,} new to DB{skipped}, "
                     f"{fan['completed']:,}/{fan['submitted']:,} companies reached"
                 )
             self.health.record_ats_platform_result(
-                platform, len(result), new_count=new_count,
+                platform, scraped, new_count=new_count,
                 submitted=fan["submitted"], completed=fan["completed"],
             )
-            return result
+            return scraped
         except Exception as exc:
             # Coverage is recorded on the error path too: a cycle that raised
             # after reaching 9,000 of 10,000 companies is a different failure
@@ -1796,17 +1941,19 @@ class WatcherManager:
             fan = self._ats_last_fanout(platform)
             self._remember_fanout(platform, fan)
             print(f"[ats-scrape] {platform} error: {exception_text(exc)}")
+            # Chunks written before the error are in the archive; count them.
             self.health.record_ats_platform_result(
-                platform, 0, error=exception_text(exc),
+                platform, written["scraped"], new_count=written["new"],
+                error=exception_text(exc),
                 submitted=fan["submitted"], completed=fan["completed"],
             )
-            return []
+            return written["scraped"]
 
     async def _gather_ats_platforms(
         self,
         platforms: list[str],
-        scrape_one: Callable[[str], Awaitable[list[dict[str, Any]]]],
-    ) -> list[list[dict[str, Any]]]:
+        scrape_one: Callable[[str], Awaitable[_T]],
+    ) -> list[_T]:
         """Run every platform, with worker slots dynamically recalculated from scheduler demand.
 
         Bounded dynamically rather than one static split: when the bot has no other competing
@@ -1816,7 +1963,7 @@ class WatcherManager:
         active_ats = 0
         cond = asyncio.Condition()
 
-        async def _gated(platform: str) -> list[dict[str, Any]]:
+        async def _gated(platform: str) -> _T:
             nonlocal active_ats
             async with cond:
                 while True:
@@ -1859,6 +2006,11 @@ class WatcherManager:
         while True:
             await asyncio.sleep(interval_seconds)
             try:
+                # Settings changed outside the bot (the MCP server writes the
+                # same state file) take effect here: a newly enabled watcher is
+                # started below, a disabled one stops on its next iteration.
+                if self.store.refresh_if_changed():
+                    print("[watchdog] Picked up an outside edit to the runtime state.")
                 for channel_id, settings in list(self.store.channel_job_settings.items()):
                     if not settings.get("enabled"):
                         continue
@@ -1942,8 +2094,10 @@ class WatcherManager:
         # receive side can say whether that is a socket with nothing on it or
         # a socket whose one missing frame happens to be the ack.
         try:
-            from services import gateway_watch
+            from services import gateway_watch, perf_flags
 
+            if perf_flags.enabled("HEARTBEAT_STAMP"):
+                gateway_watch.stamp_heartbeat_sends()
             gateway_watch.start(self.client)
         except Exception as exc:
             print(f"[watchdog] gateway watch unavailable ({exc})")

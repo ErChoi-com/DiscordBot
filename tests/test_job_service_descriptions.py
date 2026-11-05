@@ -35,7 +35,7 @@ def test_scrape_job_descriptions_from_all_sites_normalizes_output(monkeypatch) -
         radius_miles=25,
         country_indeed="USA",
         source_url=None,
-        allow_north_america=False,
+        **kwargs,
     ):
         site = site_names[0]
         calls.append(site)
@@ -79,50 +79,6 @@ def test_scrape_job_descriptions_from_all_sites_normalizes_output(monkeypatch) -
     linkedin_row = next(row for row in rows if row["site"] == "linkedin")
     assert linkedin_row["apply_link"] == "https://company.example/apply/123"
     assert "Maintain backend services." in linkedin_row["description"]
-
-
-class _FakeResp:
-    def __init__(self, status=200, body=""):
-        self.status_code = status
-        self.text = body
-
-
-class _FakeSession:
-    def __init__(self, body: str):
-        self._body = body
-
-    def get(self, url, timeout=15):
-        return _FakeResp(200, self._body)
-
-
-def test_glassdoor_location_from_detail_page_includes_province_and_country() -> None:
-    body = '{"addressLocality":"Lively","addressRegion":"ON","addressCountry":"CA"}'
-
-    location = job_service.glassdoor_location_from_detail_page(
-        _FakeSession(body), "https://www.glassdoor.com/job-listing/123", "Lively"
-    )
-
-    assert location == "Lively, Ontario, Canada"
-
-
-def test_glassdoor_location_from_detail_page_unescapes_nested_json() -> None:
-    body = '{\\"addressLocality\\":\\"Lively\\",\\"addressRegion\\":\\"ON\\",\\"addressCountry\\":\\"CA\\"}'
-
-    location = job_service.glassdoor_location_from_detail_page(
-        _FakeSession(body), "https://www.glassdoor.com/job-listing/123", "Lively"
-    )
-
-    assert location == "Lively, Ontario, Canada"
-
-
-def test_glassdoor_location_from_detail_page_falls_back_when_no_match() -> None:
-    location = job_service.glassdoor_location_from_detail_page(
-        _FakeSession("<html>no structured data here</html>"),
-        "https://www.glassdoor.com/job-listing/123",
-        "Lively",
-    )
-
-    assert location == "Lively"
 
 
 def test_shape_job_item_never_repeats_the_company_inside_the_location_parens():

@@ -21,7 +21,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from services import job_service
+from services import job_service, ziprecruiter_page
 from services.job_service import (
     ZIPRECRUITER_IMPERSONATIONS,
     parse_ziprecruiter_search_html,
@@ -81,20 +81,112 @@ def test_recovers_exact_post_timestamps_matched_to_the_right_job(search_html):
     }
 
 
-def test_card_count_mismatch_drops_enrichment_instead_of_misattributing(search_html):
-    """Positional enrichment is only valid 1:1. If a card goes missing the
-    rows must lose the company, never inherit the wrong one."""
+def _drop_first_card(html: str) -> str:
     marker = '<div class="job_result_two_pane_v2'
-    head, _, tail = search_html.partition(marker)
-    # Drop the first card, leaving 2 cards against 3 ItemList entries.
+    head, _, tail = html.partition(marker)
     _, _, rest = tail.partition(marker)
-    damaged = head + marker + rest
+    return head + marker + rest
 
-    rows = parse_ziprecruiter_search_html(damaged, "Toronto, ON")
+
+def test_card_count_mismatch_never_misattributes(search_html):
+    """Positional card enrichment is only valid 1:1. With a card missing, each
+    row must still carry its own employer -- from the jid-keyed metadata --
+    never a neighbouring card's."""
+    rows = parse_ziprecruiter_search_html(_drop_first_card(search_html), "Toronto, ON")
     assert len(rows) == 3, "postings still come from ld+json"
-    assert [r["company"] for r in rows] == ["", "", ""]
+    assert [r["company"] for r in rows] == [
+        "Martinrea International Inc.", "Mercor", "Curinos Inc",
+    ]
+    assert [r["location"] for r in rows] == ["Woodbridge, ON", "Toronto, ON", "Toronto, ON"]
+
+
+def test_without_cards_or_metadata_the_url_names_the_employer(search_html):
+    """Last resort: the employer slug in each posting's own URL. Still the
+    row's own company, so the post keeps its "ZipRecruiter/Company" label."""
+    damaged = _drop_first_card(search_html)
+    damaged = re.sub(r'<script id="job-metadata">.*?</script>', "", damaged, flags=re.S)
+    rows = parse_ziprecruiter_search_html(damaged, "Toronto, ON")
+    assert [r["company"] for r in rows] == [
+        "Martinrea International Inc.", "Mercor", "Curinos Inc",
+    ]
     # Falls back to the requested location rather than a neighbouring card's.
     assert [r["location"] for r in rows] == ["Toronto, ON"] * 3
+
+
+def test_an_obfuscated_url_slug_is_not_used_as_a_name():
+    """ZipRecruiter writes some employers as a tenant code ("L3HHCM20" for
+    L3Harris). Shown as the company it would read as noise, so it is left out."""
+    assert ziprecruiter_page.slug_company(
+        "https://www.ziprecruiter.com/c/L3HHCM20/Job/Intern/-in-Ottawa,ON?jid=35d5161894741d98"
+    ) == ""
+    assert ziprecruiter_page.slug_company(
+        "https://www.ziprecruiter.com/c/La-Rose-Italian-Bakery-&-Delicatessen/Job/Cake-Decorator/-in-Milton,ON?jid=c5"
+    ) == "La Rose Italian Bakery & Delicatessen"
+
+
+# --- the 2026-10 redesign ------------------------------------------------------
+#
+# Captured live 2026-10-19. The redesign dropped the job-card-company/location
+# test ids the card reader looks for, so 64 of 70 ZipRecruiter posts that week
+# went out as a bare "[ZipRecruiter] Title" while every other source read
+# "[Site/Company] Title". It also moved each job's metadata to AFTER its seat id
+# and turned the post time into a protobuf Timestamp, which left every row
+# date-only. These pin all three to the real page.
+
+REDESIGN_FIXTURE = Path(__file__).parent / "fixtures" / "ziprecruiter_search_2026_10.html"
+
+
+@pytest.fixture(scope="module")
+def redesign_html() -> str:
+    return REDESIGN_FIXTURE.read_text(encoding="utf-8")
+
+
+def _jid(url: str) -> str:
+    return re.search(r"jid=([0-9a-f]+)", url).group(1)
+
+
+def test_redesigned_page_carries_each_jobs_own_company_and_place(redesign_html):
+    rows = parse_ziprecruiter_search_html(redesign_html, "Ontario, Canada")
+    assert {_jid(r["job_url"]): (r["company"], r["location"]) for r in rows} == {
+        "1430088154f20cdc": ("Clutch Technologies Inc.", "Mississauga, ON"),
+        "ebedfb017119efd6": ("Investment Management", "Toronto, ON"),
+        "33bb3ae1f983401b": ("Honeywell", "Markham, ON"),
+        "55504b7589695cda": ("Kensington", "Toronto, ON"),
+        "9db24c45e40b355d": ("Interac Corp.", "Toronto, ON"),
+        "bc12016935330737": ("Nvidia", "Toronto, ON"),
+        "83cda04a23bf6a5b": ("Cibc", "Toronto, ON"),
+    }
+
+
+def test_redesigned_page_never_hands_a_job_its_neighbours_company(redesign_html):
+    """Reading the metadata on the wrong side of the seat id gives job N the
+    company of job N-1 and still looks plausible. The employer slug in the
+    posting's own URL is the independent check."""
+    for row in parse_ziprecruiter_search_html(redesign_html, "Toronto, ON"):
+        slug = re.search(r"/c/([^/]+)/Job/", row["job_url"]).group(1)
+        assert re.sub(r"[^a-z0-9]", "", row["company"].lower()) == re.sub(
+            r"[^a-z0-9]", "", slug.lower()
+        ), row["job_url"]
+
+
+def test_redesigned_page_keeps_the_exact_post_time(redesign_html):
+    """A protobuf {seconds: ...} stamp, not an ISO string. Lost, the row is
+    date-only and the exact hours_old trim cannot run on it."""
+    rows = parse_ziprecruiter_search_html(redesign_html, "Toronto, ON")
+    by_jid = {_jid(r["job_url"]): r.get("date_posted") for r in rows}
+    assert by_jid["bc12016935330737"] == "2026-10-19T22:37:00Z"
+    assert by_jid["1430088154f20cdc"] == "2026-10-19T19:17:57Z"
+    assert all(stamp and "T" in stamp for stamp in by_jid.values())
+
+
+def test_redesigned_rows_post_in_the_same_format_as_every_source(redesign_html):
+    """The point of all of it: the Discord post reads "[ZipRecruiter/Nvidia]",
+    the same "[Site/Company]" shape LinkedIn, Indeed and the ATS boards use."""
+    rows = parse_ziprecruiter_search_html(redesign_html, "Toronto, ON")
+    nvidia = next(r for r in rows if _jid(r["job_url"]) == "bc12016935330737")
+    item = job_service.shape_job_item(nvidia, "https://www.ziprecruiter.com/jobs-search")
+    assert item["site_label"] == "ZipRecruiter/Nvidia"
+    assert item["title"].startswith("ASIC Verification Intern - Summer 2027 (Toronto")
 
 
 def test_returns_empty_without_ld_json():

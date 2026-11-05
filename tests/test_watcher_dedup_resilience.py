@@ -402,13 +402,23 @@ def test_dedup_overlap_matrix_by_namespace(
     assert job_service.check_and_record_message(message, listing_b, months_threshold=2) is expected_cross_duplicate
 
 
-def test_site_prefix_is_ignored_in_title_signature(tmp_path: Path) -> None:
+def test_platform_and_company_are_part_of_the_signature(tmp_path: Path) -> None:
+    # Real 30-day archive collisions: same title and city, different employer
+    # or different platform. Each is its own posting.
     listing_file = tmp_path / ".message_listing_321_job.json"
-    message_a = "[Indeed] Same Role Title\nhttps://example.invalid/1"
-    message_b = "[LinkedIn] Same Role Title\nhttps://example.invalid/2"
+    first = "[LinkedIn/Birdseye Security Solutions] Software Development Intern (Part-Time) (Mississauga, Ontario, Canada)\nhttps://www.linkedin.com/jobs/view/4470186897"
+    for message in (
+        "[BambooHR/Birdseyeaccount] Software Development Intern (Part-Time) (Mississauga, Ontario, Canada)\nhttps://birdseyeaccount.bamboohr.com/careers/286",
+        "[LinkedIn/EY] Intern (Columbus, Ohio, United States)\nhttps://example.invalid/ey",
+        "[LinkedIn/Unisys] Intern (Columbus, Ohio, United States)\nhttps://example.invalid/unisys",
+    ):
+        assert job_service.check_and_record_message(message, listing_file, months_threshold=2) is False, message
+    assert job_service.check_and_record_message(first, listing_file, months_threshold=2) is False
 
-    assert job_service.check_and_record_message(message_a, listing_file, months_threshold=2) is False
-    assert job_service.check_and_record_message(message_b, listing_file, months_threshold=2) is True
+    # The same platform, company, title and location is still a repeat, even
+    # under a new link.
+    repost = "[LinkedIn/EY] Intern (Columbus, Ohio, United States)\nhttps://example.invalid/ey-reposted"
+    assert job_service.check_and_record_message(repost, listing_file, months_threshold=2) is True
 
 
 def test_different_titles_in_same_namespace_are_not_duplicates(tmp_path: Path) -> None:
@@ -628,7 +638,6 @@ def test_job_watcher_records_seen_and_dedup_only_after_successful_send(tmp_path:
             "exclusion_terms": [],
             "semantic_threshold": 0.1,
             "refresh_seconds": 60,
-            "allow_north_america": False,
         }
     }
 
@@ -645,6 +654,7 @@ def test_job_watcher_records_seen_and_dedup_only_after_successful_send(tmp_path:
                 "title": "Intern - Controls Engineer (Human Computer Lab, Toronto, ON)",
                 "link": "https://example.invalid/job/1",
                 "company": "Human Computer Lab",
+                "location": "Toronto, ON",
             }
         ]
 
@@ -678,7 +688,6 @@ def test_job_watcher_does_not_record_seen_or_dedup_when_send_fails(tmp_path: Pat
             "exclusion_terms": [],
             "semantic_threshold": 0.1,
             "refresh_seconds": 60,
-            "allow_north_america": False,
         }
     }
 
@@ -729,7 +738,6 @@ def test_job_watcher_dedupes_duplicate_links_within_single_scrape_batch(tmp_path
             "exclusion_terms": [],
             "semantic_threshold": 0.1,
             "refresh_seconds": 60,
-            "allow_north_america": False,
         }
     }
 
@@ -747,12 +755,14 @@ def test_job_watcher_dedupes_duplicate_links_within_single_scrape_batch(tmp_path
                 "title": "Full Stack Developer Intern - AI Solutions",
                 "link": "https://www.linkedin.com/jobs/view/4425828853",
                 "company": "Digy4",
+                "location": "Toronto, ON",
             },
             {
                 "site_label": "LinkedIn",
                 "title": "Full Stack Developer Intern - AI Solutions",
                 "link": "https://www.linkedin.com/jobs/view/4425828853",
                 "company": "Digy4",
+                "location": "Toronto, ON",
             },
         ]
 
@@ -784,7 +794,6 @@ def test_job_watcher_dedupes_canonical_link_variants_within_batch(tmp_path: Path
             "exclusion_terms": [],
             "semantic_threshold": 0.1,
             "refresh_seconds": 60,
-            "allow_north_america": False,
         }
     }
 
@@ -801,12 +810,14 @@ def test_job_watcher_dedupes_canonical_link_variants_within_batch(tmp_path: Path
                 "title": "Full Stack Developer Intern - AI Solutions",
                 "link": "https://www.linkedin.com/jobs/view/4425828853?utm_source=abc",
                 "company": "Digy4",
+                "location": "Toronto, ON",
             },
             {
                 "site_label": "LinkedIn",
                 "title": "Full Stack Developer Intern - AI Solutions",
                 "link": "https://www.linkedin.com/jobs/view/4425828853",
                 "company": "Digy4",
+                "location": "Toronto, ON",
             },
         ]
 
@@ -1061,7 +1072,7 @@ def test_dedup_file_work_does_not_run_on_the_event_loop_thread(tmp_path: Path, m
 
     threads: dict[str, int] = {}
 
-    def _check(content, listing_file, months_threshold=1):
+    def _check(content, listing_file, months_threshold=1, days_threshold=None):
         threads["check"] = threading.get_ident()
         return False
 
@@ -1084,3 +1095,132 @@ def test_dedup_file_work_does_not_run_on_the_event_loop_thread(tmp_path: Path, m
     assert threads["check"] != loop_thread, "the duplicate check ran on the loop thread"
     assert threads["record"] != loop_thread, "the dedup record ran on the loop thread"
     assert channel.sent, "and the message was still sent"
+
+
+
+# ── Repeats toggle: cross-platform window follows the 45-day job window ──────
+
+_DAY = 24 * 3600
+
+
+def _acme_job(site: str, link: str) -> dict:
+    return {"site_label": f"{site}/Acme Corp", "company": "Acme Corp",
+            "title": "Data Analyst (Toronto, ON)", "link": link}
+
+
+class _Clock:
+    def __init__(self, now: int) -> None:
+        self.now = now
+
+    def __call__(self) -> int:
+        return self.now
+
+
+async def _send_job(manager: WatcherManager, channel_id: int, item: dict, allow_repeats: bool) -> bool:
+    msg = WatcherManager.format_job_watcher_message(item)
+    key, cross = WatcherManager.job_dedup_keys(item, msg, allow_repeats=allow_repeats)
+    return await manager.send_watcher_message(channel_id, msg, dedup_key=key, cross_platform_key=cross)
+
+
+def _job_manager(tmp_path: Path, monkeypatch, clock: _Clock) -> tuple[WatcherManager, _SendableChannel]:
+    monkeypatch.setattr(job_service, "compress_timestamp", clock)
+    channel = _SendableChannel()
+    store = RuntimeStore(tmp_path / ".bot_state.json")
+    config = SimpleNamespace(**vars(_make_config(tmp_path)), dedup_job_window_days=45,
+                             dedup_cross_platform_window_days=45)
+    manager = WatcherManager(client=_ChannelClient(channel), config=config, store=store, health=_health())
+
+    async def _never_skip(*args, **kwargs):
+        return False
+
+    monkeypatch.setattr(manager, "should_skip_duplicate_message", _never_skip)
+    return manager, channel
+
+
+@pytest.mark.parametrize("gap_days, expected_sent", [(1, False), (8, False), (30, False), (44, False), (46, True)])
+def test_blocked_holds_same_company_title_off_another_platform_for_the_job_window(
+    tmp_path: Path, monkeypatch, gap_days: int, expected_sent: bool
+) -> None:
+    clock = _Clock(2_000_000_000)
+    manager, _ = _job_manager(tmp_path, monkeypatch, clock)
+
+    async def _go():
+        assert await _send_job(manager, 1, _acme_job("LinkedIn", "https://example.invalid/li/1"), False)
+        clock.now += gap_days * _DAY
+        return await _send_job(manager, 1, _acme_job("Indeed", "https://example.invalid/in/2"), False)
+
+    assert asyncio.run(_go()) is expected_sent
+
+
+@pytest.mark.parametrize("allow_repeats", [False, True])
+@pytest.mark.parametrize("gap_days, expected_sent", [(8, False), (30, False), (44, False), (46, True)])
+def test_same_platform_repost_is_held_45_days_either_toggle(
+    tmp_path: Path, monkeypatch, allow_repeats: bool, gap_days: int, expected_sent: bool
+) -> None:
+    """Same-platform reposts are held for the job window whatever the toggle says."""
+    clock = _Clock(2_000_000_000)
+    manager, _ = _job_manager(tmp_path, monkeypatch, clock)
+
+    async def _go():
+        assert await _send_job(manager, 1, _acme_job("LinkedIn", "https://example.invalid/li/1"), allow_repeats)
+        clock.now += gap_days * _DAY
+        return await _send_job(manager, 1, _acme_job("LinkedIn", "https://example.invalid/li/9"), allow_repeats)
+
+    assert asyncio.run(_go()) is expected_sent
+
+
+def test_allowed_posts_each_platforms_copy(tmp_path: Path, monkeypatch) -> None:
+    manager, channel = _job_manager(tmp_path, monkeypatch, _Clock(2_000_000_000))
+
+    async def _go():
+        first = await _send_job(manager, 1, _acme_job("LinkedIn", "https://example.invalid/li/1"), True)
+        second = await _send_job(manager, 1, _acme_job("Indeed", "https://example.invalid/in/2"), True)
+        return first, second
+
+    assert asyncio.run(_go()) == (True, True)
+    assert len(channel.sent) == 2
+
+
+def test_job_dedup_keys_split_by_toggle() -> None:
+    item = _acme_job("LinkedIn", "https://example.invalid/li/1")
+    msg = WatcherManager.format_job_watcher_message(item)
+    assert WatcherManager.job_dedup_keys(item, msg, allow_repeats=True) == (msg, None)
+    key, cross = WatcherManager.job_dedup_keys(item, msg, allow_repeats=False)
+    assert key == msg
+    assert cross is not None and cross.splitlines()[0].startswith("[acme] Data Analyst")
+    # No company to key on: no second row, rather than a copy of the first.
+    bare = {"site_label": "LinkedIn", "title": "Data Analyst", "link": "https://example.invalid/x"}
+    bare_msg = WatcherManager.format_job_watcher_message(bare)
+    assert WatcherManager.job_dedup_keys(bare, bare_msg, allow_repeats=False) == (bare_msg, None)
+
+
+def test_job_watcher_uses_45_day_window_reddit_keeps_months(tmp_path: Path, monkeypatch) -> None:
+    store = RuntimeStore(tmp_path / ".bot_state.json")
+    config = SimpleNamespace(**vars(_make_config(tmp_path)), dedup_job_window_days=45)
+    manager = WatcherManager(client=SimpleNamespace(), config=config, store=store, health=_health())
+    calls: dict[str, object] = {}
+
+    def _check(content, listing_file, months_threshold=1, days_threshold=None):
+        calls[listing_file.name] = days_threshold
+        return True
+
+    monkeypatch.setattr(job_service, "is_message_duplicate", _check)
+
+    async def _go():
+        await manager._is_duplicate_message(1, None, "[Acme] Role", watcher_type="job")
+        await manager._is_duplicate_message(1, None, "Post title", watcher_type="reddit")
+
+    asyncio.run(_go())
+    assert [v for k, v in calls.items() if k.endswith("_job.json")] == [45]
+    assert [v for k, v in calls.items() if k.endswith("_reddit.json")] == [None]
+
+
+@pytest.mark.parametrize("settings, expected", [
+    ({}, False),
+    ({"allow_repeats": True}, True),
+    ({"cross_platform_repeats": True}, True),
+    # The panel button writes allow_repeats; a stale MCP alias must not override it.
+    ({"allow_repeats": False, "cross_platform_repeats": True}, False),
+])
+def test_repeats_allowed_prefers_the_button_key(settings: dict, expected: bool) -> None:
+    assert job_service.repeats_allowed(settings) is expected

@@ -23,9 +23,9 @@ from services.semantic.thresholds import (
 
 
 DISCORD_MODAL_TEXT_LIMIT = 4000
-# Discord allows 5 text inputs per modal; 3 parts x 4000 chars is the same
-# budget the template editor uses, and leaves room to grow.
-RESUME_FILE_MODAL_PARTS = 3
+# Discord allows 5 text inputs per modal; all 5 are used (20,000 chars), since
+# a full template.tex outgrew 3 x 4000.
+RESUME_FILE_MODAL_PARTS = 5
 DISCORD_TEXT_INPUT_LABEL_LIMIT = 45
 
 
@@ -88,17 +88,21 @@ def format_job_settings_summary(store: RuntimeStore, channel_id: int) -> str:
     sites = ", ".join(job_service.JOBSPY_SITE_LABELS.get(site, site.replace("_", " ").title()) for site in raw_sites)
     role_filters = ", ".join(settings["role_filters"]) if settings["role_filters"] else "Any"
     exclusion_terms = ", ".join(settings["exclusion_terms"]) if settings["exclusion_terms"] else "None"
-    region_mode = "North America (Canada + US)" if settings.get("allow_north_america") else "Canada only"
+    loc = settings.get("location") or "Any"
+    repeats_str = (
+        "Allowed" if job_service.repeats_allowed(settings)
+        else f"Blocked ({job_service.DEDUP_CROSS_PLATFORM_WINDOW_DAYS} days)"
+    )
     summary = (
         "Job watcher for this channel:\n"
         f"- Status: `{status}`\n"
         f"- Sites: `{sites}`\n"
         f"- Keywords: `{settings['keywords']}`\n"
-        f"- Location: `{settings['location']}`\n"
-        f"- Region filter: `{region_mode}`\n"
+        f"- Location: `{loc}`\n"
         f"- Radius: `{settings['radius_miles']}` miles\n"
         f"- Role filter: `{role_filters}`\n"
         f"- Exclusion terms: `{exclusion_terms}`\n"
+        f"- Repeated across platforms: `{repeats_str}`\n"
         f"- Date window: last `{settings['hours_old']}` hours\n"
         f"- Results per check: `{settings['results_wanted']}`\n"
         f"- Refresh rate: every `{settings['refresh_seconds']}` seconds\n"
@@ -530,7 +534,7 @@ class JobTextModal(discord.ui.Modal, title="Edit Job Watcher"):
                     )
                 except (discord.NotFound, discord.HTTPException):
                     pass
-            await interaction.followup.send("​", ephemeral=True)
+            await interaction.followup.send("\u200b", ephemeral=True)
         except Exception as exc:
             log_interaction_failure("job_text_modal.persist_or_refresh", exc)
             await interaction.followup.send("Interaction failed while saving settings.", ephemeral=True)
@@ -575,7 +579,7 @@ class JobExclusionTermsModal(discord.ui.Modal, title="Edit Filters"):
                     )
                 except (discord.NotFound, discord.HTTPException):
                     pass
-            await interaction.followup.send("​", ephemeral=True)
+            await interaction.followup.send("\u200b", ephemeral=True)
         except Exception as exc:
             log_interaction_failure("job_exclusion_terms_modal.persist_or_refresh", exc)
             await interaction.followup.send("Interaction failed while saving filters.", ephemeral=True)
@@ -584,13 +588,22 @@ class JobExclusionTermsModal(discord.ui.Modal, title="Edit Filters"):
         await _send_view_error(interaction, error, "job_exclusion_terms_modal.on_error")
 
 
-class JobThresholdModal(discord.ui.Modal, title="Edit Match Threshold"):
+class JobAdvancedModal(discord.ui.Modal, title="Advanced Job Settings"):
     def __init__(self, store: RuntimeStore, channel_id: int, panel_message: discord.Message | None = None, parent_view: discord.ui.View | None = None):
         super().__init__()
         self.store = store
         self.channel_id = channel_id
         self.panel_message = panel_message
         self.parent_view = parent_view
+
+        self.exclusion_terms = discord.ui.TextInput(
+            label="Exclusion terms (comma-separated)",
+            placeholder="e.g. senior, staff, c++, clearance",
+            style=discord.TextStyle.paragraph,
+            required=False,
+            max_length=500,
+        )
+        self.add_item(self.exclusion_terms)
 
         self.semantic_threshold = discord.ui.TextInput(
             label="Match threshold (0.0 – 1.0)",
@@ -609,7 +622,8 @@ class JobThresholdModal(discord.ui.Modal, title="Edit Match Threshold"):
         self.add_item(self.ats_semantic_threshold)
 
         current = self.store.get_job_settings(channel_id)
-        # Shown and typed on the display scale (default = 0.5); stored raw.
+        raw_exclusions = current.get("exclusion_terms", [])
+        self.exclusion_terms.default = ", ".join(raw_exclusions) if raw_exclusions else ""
         self.semantic_threshold.default = format_display(
             current.get("semantic_threshold", DEFAULT_SEMANTIC_THRESHOLD), "semantic_threshold"
         )
@@ -639,7 +653,11 @@ class JobThresholdModal(discord.ui.Modal, title="Edit Match Threshold"):
                 await interaction.followup.send("ATS threshold must be a number between 0.0 and 1.0.", ephemeral=True)
                 return
 
+        raw_exclusions = str(self.exclusion_terms.value).strip()
+        terms = [t.strip().lower() for t in raw_exclusions.split(",") if t.strip()] if raw_exclusions else []
+
         try:
+            self.store.update_job_setting(self.channel_id, "exclusion_terms", terms)
             self.store.update_job_setting(
                 self.channel_id, "semantic_threshold", from_display(value, "semantic_threshold")
             )
@@ -654,13 +672,62 @@ class JobThresholdModal(discord.ui.Modal, title="Edit Match Threshold"):
                     )
                 except (discord.NotFound, discord.HTTPException):
                     pass
-            await interaction.followup.send("​", ephemeral=True)
+            await interaction.followup.send("\u200b", ephemeral=True)
         except Exception as exc:
-            log_interaction_failure("job_threshold_modal.persist_or_refresh", exc)
-            await interaction.followup.send("Interaction failed while saving threshold.", ephemeral=True)
+            log_interaction_failure("job_advanced_modal.persist_or_refresh", exc)
+            await interaction.followup.send("Interaction failed while saving advanced settings.", ephemeral=True)
 
     async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:
-        await _send_view_error(interaction, error, "job_threshold_modal.on_error")
+        await _send_view_error(interaction, error, "job_advanced_modal.on_error")
+
+
+JobThresholdModal = JobAdvancedModal
+
+class JobLocationModal(discord.ui.Modal, title="Edit Job Location"):
+    def __init__(
+        self,
+        store: RuntimeStore,
+        channel_id: int,
+        panel_message: discord.Message | None = None,
+        parent_view: discord.ui.View | None = None,
+    ):
+        super().__init__()
+        self.store = store
+        self.channel_id = channel_id
+        self.panel_message = panel_message
+        self.parent_view = parent_view
+
+        current = self.store.get_job_settings(channel_id)
+        self.location = discord.ui.TextInput(
+            label="Location (City, State/Province, Country)",
+            placeholder="e.g. Ontario, California, London UK, or leave blank for Any",
+            default=str(current.get("location") or ""),
+            required=False,
+            max_length=120,
+        )
+        self.add_item(self.location)
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        try:
+            await interaction.response.defer(ephemeral=True)
+            new_loc = str(self.location.value or "").strip()
+            self.store.update_job_setting(self.channel_id, "location", new_loc)
+            if self.parent_view is not None and hasattr(self.parent_view, "sync_region_toggle"):
+                self.parent_view.sync_region_toggle()
+            if self.panel_message is not None:
+                try:
+                    await self.panel_message.edit(
+                        content=format_job_settings_summary(self.store, self.channel_id),
+                        view=self.parent_view,
+                    )
+                except (discord.NotFound, discord.HTTPException):
+                    pass
+            await interaction.followup.send(f"Updated location to: `{new_loc or 'Any'}`", ephemeral=True)
+        except Exception as exc:
+            await _send_view_error(interaction, exc, "job_location_modal.on_submit", ".job")
+
+    async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:
+        await _send_view_error(interaction, error, "job_location_modal.on_error")
 
 
 class ResumeFileEditModal(discord.ui.Modal):
@@ -840,6 +907,7 @@ class JobSettingsView(discord.ui.View):
     RESUME_BASEINFO_BUTTON_ID = "job_settings:resume_baseinfo"
     RESUME_INSTRUCTIONS_BUTTON_ID = "job_settings:resume_instructions"
     TEMPLATE_BUTTON_ID = "job_settings:template"
+    REPEATS_TOGGLE_BUTTON_ID = "job_settings:repeats_toggle"
 
     def __init__(
         self,
@@ -865,14 +933,8 @@ class JobSettingsView(discord.ui.View):
         self.add_item(JobSourceDropdown(store=store, channel_id=channel_id, owner_id=owner_id))
         self.add_item(JobDateDropdown(store=store, channel_id=channel_id, owner_id=owner_id))
         self.add_item(JobRefreshDropdown(store=store, channel_id=channel_id, owner_id=owner_id))
-        # Both of these were built and then never attached to anything.
-        # JobRoleFilterDropdown has had options, a callback and its own row
-        # since it was written; role_filters could only be reached through the
-        # free-text modal, where "internship" had to be typed exactly.
-        # JobRegionDropdown is new here only in the sense that the setting it
-        # writes had no control at all -- see its docstring.
         self.sync_watcher_toggle()
-        self.sync_region_toggle()
+        self.sync_repeats_toggle()
 
     async def on_error(self, interaction: discord.Interaction, error: Exception, item: discord.ui.Item[Any]) -> None:
         await _send_view_error(interaction, error, "job_settings_view.on_error", ".job")
@@ -895,28 +957,9 @@ class JobSettingsView(discord.ui.View):
             return False
         return True
 
-    @staticmethod
-    def _interaction_profile_name(interaction: discord.Interaction) -> str | None:
-        user = getattr(interaction, "user", None)
-        if user is None:
-            return None
-        value = getattr(user, "name", None)
-        if isinstance(value, str) and value.strip():
-            return value
-        return None
-
-    def _resolve_profile_dir_for_clicker(self, interaction: discord.Interaction) -> Path:
-        return self.resume_profile_dir
-
-    @discord.ui.button(label="Edit exclusions", style=discord.ButtonStyle.secondary, row=3)
-    async def edit_filters(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
-        modal = JobExclusionTermsModal(store=self.store, channel_id=self.channel_id, panel_message=interaction.message, parent_view=self)
-        _sanitize_modal_text_input_labels(modal)
-        await interaction.response.send_modal(modal)
-
     @discord.ui.button(label="Advanced", style=discord.ButtonStyle.secondary, row=3)
-    async def edit_threshold(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
-        modal = JobThresholdModal(store=self.store, channel_id=self.channel_id, panel_message=interaction.message, parent_view=self)
+    async def edit_advanced(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        modal = JobAdvancedModal(store=self.store, channel_id=self.channel_id, panel_message=interaction.message, parent_view=self)
         _sanitize_modal_text_input_labels(modal)
         await interaction.response.send_modal(modal)
 
@@ -939,7 +982,11 @@ class JobSettingsView(discord.ui.View):
         await interaction.response.send_modal(modal)
 
     async def _open_resume_file_modal(self, interaction: discord.Interaction, file_name: str) -> None:
-        profile_dir = self._resolve_profile_dir_for_clicker(interaction)
+        # Always the panel owner's profile, whoever clicks. interaction_check has
+        # already limited clickers to that owner, the guild owner and
+        # main_user_id, so the last two can open and fix anyone's files from
+        # that person's own panel.
+        profile_dir = self.resume_profile_dir
         if file_name == "template.tex":
             modal: ResumeFileEditModal = TemplateEditModal(
                 profile_dir=profile_dir,
@@ -998,73 +1045,48 @@ class JobSettingsView(discord.ui.View):
                 return child  # type: ignore[return-value]
         return None
 
-    REGION_TOGGLE_BUTTON_ID = "job_settings:region_toggle"
-
-    def _region_toggle_button(self) -> discord.ui.Button | None:
-        for child in self.children:
-            if getattr(child, "custom_id", None) == self.REGION_TOGGLE_BUTTON_ID:
-                return child  # type: ignore[return-value]
-        return None
-
-    def _region_allows_us(self) -> bool:
+    def _repeats_are_allowed(self) -> bool:
         try:
-            return bool(self.store.get_job_settings(self.channel_id).get("allow_north_america", False))
+            return job_service.repeats_allowed(self.store.get_job_settings(self.channel_id))
         except Exception:
             return False
 
-    def sync_region_toggle(self) -> None:
-        """Label the region button with the state it is in, not the action.
+    def _repeats_toggle_button(self) -> discord.ui.Button | None:
+        for child in self.children:
+            if getattr(child, "custom_id", None) == self.REPEATS_TOGGLE_BUTTON_ID:
+                return child  # type: ignore[return-value]
+        return None
 
-        The watcher button opposite it is labelled with its action ("Stop
-        watcher"), because starting and stopping are verbs. A region is a state,
-        and "Switch to Canada only" next to a summary line reading "Region
-        filter: Canada only" reads as a contradiction, so this names the mode.
-        """
-        button = self._region_toggle_button()
+    def sync_repeats_toggle(self) -> None:
+        """Label the repeats button with the state it is in."""
+        button = self._repeats_toggle_button()
         if button is None:
             return
-        if self._region_allows_us():
-            button.label = "Region: Canada + US"
+        if self._repeats_are_allowed():
+            button.label = "Repeats: Allowed"
             button.style = discord.ButtonStyle.primary
         else:
-            button.label = "Region: Canada only"
+            button.label = "Repeats: Blocked"
             button.style = discord.ButtonStyle.secondary
 
     @discord.ui.button(
-        label="Region: Canada only",
+        label="Repeats: Blocked",
         style=discord.ButtonStyle.secondary,
         row=3,
-        custom_id=REGION_TOGGLE_BUTTON_ID,
+        custom_id=REPEATS_TOGGLE_BUTTON_ID,
     )
-    async def toggle_region(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
-        """Widen or narrow the region gate.
-
-        allow_north_america gates the archive (job_match._matches_channel_region),
-        the live scrape (job_service.filter_rows_by_region) and the watcher, and
-        until now had no control anywhere -- format_job_settings_summary printed
-        which mode was active while offering no way to change it. It is not
-        cosmetic: the ATS fleet is global, and over a measured 3-day window 1.9%
-        of archived ATS rows were Canadian against roughly 29% US, so a channel
-        left on the default discards the largest single block of what the bot
-        has already collected.
-
-        A button rather than a dropdown because the panel's five action rows are
-        full: rows 0-2 are selects, and a select needs a whole row. This is also
-        why JobRoleFilterDropdown has never been attached -- role_filters stays
-        reachable through the text modal.
-
-        Canada is kept under both settings, matching filter_rows_by_region, so
-        this only ever widens what reaches the channel.
-        """
+    async def toggle_repeats(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        """Toggle cross-platform repeat postings."""
         if not self._is_allowed(interaction):
             await interaction.response.send_message(
                 "Only the channel owner can change this.", ephemeral=True
             )
             return
-        self.store.update_job_setting(
-            self.channel_id, "allow_north_america", not self._region_allows_us()
-        )
-        self.sync_region_toggle()
+        new_val = not self._repeats_are_allowed()
+        # Both keys: cross_platform_repeats is the alias the MCP tool writes.
+        self.store.update_job_setting(self.channel_id, "allow_repeats", new_val)
+        self.store.update_job_setting(self.channel_id, "cross_platform_repeats", new_val)
+        self.sync_repeats_toggle()
         await interaction.response.edit_message(
             content=format_job_settings_summary(self.store, self.channel_id), view=self
         )

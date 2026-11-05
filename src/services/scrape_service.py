@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import time
 from typing import Any
 from urllib import robotparser
 from urllib.parse import urljoin
@@ -60,6 +61,9 @@ def scrape_url(
         except Exception:
             if attempt >= max(1, max_retries):
                 raise
+            # Back off before retrying: immediate retries hit a rate limit or
+            # a restarting server again. This runs on a worker thread.
+            time.sleep(min(0.5 * 2 ** (attempt - 1), 4.0))
 
     if html is None:
         return []

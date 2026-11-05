@@ -8,7 +8,7 @@ from __future__ import annotations
 import pytest
 
 from services import job_match
-from services.job_match import ArchivedJob, ProfileSignal, judge_jobs_neural, rank_jobs
+from services.job_match import ArchivedJob, ProfileEntry, ProfileSignal, judge_jobs_neural, rank_jobs
 
 
 def _make_signal(text: str, seniority: str = "student") -> ProfileSignal:
@@ -110,4 +110,69 @@ def test_rank_jobs_with_neural_judge():
     report_text = job_match.format_match_report(report, "day")
     assert "ranked by nomic-neural" in report_text
     assert "Software Engineering Intern" in report_text
+
+
+def test_judge_jobs_neural_generates_actionable_build_plan_entries():
+    """Verify Nomic neural judge selects matching candidate resume entries for tailoring build plan."""
+    signal = ProfileSignal(
+        profile_key="embedded_dev",
+        anchors=("c", "c++", "stm32", "freertos"),
+        role_terms=("embedded engineer",),
+        seniority="student",
+        locations=("toronto",),
+        document_text="Embedded systems engineer experienced in STM32 microcontrollers and FreeRTOS.",
+        entries=(
+            ProfileEntry(
+                entry_id="proj-stm32-drone",
+                title="Quadcopter Flight Controller",
+                text="Designed custom PCB and implemented STM32 firmware using C and FreeRTOS.",
+                anchors=("c", "stm32", "freertos"),
+            ),
+            ProfileEntry(
+                entry_id="proj-react-website",
+                title="E-Commerce Web Portal",
+                text="Built frontend web application using React, CSS, and HTML.",
+                anchors=("react", "css", "html"),
+            ),
+        ),
+    )
+
+    job = _job(
+        title="Embedded Firmware Co-op",
+        company="Aerospace Systems",
+        location="Toronto, ON",
+        description="Develop C and C++ firmware for STM32 microcontrollers under real-time constraints.",
+    )
+
+    verdicts, ranker = judge_jobs_neural(signal, [job], dim=384)
+    assert ranker == "ok:nomic-neural"
+    assert verdicts is not None
+    assert 0 in verdicts
+
+    verdict = verdicts[0]
+    # Nomic neural judge must identify the STM32 entry as the relevant build plan entry
+    assert "proj-stm32-drone" in verdict.entries
+    assert "proj-react-website" not in verdict.entries
+    assert verdict.score >= 0.50
+
+
+def test_rank_jobs_prefers_nomic_even_when_settings_provided():
+    """Verify Nomic neural judge replaces LLM judge in rank_jobs when use_neural_judge is True."""
+    signal = _make_signal("Python backend developer specializing in FastAPI and Postgres.")
+    jobs = [
+        _job(
+            title="Backend Engineer Intern",
+            company="Cloud Inc",
+            location="Toronto, ON",
+            description="Build microservices using Python, FastAPI, and PostgreSQL.",
+        ),
+    ]
+
+    # Passing dummy settings object -- Nomic neural judge must take precedence
+    report = rank_jobs(signal, jobs, settings=object(), limit=5, use_neural_judge=True)
+
+    assert report.judged is True
+    assert report.ranker == "ok:nomic-neural"
+    assert "Nomic neural fit" in report.matches[0].score.llm_reason
+
 
