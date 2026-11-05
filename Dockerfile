@@ -5,10 +5,10 @@
 # builds), and git (the archive commit/push loop). The bot resolves every
 # writable path from its install directory, so /app is the state root -- see
 # docker-compose.yml, which bind-mounts the repo over it.
-# 3.12, not 3.13+: python-jobspy pins NUMPY==1.26.3 exactly, and numpy 1.26.3
-# ships no cp313 wheel -- pip would fall back to the sdist and fail the build.
-# Nothing in src/ uses 3.13-only syntax or stdlib (tomllib in config.py needs
-# 3.11+, which is the real floor), so this costs nothing and buys jobspy.
+# 3.12: python-jobspy 1.1.82 pinned numpy==1.26.3, which ships no cp313 wheel.
+# Upstream JobSpy (vendor/JobSpy) no longer pins it, so 3.13+ would now build,
+# but that move is untested. Nothing in src/ uses 3.13-only syntax or stdlib
+# (tomllib in config.py needs 3.11+, which is the real floor).
 FROM python:3.12-slim-trixie
 
 # CHROME_NO_SANDBOX makes platform_support.chrome_sandbox_args() return
@@ -85,34 +85,29 @@ RUN set -eux; \
 WORKDIR /app
 
 # Dependencies before source, so an edit to src/ does not re-resolve the world.
-COPY requirements.txt requirements-semantic.txt ./
+COPY requirements.txt requirements-semantic.txt requirements-jobspy.txt ./
 
-# python-jobspy gets its OWN virtualenv, and it is not a stylistic choice:
-# jobspy pins NUMPY==1.26.3 exactly while sentence-transformers resolves numpy
-# to 2.x, so a single environment cannot satisfy both -- installing the
-# semantic extras on top would silently upgrade numpy out from under jobspy.
+RUN pip install --no-cache-dir -r requirements.txt
+
+# JobSpy's dependencies get their OWN virtualenv, so its pandas and numpy pins
+# (requirements-jobspy.txt, upstream's lockfile) never fight sentence-transformers
+# over numpy in the main environment.
 #
-# The codebase already has the seam. jobspy is never imported in the hot path;
+# The codebase already has the seam. JobSpy is never imported in the hot path;
 # job_service runs it as a subprocess through the interpreter that
 # jobspy_python_executable() resolves, and JOBSPY_PYTHON_EXE is the first
-# override it checks. Nothing under src/ imports pandas or numpy directly, so
-# the main environment does not need either.
+# override it checks. The venv holds only dependencies: JobSpy's own source is
+# vendor/JobSpy, which run.py clones or fast-forwards through sync_jobspy.py on
+# every start (as it does data/ats_companies), and every generated program puts
+# that directory on sys.path itself. Nothing under src/ imports pandas or numpy
+# directly, so the main environment does not need either.
 RUN set -eux; \
-    grep -viE '^[[:space:]]*python-jobspy' requirements.txt > /tmp/req-main.txt; \
-    pip install --no-cache-dir -r /tmp/req-main.txt; \
-    rm -f /tmp/req-main.txt
-
-RUN set -eux; \
-    grep -iE '^[[:space:]]*python-jobspy' requirements.txt > /tmp/req-jobspy.txt || true; \
-    if [ -s /tmp/req-jobspy.txt ]; then \
-        python -m venv /opt/jobspy; \
-        /opt/jobspy/bin/pip install --no-cache-dir -r /tmp/req-jobspy.txt; \
-    fi; \
-    rm -f /tmp/req-jobspy.txt
+    python -m venv /opt/jobspy; \
+    /opt/jobspy/bin/pip install --no-cache-dir -r requirements-jobspy.txt
 ENV JOBSPY_PYTHON_EXE=/opt/jobspy/bin/python
 
 # Optional and heavy (torch, ~2GB): semantic job matching. Safe to put in the
-# main environment now that jobspy's numpy pin lives elsewhere. Without it the
+# main environment because JobSpy's numpy lives elsewhere. Without it the
 # bot falls back to keyword matching, silently.
 ARG WITH_SEMANTIC=0
 RUN if [ "$WITH_SEMANTIC" = "1" ]; then pip install --no-cache-dir -r requirements-semantic.txt; fi
@@ -160,8 +155,8 @@ USER bot
 # It deliberately looks for src/app.py -- the bot itself -- not run.py, so a
 # supervisor that hangs without ever launching the bot reads as unhealthy. That
 # makes the start period the thing that has to be generous: run.py shells out to
-# sync_ats_companies.py first, and on a fresh checkout that is a network
-# `git clone` of the company lists. 90s was not enough for a cold first run, and
+# sync_ats_companies.py and sync_jobspy.py first, and on a fresh checkout those
+# are network `git clone`s of the company lists and of JobSpy. 90s was not enough for a cold first run, and
 # a container reporting unhealthy while it legitimately starts breaks anything
 # gating on `condition: service_healthy`.
 #

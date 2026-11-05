@@ -298,7 +298,7 @@ Measured, not estimated (`docker history`). The default build
 | --- | --- | --- |
 | apt (chromium, fonts, git, procps) | 832 MB | dominated by Chromium; unavoidable, the browser is the point |
 | pip main environment | 296 MB | 47 packages (11 declared + transitive) |
-| jobspy virtualenv | 290 MB | **the price of the numpy split** — it carries its own numpy 1.26.3 and pandas rather than sharing |
+| jobspy virtualenv | 290 MB | **the price of the numpy split** — it carries its own numpy and pandas rather than sharing (measured with 1.1.82's numpy 1.26.3; not re-measured since the move to upstream's pins) |
 | source tree | 22.7 MB | after `.dockerignore`; was 34.5 MB before the `**/` pattern fix, and would be 640 MB+ with `data/` |
 | user creation | 78 kB | `COPY --chown`, not `chown -R`, which would have duplicated the 22.7 MB |
 
@@ -306,11 +306,10 @@ Measured, not estimated (`docker history`). The default build
 is a 624 MB download. If you do not use the resume commands, `WITH_LATEX=0`
 is by far the biggest saving available.
 
-So the jobspy isolation is not free. It is still the right trade — the
-alternative is an environment where installing the semantic extras silently
-breaks jobspy's pinned numpy — but if you never use the jobspy-backed sites,
-dropping `python-jobspy` from `requirements.txt` reclaims 290 MB and the venv
-step skips itself.
+So isolating JobSpy is not free. It is still the right trade — the
+alternative is one environment where the semantic extras and JobSpy's pins
+fight over numpy — and the 290 MB is the whole cost of LinkedIn, Indeed and the
+other JobSpy boards.
 
 ## Which apt package provides which LaTeX style
 
@@ -447,36 +446,56 @@ installs missing packages on demand, so everything "passes" there regardless.
   **Corollary: never run two bot containers over one repo checkout.** The PID
   namespace is what makes the clear safe, and it only holds one bot.
 
-## Why jobspy gets its own virtualenv
+## Why JobSpy gets its own virtualenv
 
-`python-jobspy` pins `NUMPY==1.26.3` *exactly*. `sentence-transformers` (the
-`WITH_SEMANTIC=1` extra) resolves numpy to 2.x. One environment cannot hold
-both — installing the semantic extras on top of `requirements.txt` silently
-upgrades numpy out from under jobspy.
+The job boards come from `vendor/JobSpy`, a clone of upstream python-jobspy
+(github.com/speedyapply/JobSpy). Like `data/ats_companies`, it is gitignored
+and never copied into the image: `run.py` runs `sync_jobspy.py` on every start,
+which clones it when it is missing and fast-forwards it to upstream's `main`
+otherwise. After an update it imports jobspy in the JobSpy interpreter, and
+goes back to the previous commit if the new one does not import.
 
-So the image installs `requirements.txt` minus jobspy into the main
-environment, and jobspy alone into `/opt/jobspy`, with
-`JOBSPY_PYTHON_EXE=/opt/jobspy/bin/python`. This is not a workaround bolted on
+On the host the sync also installs what upstream's `pyproject.toml` declares
+into `.venv-jobspy`, so an update that gains a dependency installs it and stays.
+The image is different: it sets `JOBSPY_PYTHON_EXE=/opt/jobspy/bin/python`, and
+the sync never installs into an interpreter it did not build. There an update
+that gains a dependency is rolled back, and the log names what upstream
+declares, until the dependency is added to `requirements-jobspy.txt` and the
+image is rebuilt.
+
+`requirements-jobspy.txt` pins upstream's lockfile versions. They and
+`sentence-transformers` (the `WITH_SEMANTIC=1` extra) would otherwise share
+one numpy.
+
+So the image installs `requirements.txt` into the main environment, and
+`requirements-jobspy.txt` alone into `/opt/jobspy`, with
+`JOBSPY_PYTHON_EXE=/opt/jobspy/bin/python`. The venv holds only dependencies:
+JobSpy's source is `/app/vendor/JobSpy`, and every program the bot runs there
+puts that directory on `sys.path` itself. This is not a workaround bolted on
 from outside: `job_service.jobspy_python_executable()` checks that variable
-first, and jobspy is only ever run as a *subprocess*, never imported in the hot
+first, and JobSpy is only ever run as a *subprocess*, never imported in the hot
 path. Nothing under `src/` imports pandas or numpy, so the main environment
-genuinely does not need them — resolving `requirements.txt` without jobspy
-yields 45 packages and no numpy at all.
+genuinely does not need them.
 
-The base is **3.12** because the jobspy venv inherits the base interpreter and
-numpy 1.26.3 ships no cp313 wheel. Verify either resolution without building:
+The base is **3.12**. That was forced by python-jobspy 1.1.82's
+`numpy==1.26.3`, which ships no cp313 wheel. Upstream's current pins resolve on
+3.13 too, but the image has not been rebuilt on it. Verify the resolution
+without building:
 
 ```bash
-pip install --dry-run --report /dev/null --target /tmp/x --platform manylinux_2_17_x86_64 --python-version 3.12 --only-binary=:all: -r requirements.txt
+pip install --dry-run --report /dev/null --target /tmp/x --platform manylinux_2_28_x86_64 --platform manylinux_2_17_x86_64 --platform any --python-version 3.12 --only-binary=:all: -r requirements-jobspy.txt
 ```
 
-On `--python-version 3.13` that same command fails with `Could not find a
-version that satisfies the requirement NUMPY==1.26.3 (from python-jobspy)` —
-the lowest cp313 candidate is 2.1.0.
+Name `manylinux_2_28` as well: some of the pinned wheels ship no
+`manylinux_2_17` build, and trixie's glibc 2.41 takes `_2_28` wheels anyway.
+
+With the current pins that command resolves on both `--python-version 3.12` and
+`3.13` (checked 2026-10-18). Under 1.1.82, 3.13 failed with `Could not find a
+version that satisfies the requirement numpy==1.26.3`.
 
 Nothing in `src/` uses 3.13-only syntax; `tomllib` in `config.py` sets the real
-floor at 3.11. Note the host runs 3.14 with no `python-jobspy` installed at
-all, so the jobspy-backed sites are quiet there and work here.
+floor at 3.11. The host runs the bot on 3.14 and JobSpy on 3.11, in
+`.venv-jobspy`.
 
 ## Sizing: the container sees the container's limits, not the host's
 

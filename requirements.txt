@@ -1,4 +1,7 @@
 discord.py
+# A dependency of discord.py already; declared because app.py imports it by
+# name to give the Discord client its own connector (services.gateway_resolver).
+aiohttp
 requests
 # Imported directly for the TLS context the ATS scrapers share
 # (ats_service._PreloadedTLSAdapter): one verified context per process
@@ -9,7 +12,10 @@ curl_cffi
 pysocks
 playwright
 beautifulsoup4
-python-jobspy>=1.1.82
+# The job boards (LinkedIn, Indeed, Google, Bayt, Naukri, BDJobs) are not a pip
+# package here: vendor/JobSpy is a clone of upstream python-jobspy that
+# sync_jobspy.py keeps current, and it runs in a separate interpreter whose
+# dependencies are in requirements-jobspy.txt.
 ftfy
 google-genai
 pycountry

@@ -261,12 +261,16 @@ def _latex_compile() -> str:
 
 @check("jobspy interpreter", required=False)
 def _jobspy() -> str:
+    # jobspy_python_executable() only accepts an interpreter that ran
+    # jobspy_import_prelude(), which exits 1 unless the import resolved to
+    # vendor/JobSpy, so a pass here means the synced clone is what loads.
     from services import job_service
     exe = job_service.jobspy_python_executable()
     if exe is None:
         raise RuntimeError(
-            "no interpreter with jobspy (JOBSPY_PYTHON_EXE="
-            f"{os.getenv('JOBSPY_PYTHON_EXE')!r}); jobspy-backed sites stay quiet"
+            "no interpreter can import vendor/JobSpy (JOBSPY_PYTHON_EXE="
+            f"{os.getenv('JOBSPY_PYTHON_EXE')!r}); LinkedIn, Indeed and the other "
+            "JobSpy boards stay quiet"
         )
     sites = job_service.supported_jobspy_sites()
     if not sites:

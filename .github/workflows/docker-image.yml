@@ -28,6 +28,8 @@ on:
       - "docker-compose.yml"
       - "requirements.txt"
       - "requirements-semantic.txt"
+      - "requirements-jobspy.txt"
+      - "sync_jobspy.py"
       - "deploy/docker-entrypoint.sh"
       - "deploy/docker_smoke.py"
       - ".github/workflows/docker-image.yml"
@@ -38,6 +40,8 @@ on:
       - "docker-compose.yml"
       - "requirements.txt"
       - "requirements-semantic.txt"
+      - "requirements-jobspy.txt"
+      - "sync_jobspy.py"
       - "deploy/docker-entrypoint.sh"
       - "deploy/docker_smoke.py"
       - ".github/workflows/docker-image.yml"
@@ -81,10 +85,23 @@ jobs:
             src/services/job_match.py \
             src/services/job_level.py \
             src/services/jba/description_cache.py \
+            src/services/jba/db_release.py \
+            src/services/gateway_resolver.py \
+            src/services/loop_executor.py \
+            src/services/perf_flags.py \
+            src/services/places.py \
             src/services/resumes/ats_check.py \
+            src/services/resumes/deepseek_web.py \
+            src/services/resumes/posting_context.py \
+            src/services/resumes/posting_terms.py \
+            src/services/ats_run_log.py \
+            src/services/ziprecruiter_page.py \
             deploy/docker_smoke.py \
             deploy/docker-entrypoint.sh \
-            requirements.txt ; do
+            requirements.txt \
+            requirements-jobspy.txt \
+            sync_jobspy.py \
+            src/services/jobspy_vendor.py ; do
             if [ ! -f "$f" ]; then
               echo "::error file=$f::$f is not in this checkout -- the image needs it"
               missing=1
