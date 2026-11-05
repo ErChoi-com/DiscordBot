@@ -14,7 +14,7 @@ discordbot/
 │   │   ├── commands/handlers.py       # Discord prefix (.) and slash command router
 │   │   ├── services/
 │   │   │   ├── priority_scheduler.py  # Thread pool (Interactive vs Promoted vs Background)
-│   │   │   ├── ats_service.py         # 18-platform ATS scraper fleet & refusal breakers
+│   │   │   ├── ats_service.py         # 27-platform ATS scraper fleet & refusal breakers
 │   │   │   ├── job_service.py         # External job board scrapers & deduplication
 │   │   │   ├── job_match.py           # Lexical & deterministic resume-to-job matching
 │   │   │   ├── health.py              # Telemetry tracking & Discord embed builders
@@ -24,15 +24,15 @@ discordbot/
 │   ├── scripts/
 │   │   ├── mcp_server.py              # 45-tool Python MCP server
 │   │   └── mcp_server.cjs             # Standalone Node.js JSON-RPC runner & bridge
-│   ├── tests/
-│   │   └── test_mcp_server.py         # Pytest verification suite
+│   ├── tests/                         # Pytest suite (~177 files, ~3.5k tests)
+│   │   └── test_mcp_server.py         # MCP server tests (what `npm test` runs)
 │   ├── data/
-│   │   ├── jba/jobs/jobs.db           # SQLite archive in WAL mode (105k+ jobs)
+│   │   ├── jba/jobs/jobs.db           # SQLite, WAL mode: the current archive week
 │   │   ├── semantic_heads/            # Dynamic Nomic classification heads & datasets
 │   │   └── dead_slugs/                # Per-platform 404 tracking with 90d TTL
+│   ├── .agent/skills/
+│   │   └── scheduler-balance/SKILL.md # Request/worker balancing operational runbook
 │   └── package.json                   # Node scripts: test, selftest, start
-├── .agent/skills/
-│   └── scheduler-balance/SKILL.md     # Request/worker balancing operational runbook
 ├── package.json                       # Workspace-level Node runner scripts
 └── AGENTS.md                          # Repository instructions & guardrails
 ```
@@ -63,7 +63,7 @@ discordbot/
 Whenever modifying MCP tools, scheduler routines, or bot services, run these verification steps:
 
 ```bash
-# 1. Run full unit test suite (39 test cases, 100% passing)
+# 1. MCP server tests (~40 cases, seconds); the full suite is `pytest tests`
 npm test
 # or: pytest tests/test_mcp_server.py
 

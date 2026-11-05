@@ -11,6 +11,12 @@ This repository now includes GitHub Actions workflows in `.github/workflows/`.
     against locally.
   - Installs dependencies and runs `pytest -q`.
 
+- `quality.yml`
+  - Runs on pushes to `main` or `master`, and on all pull requests.
+  - Installs only the pinned checkers (`requirements-dev.txt`) and runs
+    `python scripts/code_quality.py`, which fails when any (file, rule) count
+    rises above `quality_baseline.json`. See `docs/CODING_STANDARDS.md`.
+
 - `cd-release.yml`
   - Runs when you push a tag starting with `v` (example: `v1.0.0`).
   - Also supports manual runs via **Actions -> CD Release -> Run workflow**.

@@ -134,7 +134,7 @@ All started from `src/watchers/manager.py`. If one dies, the watchdog
 - **Where:** `manager.py:1037-1207`, ensured by `_ensure_ats_scrape_loop` `:1209-1213`.
 - **Cadence:** 4 cycles/day, one every 6 h (`:1041-1042`). Sleeps an hour when no
   channel has a job watcher enabled (`:1074-1080`).
-- **Does:** fans 18 platforms (`ats_service.py:59-62`) out concurrently, each its own
+- **Does:** fans 24 platforms (`ats_service.py:59-62`) out concurrently, each its own
   scheduler submission at BACKGROUND tier, each bounded by `ATS_PLATFORM_TIMEOUT_S`
   and the whole cycle by `ats_cycle_timeout` (`manager.py:98-122`). Slug order comes
   from `_ordered_slugs` (`:703-740`), which combines geo priority with a persisted
@@ -226,7 +226,8 @@ Tests: `tests/test_job_match.py` (157), `test_description_cache.py`,
 
 | Module | Role |
 | --- | --- |
-| `merge_data.py` | `log_jobs` writes into `data/jba/jobs/jobs.db`; weekly rollover to `<month>/<week>.zip`; monthly consolidation; `commit_archives_daily` publishes zips via git when `JBA_ARCHIVE_GIT_COMMIT` (push additionally needs `JBA_ARCHIVE_GIT_PUSH`) |
+| `merge_data.py` | `log_jobs` writes into `data/jba/jobs/jobs.db`; weekly rollover to `<month>/<week>.zip`; monthly consolidation; `commit_archives_daily` publishes zips via git when `JBA_ARCHIVE_GIT_COMMIT` (push additionally needs `JBA_ARCHIVE_GIT_PUSH`); the weekly rollover hands freed pages back to disk (incremental auto-vacuum) |
+| `db_release.py` | once a UTC day, `VACUUM INTO` snapshot of `jobs.db`, zstd-compressed, published as GitHub release `jobs-db-YYYY-MM-DD` via `gh`; newest 11 kept. Off unless `JBA_DB_RELEASE` |
 | `archive_index.py` | SQLite index over the archive zips, used by ATS archive dedup (`ats_service.py:2868-2886`) and rebuilt on schema change — it **drops** its tables, which is why the description cache deliberately does not live there |
 | `description_cache.py` | Job descriptions keyed on posting URL. Successes cached forever, failures for 3 days (`:52-57`) |
 | `geo_priority.py` | Country→slug index learned from the archive; **orders, never filters** |
@@ -240,7 +241,7 @@ Tests: `test_archive_index.py`, `test_archive_metrics.py`, `test_archive_git_pub
 
 ### 3.4 ATS scrapers — `src/services/ats_service.py`
 
-18 platforms (`:30-62`). Dead-slug lifecycle: 90-day TTL (`:124`), 7-day recheck
+24 platforms (`:30-62`). Dead-slug lifecycle: 90-day TTL (`:124`), 7-day recheck
 window (`:131`), plus a per-slug 0-7 day spread (`:139`) so ~19 800 dead slugs do
 not all re-probe on the same day and re-synchronise. All the shared dicts are
 guarded by a reentrant lock (`:239`) because 30-50 threads per platform mutate
@@ -370,11 +371,12 @@ asserts this state deliberately.
 
 ## 6. Non-Discord surface
 
-`scripts/mcp_server.py` exposes the archive read-only over MCP: `search_jobs`
-(`:83`), `archive_stats` (`:121`), `archive_days` (`:150`), `ats_coverage`
-(`:174`). All annotated read-only. Depends on `data/jba/jobs` and, for coverage,
-on `ats_service.load_company_lists` + `_load_dead_slugs`. Tests: **NONE**
-directly; it reuses tested primitives.
+`scripts/mcp_server.py` exposes a fast, token-efficient, read-only MCP suite (11 tools):
+- Job Discovery & Detail: `search_jobs` (fast SQLite index query + compact mode), `get_job_details` (2-stage on-demand retrieval by `job_id`), `archive_stats`, `archive_days`.
+- Bot Runtime Diagnostics: `get_bot_status` (process liveness, memory, uptime, channel counts), `get_channel_config` (pruned seen-list summary).
+- ATS Intelligence: `lookup_ats_company` (directory across 24 platforms), `ats_coverage` (platform refusal & dead slug tracker).
+- Resume Profiles & Local Scoring: `list_resume_profiles`, `get_resume_profile`, `match_jobs_for_profile` (local deterministic lexical/skill scoring with zero external LLM API cost).
+All annotated read-only. Tests: `tests/test_mcp_server.py`.
 
 `run.py` boot sequence (`:128-160`): kills any stale bot, then runs
 `sync_ats_companies.py` unless `--skip-ats-sync`, then launches `src/app.py`
