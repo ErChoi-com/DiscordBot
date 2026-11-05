@@ -270,7 +270,12 @@ def _clear_profile_locks(profile_path: str) -> None:
             pass
 
 
-_SESSION_FILES = ["Cookies", "Preferences", "Login Data"]
+# What a logged-in session needs: cookies (plus Local State, copied by the
+# callers, which holds the key that decrypts them) and site storage. "Login
+# Data" -- Chrome's saved-password store -- is deliberately not copied: no
+# scrape signs in with a password, and the runtime profile should not carry
+# the user's credentials for every site they have ever saved.
+_SESSION_FILES = ["Cookies", "Preferences"]
 _SESSION_DIRS = ["Network", "Local Storage", "Session Storage", "IndexedDB"]
 
 
