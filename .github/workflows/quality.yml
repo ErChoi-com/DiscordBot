@@ -1,0 +1,40 @@
+name: Code quality
+
+# scripts/code_quality.py against quality_baseline.json: no (file, rule) count
+# may rise. See docs/CODING_STANDARDS.md.
+#
+# Only the pinned checkers are installed, not the bot's requirements: the
+# default families read source and run ruff and vulture, which import nothing
+# from the code. mypy (--with-types) is left to local runs because what it
+# reports depends on which packages are installed.
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: quality-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+          cache: pip
+          cache-dependency-path: requirements-dev.txt
+
+      - name: Install checkers
+        run: pip install -r requirements-dev.txt
+
+      - name: Check against the baseline
+        run: python scripts/code_quality.py

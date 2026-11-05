@@ -1,0 +1,3 @@
+[mcp_servers.jobbot]
+command = "python"
+args = ["scripts/mcp_server.py"]

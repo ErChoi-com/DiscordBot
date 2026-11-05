@@ -1,0 +1,7 @@
+# Code quality tools for scripts/code_quality.py and the check_code_quality MCP tool.
+# Pinned exactly: a new release can change what a rule reports, which moves the
+# counts in quality_baseline.json without any code changing. Upgrade one tool
+# at a time and re-record the baseline in the same commit.
+ruff==0.17.1
+vulture==2.16
+mypy==2.3.0

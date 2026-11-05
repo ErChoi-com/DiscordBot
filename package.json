@@ -1,0 +1,26 @@
+{
+  "name": "rebuilt-jobbot-mcp",
+  "version": "1.0.0",
+  "description": "Token-optimized Model Context Protocol (MCP) server for Discord Job Bot",
+  "main": "scripts/mcp_server.cjs",
+  "scripts": {
+    "start": "node scripts/mcp_server.cjs",
+    "selftest": "node scripts/mcp_server.cjs --selftest",
+    "list-tools": "node scripts/mcp_server.cjs list-tools",
+    "call": "node scripts/mcp_server.cjs call",
+    "test": "pytest tests/test_mcp_server.py",
+    "quality": "python scripts/code_quality.py",
+    "quality:report": "python scripts/code_quality.py --report",
+    "quality:types": "python scripts/code_quality.py --with-types",
+    "test:quality": "pytest tests/test_quality_checks.py tests/test_quality_ratchet.py tests/test_quality_external.py tests/test_quality_api.py"
+  },
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "discord-bot",
+    "job-search",
+    "token-optimization"
+  ],
+  "author": "",
+  "license": "ISC"
+}

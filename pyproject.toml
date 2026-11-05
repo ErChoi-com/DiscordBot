@@ -1,0 +1,139 @@
+# Tooling configuration only. The bot is not an installable package: it runs
+# as `python src/app.py` with src/ on sys.path, so there is no [project] table.
+#
+# What runs and how: docs/CODING_STANDARDS.md. One command checks everything:
+#     python scripts/code_quality.py            (--report for detail, --update to tighten)
+
+[tool.ruff]
+# The version is pinned in requirements-dev.txt, not with required-version,
+# which would break an editor's bundled ruff. code_quality.py warns when the
+# ruff it finds is not the pinned one, because an upgrade can change what a
+# rule reports and move the baseline counts without any code changing.
+# The aggregator fork runs under Python 3.11 and scripts may too, so nothing
+# may suggest syntax newer than that.
+target-version = "py311"
+line-length = 120
+# .gitignore is respected as well (chrome_profile, .venv, logs, ...).
+extend-exclude = [
+    "vendor",           # the aggregator fork keeps upstream's code as-is
+    "data",
+    "models",
+    "resumes",
+    "future_work",
+    ".e2e_output",
+]
+
+[tool.ruff.lint]
+# Structure and correctness only. No formatting, import-order or
+# modernisation rules: they say nothing about how the code is built and would
+# only churn files that are being worked on. ruff 0.17's own default set is
+# much broader than this, so the selection is explicit.
+select = [
+    # Definite bugs: undefined names, unused imports and variables, syntax
+    # errors, duplicate keys, mutable defaults, loop-variable closures.
+    "F", "E9", "PLE",
+    "B002", "B006", "B008", "B015", "B017", "B018", "B023", "B033",
+    # Error handling: an except that passes or continues hides the failure.
+    # (Not BLE001: catching Exception and logging it is a deliberate policy in
+    # the bot's handlers and loops.)
+    "S110", "S112",
+    # Structure (SOLID proxies): complexity, size, argument lists, globals.
+    "C901", "PLR0912", "PLR0915", "PLR0913", "PLW0603",
+]
+
+[tool.ruff.lint.mccabe]
+max-complexity = 15
+
+[tool.ruff.lint.pylint]
+max-branches = 15
+max-statements = 60
+max-args = 8
+
+[tool.ruff.lint.per-file-ignores]
+# Test helpers build fixtures with many arguments and long setup.
+"tests/**" = ["PLR0913", "PLR0915"]
+
+[tool.ruff.format]
+# Not run yet: one reformat commit, after the open branches have merged.
+quote-style = "preserve"
+line-ending = "auto"
+
+[tool.code_quality]
+# Read by scripts/code_quality.py. The checkers are generic; this table says
+# what they apply to here. Every count is a ceiling per (file, rule) kept in
+# quality_baseline.json: a change may lower one, never raise it.
+baseline = "quality_baseline.json"
+python_roots = ["src", "scripts", "tests", "deploy", "autofill_extension"]
+test_roots = ["tests"]
+# Upstream, generated or downloaded files keep whatever bytes they arrived with.
+hygiene_exclude = ["vendor", "data", "models", ".e2e_output"]
+# Rules where an instance is a bug or a broken invariant, not a style choice:
+# --update records the first baseline but never a new instance afterwards.
+zero_tolerance = [
+    "F", "E9", "PLE", "B",
+    "QH001", "QH002", "QH004", "QH005",
+    "QL001", "QL002",
+    "QI001", "QI002", "QI003", "QI004",
+]
+
+[tool.code_quality.layers]
+# src/ runs with itself on sys.path, so its packages import each other by
+# their top-level names. A lower layer may not import a higher one; names in
+# one group are peers.
+root = "src"
+order = [
+    ["app"],
+    ["commands"],
+    ["ui"],
+    ["watchers"],
+    ["services"],
+    ["state", "config"],
+]
+# The aggregator is a Python 3.11 subprocess (vendor/aggregator); importing it
+# in-process would pull it onto the bot's interpreter.
+forbidden_imports = ["jobspy", "aggregator"]
+
+[tool.code_quality.design]
+roots = ["src", "scripts"]
+# Where a lowercase module-level dict/list/set is shared state between threads.
+shared_state_roots = ["src"]
+# A module longer than this needs a reason; each further step counts again.
+module_line_soft_limit = 1500
+module_line_step = 500
+function_line_limit = 200
+
+[tool.code_quality.dead_code]
+roots = ["src", "scripts"]
+min_confidence = 60
+# Entry points the frameworks call by name or registration, never directly.
+ignore_decorators = [
+    "@mcp.tool", "@*.command", "@*.event", "@*.listener", "@*.error",
+    "@discord.ui.*", "@app_commands.*", "@tasks.loop", "@pytest.fixture",
+]
+ignore_names = [
+    "on_*", "setup_hook", "interaction_check", "callback",  # discord.py overrides
+    "visit_*", "generic_visit",                              # ast.NodeVisitor
+    "do_*", "handle_*", "redirect_request",                  # http.server, urllib
+    "__getattr__", "__dir__",                                # module-level lazy imports
+]
+
+[tool.code_quality.invariants]
+# AGENTS.md section 2, as checks. jobs.db is held open in WAL mode by the live
+# bot; anything else that opens it must be read-only. src/ is the bot itself.
+read_only_databases = ["jobs.db"]
+read_only_exempt_roots = ["src", "tests"]
+# MCP tools: no **kwargs (it becomes a required "kwargs" property in the
+# schema) and compact output unless JSON is asked for.
+tool_decorator = "mcp.tool"
+tool_format_default = "compact"
+# Logs grow to megabytes; read their tail with _tail_lines, not read_text().
+tail_only_names = '(?i)(?<![a-z0-9])logs?(?![a-z0-9])'
+
+[tool.mypy]
+# Run through scripts/code_quality.py --with-types, which keeps the cache
+# outside the repo. Module names are relative to src/, the way the bot imports.
+files = ["src"]
+mypy_path = "src"
+explicit_package_bases = true
+ignore_missing_imports = true
+warn_unused_configs = true

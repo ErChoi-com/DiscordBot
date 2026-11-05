@@ -1,0 +1,502 @@
+{
+ "about": "Ceilings per (file, rule) for scripts/code_quality.py. Lower them with --update; never raise them by hand.",
+ "tools": {
+  "mypy": "2.3.0",
+  "ruff": "0.17.1",
+  "vulture": "2.16"
+ },
+ "counts": {
+  "autofill_extension/tests/test_e2e.py": {
+   "F401": 1
+  },
+  "deploy/docker_smoke.py": {
+   "QH007": 4
+  },
+  "scripts/benchmark_hardware.py": {
+   "B023": 1,
+   "PLR0915": 1,
+   "QH007": 2
+  },
+  "scripts/benchmark_posting_classifier.py": {
+   "F401": 2
+  },
+  "scripts/benchmark_semantic_watcher.py": {
+   "C901": 1,
+   "F401": 1,
+   "PLR0912": 1,
+   "PLR0915": 1,
+   "PLW0603": 1
+  },
+  "scripts/boilerplate_label.py": {
+   "PLR0915": 1
+  },
+  "scripts/build_geo_db.py": {
+   "C901": 1,
+   "PLR0912": 1,
+   "PLR0915": 1
+  },
+  "scripts/check_platform_yield.py": {
+   "PLR0915": 1
+  },
+  "scripts/check_probe_discrimination.py": {
+   "F401": 1
+  },
+  "scripts/company_name_affixes.py": {
+   "F841": 1
+  },
+  "scripts/compute_metrics.py": {
+   "C901": 1,
+   "PLR0912": 1
+  },
+  "scripts/harvest_ats.py": {
+   "C901": 1,
+   "PLR0912": 1,
+   "PLR0913": 1,
+   "PLR0915": 1,
+   "QD001": 2,
+   "QD002": 1,
+   "S110": 1
+  },
+  "scripts/harvest_company_names.py": {
+   "PLR0913": 1
+  },
+  "scripts/harvest_deepseek_token.py": {
+   "F401": 2,
+   "F541": 1,
+   "S110": 1
+  },
+  "scripts/mcp_server.py": {
+   "C901": 4,
+   "F401": 1,
+   "PLR0912": 4,
+   "PLR0913": 1,
+   "PLR0915": 4,
+   "PLW0603": 2,
+   "QD001": 5,
+   "QD002": 1,
+   "QV001": 1,
+   "S110": 11,
+   "S112": 9
+  },
+  "scripts/mine_hard_negatives.py": {
+   "F401": 1,
+   "S110": 1,
+   "S112": 1
+  },
+  "scripts/mine_seniority_titles.py": {
+   "S112": 1
+  },
+  "scripts/opus_relabel.py": {
+   "C901": 1
+  },
+  "scripts/posting_encoder_finetune.py": {
+   "PLR0915": 1
+  },
+  "scripts/posting_head_context.py": {
+   "PLR0913": 2
+  },
+  "scripts/posting_label.py": {
+   "C901": 1,
+   "PLR0915": 1
+  },
+  "scripts/posting_term_tagger.py": {
+   "PLR0915": 1
+  },
+  "scripts/posting_terms_e2e.py": {
+   "C901": 1,
+   "PLR0915": 1
+  },
+  "scripts/posting_train.py": {
+   "C901": 1,
+   "PLR0912": 1,
+   "PLR0915": 1,
+   "S110": 1
+  },
+  "scripts/relabel_pieces.py": {
+   "C901": 1,
+   "F841": 1,
+   "PLR0912": 1
+  },
+  "scripts/resume_trials.py": {
+   "C901": 2,
+   "F401": 2,
+   "PLR0912": 2,
+   "PLR0915": 2,
+   "QH007": 1
+  },
+  "scripts/run_resume.py": {
+   "F541": 2,
+   "PLR0915": 1
+  },
+  "scripts/train_dual_seniority.py": {
+   "F401": 2,
+   "F541": 1,
+   "PLR0913": 1,
+   "PLR0915": 1,
+   "QD002": 1
+  },
+  "scripts/train_matryoshka_posting.py": {
+   "C901": 1,
+   "F401": 1,
+   "PLR0912": 1,
+   "PLR0913": 1,
+   "PLR0915": 1,
+   "S112": 2
+  },
+  "scripts/train_matryoshka_seniority.py": {
+   "F401": 1,
+   "QV001": 1,
+   "S112": 1
+  },
+  "scripts/train_seniority_classifier.py": {
+   "F401": 1,
+   "PLR0915": 1
+  },
+  "scripts/validate_ats_slugs.py": {
+   "C901": 1,
+   "PLR0912": 1,
+   "PLR0915": 1,
+   "QD001": 1,
+   "S112": 1
+  },
+  "src/app.py": {
+   "C901": 1,
+   "PLR0915": 1,
+   "QD002": 1,
+   "QT001": 18,
+   "S112": 1
+  },
+  "src/commands/handlers.py": {
+   "C901": 3,
+   "F401": 1,
+   "F841": 2,
+   "PLR0912": 2,
+   "PLR0915": 3,
+   "QD001": 3,
+   "QD002": 1,
+   "QT001": 71,
+   "QV001": 1,
+   "S110": 2
+  },
+  "src/config.py": {
+   "F841": 1,
+   "QL001": 1
+  },
+  "src/services/ats_etags.py": {
+   "QD003": 4
+  },
+  "src/services/ats_service.py": {
+   "C901": 7,
+   "PLR0912": 5,
+   "PLR0913": 1,
+   "PLR0915": 3,
+   "PLW0603": 8,
+   "QD001": 6,
+   "QD003": 12,
+   "QT001": 6,
+   "QV001": 1,
+   "S110": 1,
+   "S112": 5
+  },
+  "src/services/browser_service.py": {
+   "F541": 1,
+   "PLR0912": 1,
+   "PLW0603": 25,
+   "QT001": 3,
+   "QV001": 2,
+   "S110": 13,
+   "S112": 2
+  },
+  "src/services/capacity.py": {
+   "QD003": 1
+  },
+  "src/services/company_names/__init__.py": {
+   "PLW0603": 1
+  },
+  "src/services/company_names/affixes.py": {
+   "PLR0913": 1
+  },
+  "src/services/company_names/store.py": {
+   "PLR0913": 1,
+   "S112": 1
+  },
+  "src/services/gateway_watch.py": {
+   "PLW0603": 1,
+   "S110": 2
+  },
+  "src/services/health.py": {
+   "PLR0912": 1,
+   "PLR0913": 1,
+   "QT001": 5
+  },
+  "src/services/jba/archive_index.py": {
+   "F401": 1,
+   "QD003": 1
+  },
+  "src/services/jba/db_release.py": {
+   "PLW0603": 2,
+   "QT001": 3
+  },
+  "src/services/jba/geo_db.py": {
+   "QD003": 1,
+   "S110": 3
+  },
+  "src/services/jba/geolocation.py": {
+   "C901": 1,
+   "F401": 2,
+   "PLR0912": 1
+  },
+  "src/services/jba/merge_data.py": {
+   "C901": 2,
+   "F401": 1,
+   "PLR0912": 2,
+   "PLW0603": 8,
+   "QT001": 5,
+   "S110": 5,
+   "S112": 1
+  },
+  "src/services/jba/scraper.py": {
+   "PLR0915": 1
+  },
+  "src/services/jba/semantic_dedup.py": {
+   "F401": 1,
+   "QT001": 2,
+   "S110": 1
+  },
+  "src/services/job_level.py": {
+   "C901": 1,
+   "PLR0912": 1
+  },
+  "src/services/job_match.py": {
+   "C901": 2,
+   "F401": 2,
+   "PLR0912": 1,
+   "PLR0913": 2,
+   "PLR0915": 1,
+   "QD001": 2,
+   "QV001": 1,
+   "S112": 1
+  },
+  "src/services/job_service.py": {
+   "C901": 3,
+   "F841": 1,
+   "PLR0912": 1,
+   "PLR0913": 4,
+   "PLR0915": 1,
+   "PLW0603": 17,
+   "QD001": 4,
+   "QD003": 5,
+   "QT001": 12,
+   "QV001": 3,
+   "S110": 12,
+   "S112": 11
+  },
+  "src/services/loop_watch.py": {
+   "PLW0603": 1
+  },
+  "src/services/places.py": {
+   "QD003": 1
+  },
+  "src/services/platform_support.py": {
+   "QD003": 1,
+   "QT001": 5,
+   "S110": 3
+  },
+  "src/services/priority_scheduler.py": {
+   "F401": 1,
+   "QT001": 2
+  },
+  "src/services/reddit_service.py": {
+   "C901": 3,
+   "PLR0912": 3,
+   "PLR0913": 8,
+   "PLR0915": 2,
+   "PLW0603": 5,
+   "QT001": 24,
+   "QV001": 1,
+   "S110": 1
+  },
+  "src/services/resumes/cache.py": {
+   "QT001": 1
+  },
+  "src/services/resumes/cover.py": {
+   "QT001": 1
+  },
+  "src/services/resumes/deepseek_web.py": {
+   "QT001": 4
+  },
+  "src/services/resumes/layout.py": {
+   "QD003": 2,
+   "QT001": 8,
+   "QV001": 5
+  },
+  "src/services/resumes/listing.py": {
+   "QD001": 4,
+   "QD002": 1,
+   "QD003": 1,
+   "QT001": 7
+  },
+  "src/services/resumes/posting_classifier.py": {
+   "QT001": 1
+  },
+  "src/services/resumes/posting_context.py": {
+   "QT001": 1
+  },
+  "src/services/resumes/posting_terms.py": {
+   "QD003": 2,
+   "QT001": 2
+  },
+  "src/services/resumes/resume.py": {
+   "QD001": 2,
+   "QD002": 1,
+   "QD003": 2,
+   "QT001": 14,
+   "QV001": 2
+  },
+  "src/services/resumes/structured.py": {
+   "QD001": 17,
+   "QD002": 5,
+   "QD003": 1,
+   "QT001": 16
+  },
+  "src/services/scrape_service.py": {
+   "QT001": 1,
+   "S110": 1
+  },
+  "src/services/semantic/engine.py": {
+   "QT001": 4,
+   "S110": 1
+  },
+  "src/services/semantic/head_trainer.py": {
+   "C901": 2,
+   "F401": 2,
+   "F841": 1,
+   "PLR0912": 2,
+   "PLR0913": 1,
+   "PLR0915": 2,
+   "QD002": 1,
+   "QT001": 14,
+   "QV001": 1,
+   "S110": 9,
+   "S112": 1
+  },
+  "src/state/store.py": {
+   "QD003": 1,
+   "QL001": 2,
+   "QT001": 2
+  },
+  "src/ui/views.py": {
+   "QD003": 1,
+   "QT001": 24,
+   "QV001": 1,
+   "QV002": 4,
+   "S110": 3
+  },
+  "src/watchers/manager.py": {
+   "B023": 4,
+   "C901": 1,
+   "F401": 1,
+   "F841": 1,
+   "PLR0915": 2,
+   "QD001": 2,
+   "QD002": 1,
+   "QT001": 22,
+   "S110": 2
+  },
+  "tests/benchmark_nomic_holistic.py": {
+   "F401": 1,
+   "S112": 1
+  },
+  "tests/resume_profile_fixture.py": {
+   "PLW0603": 1
+  },
+  "tests/stress_test_nomic_architecture.py": {
+   "F401": 7,
+   "F841": 1
+  },
+  "tests/test_all_model_pipeline.py": {
+   "PLR0912": 1
+  },
+  "tests/test_ats_cap_after_cutoff.py": {
+   "F401": 1
+  },
+  "tests/test_ats_cycle_pacing.py": {
+   "F401": 1
+  },
+  "tests/test_ats_http_session.py": {
+   "F401": 1
+  },
+  "tests/test_bestjobs_neural.py": {
+   "F401": 1
+  },
+  "tests/test_browser_service_dispatch.py": {
+   "B023": 4
+  },
+  "tests/test_cover_letter.py": {
+   "F811": 1
+  },
+  "tests/test_dedup_stress.py": {
+   "F401": 6
+  },
+  "tests/test_deepseek_web.py": {
+   "B017": 1
+  },
+  "tests/test_dynamic_ats_slots.py": {
+   "F401": 6
+  },
+  "tests/test_dynamic_dimension_resizing.py": {
+   "F401": 3
+  },
+  "tests/test_harvest_sync.py": {
+   "F401": 1
+  },
+  "tests/test_job_level.py": {
+   "B017": 1
+  },
+  "tests/test_job_match.py": {
+   "F841": 1
+  },
+  "tests/test_job_region_control.py": {
+   "F401": 2
+  },
+  "tests/test_jobsettings_modal.py": {
+   "F811": 1
+  },
+  "tests/test_listing_word_casing.py": {
+   "PLW0603": 2
+  },
+  "tests/test_massive_architecture_edge_cases.py": {
+   "F401": 6
+  },
+  "tests/test_no_unhidden_subprocess.py": {
+   "C901": 2,
+   "PLR0912": 2
+  },
+  "tests/test_nomic_all_edge_cases.py": {
+   "F401": 9,
+   "F541": 1
+  },
+  "tests/test_oracle_personio_scrapers.py": {
+   "F401": 1
+  },
+  "tests/test_priority_scheduler_integration.py": {
+   "F401": 1
+  },
+  "tests/test_resume_service.py": {
+   "F401": 1
+  },
+  "tests/test_retrain_pipeline.py": {
+   "F401": 3
+  },
+  "tests/test_structured_resume.py": {
+   "F811": 2,
+   "F841": 1
+  },
+  "tests/test_validate_ats_slugs.py": {
+   "F841": 1
+  },
+  "tests/test_validator_outage_guard.py": {
+   "B023": 1
+  }
+ }
+}
