@@ -86,6 +86,9 @@ def test_reset_owner_spawns_detached_forcerun(monkeypatch, tmp_path: Path) -> No
     assert args[0] == sys.executable
     assert args[1] == str(tmp_path / "run.py")
     assert args[2] == "--forcerun"
+    # The restarted bot's output must land in the console log, not in a
+    # console window of its own that dies with it.
+    assert args[3:] == ["--log", str(tmp_path / "logs" / "bot_console.log")]
     assert cwd == tmp_path
     assert any("Restarting" in text for text in message.channel.sent)
 

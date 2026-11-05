@@ -91,7 +91,59 @@ def _isolate_archive_index(tmp_path, monkeypatch):
         monkeypatch.setattr(merge_data, "_DB_PATH", jobs_dir / "jobs.db", raising=False)
     except ImportError:
         pass
+    else:
+        # Importing scripts/mcp_server (which collection does for the MCP
+        # tests) swaps merge_data's connector for a read-only one for the
+        # whole process, and a tmp jobs.db cannot be created through that:
+        # every archive-writing test failed with "unable to open database
+        # file" once an MCP test module was collected. Give them the real one.
+        writable = getattr(sys.modules.get("mcp_server"), "_ARCHIVE_WRITABLE_GET_CONN", None)
+        if writable is not None:
+            monkeypatch.setattr(merge_data, "_get_conn", writable)
+            if getattr(merge_data._local, "ro_path", None) is not None:
+                merge_data._local.conn = merge_data._local.ro_path = None
     yield
+
+
+@pytest.fixture(autouse=True)
+def _isolate_company_names(tmp_path):
+    """Keep employer names out of the real data/company_names.json.
+
+    Every ATS fan-out records names and flushes them, and the display reads
+    them, so any scraper or shape_job_item test reaches the shared store. A
+    fresh one per test also keeps a name one test recorded from labelling
+    another test's rows.
+    """
+    try:
+        from services import company_names as names_module
+    except ImportError:
+        yield
+        return
+    previous = names_module.use_company_names(
+        names_module.CompanyNames(tmp_path / "company_names.json"))
+    yield
+    names_module.use_company_names(previous)
+
+
+@pytest.fixture(autouse=True)
+def _restore_company_list_cache():
+    """Put back whatever company-list cache the test started with.
+
+    load_company_lists caches its first answer for the life of the process. A
+    test that points _JBA_DIR at a tmp fleet and loads it leaves that fake
+    fleet cached after monkeypatch restores the path, and every later reader
+    sees it: test_ats_fanout_deadline's real-fleet check failed whenever the
+    shuffle ran it after test_company_list_cache. Restoring rather than
+    clearing keeps the real fleet warm, so the tests that use it parse it once.
+    """
+    try:
+        from services import ats_service
+    except ImportError:
+        yield
+        return
+    saved = ats_service._company_cache
+    yield
+    ats_service._company_cache = saved
 
 
 @pytest.fixture(autouse=True)
@@ -217,14 +269,45 @@ def _no_dotenv_provider_keys(monkeypatch):
     """GeminiSettings(api_key=None) is NOT keyless: the provider chain falls
     back to real .env openrouter/groq keys, so any test that exhausts the
     fake gemini path would silently make live LLM calls. Tests that want the
-    openrouter/groq path must set keys explicitly on their settings object."""
+    openrouter/groq path must set keys explicitly on their settings object.
+
+    deepseek-web is the user's personal chat account, so its shared client is
+    also swapped for one whose transport refuses to send: a test that does set
+    a token reaches a loud error, never chat.deepseek.com, and every test
+    starts with a fresh RateGovernor."""
     try:
-        from services.resumes import listing
+        from services.resumes import deepseek_web, listing
     except ImportError:
         yield
         return
     monkeypatch.setattr(listing, "_openrouter_api_key", lambda: None)
     monkeypatch.setattr(listing, "_groq_api_key", lambda: None)
+    monkeypatch.setattr(listing, "_nvidia_api_key", lambda: None)
+    monkeypatch.setattr(listing, "_deepseek_web_token", lambda: None)
+    monkeypatch.setattr(deepseek_web, "_DEFAULT_CLIENT", deepseek_web.DeepSeekWebClient(transport=_NoNetworkTransport()))
+    yield
+
+
+class _NoNetworkTransport:
+    def post(self, path, headers, body, *, timeout):
+        raise RuntimeError(f"test tried to reach chat.deepseek.com{path}; pass a fake transport")
+
+
+@pytest.fixture(autouse=True)
+def _no_deployed_term_tagger(request, monkeypatch):
+    """The JD-tool picker switches to the term tagger whenever
+    posting_term_tagger.pt sits in models/posting_encoder, so every rules test
+    would pass or fail on what is deployed. Outside test_posting_terms (which
+    deploys its own copy into tmp_path) the rules picker is what is tested."""
+    if request.module.__name__.endswith("test_posting_terms"):
+        yield
+        return
+    try:
+        from services.resumes import posting_terms
+    except ImportError:
+        yield
+        return
+    monkeypatch.setattr(posting_terms, "deployed_term_tagger", lambda: None)
     yield
 
 
@@ -257,3 +340,23 @@ def _isolate_process_env():
     yield
     _os.environ.clear()
     _os.environ.update(saved)
+
+
+# Skip reasons the semantic tests give when the nomic checkpoint or a trained
+# head is missing. Locally that is a legitimate skip; on the CI job that
+# installs the model it means the job silently tested nothing.
+_MODEL_SKIP_MARKERS = ("unavailable", "not present in models/")
+
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_makereport(item, call):
+    outcome = yield
+    report = outcome.get_result()
+    import os
+
+    if not report.skipped or not os.environ.get("REQUIRE_SEMANTIC_MODEL"):
+        return
+    reason = str(report.longrepr[-1]) if isinstance(report.longrepr, tuple) else str(report.longrepr)
+    if any(marker in reason for marker in _MODEL_SKIP_MARKERS):
+        report.outcome = "failed"
+        report.longrepr = f"REQUIRE_SEMANTIC_MODEL is set, but the test skipped: {reason}"

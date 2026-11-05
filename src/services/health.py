@@ -235,6 +235,14 @@ class WatcherHealthTracker:
     def set_ats_task_alive(self, alive: bool) -> None:
         self._ats.task_alive = alive
 
+    def restore_ats_runs(self, scrapes_today: int, last_scrape_at: float, daily_cap: int) -> None:
+        """Seed the day's count from the on-disk run log at startup, so
+        `.health` agrees with the loop after a restart instead of reading 0."""
+        self._ats.scrapes_today = scrapes_today
+        self._ats.daily_cap = daily_cap
+        if last_scrape_at > self._ats.last_scrape_at:
+            self._ats.last_scrape_at = last_scrape_at
+
     def record_ats_platform_result(
         self,
         platform: str,
@@ -356,7 +364,9 @@ class WatcherHealthTracker:
         which is the quiet-versus-failed confusion the platform-level record
         already had to be cured of.
         """
-        self._ats.last_cycle_error = str(error) or "error"
+        # Shown inside a 1024-character embed field: a long exception text
+        # would make Discord reject the whole health embed.
+        self._ats.last_cycle_error = (str(error) or "error")[:200]
         self._ats.last_cycle_error_at = time.time()
         self._ats.scrapes_today = scrapes_today
         self._ats.daily_cap = daily_cap
@@ -823,7 +833,7 @@ def build_all_health_embed(
     if lines:
         embed.add_field(
             name=f"Job Watchers ({len(lines)})",
-            value="\n".join(lines),
+            value=_join_within_limit(lines),
             inline=False,
         )
 

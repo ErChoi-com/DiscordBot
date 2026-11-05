@@ -278,7 +278,7 @@ def test_the_detach_flags_are_unchanged_by_the_settle_check(tmp_path):
     import unittest.mock as m
     with m.patch.object(ps.subprocess, "Popen", fake_popen):
         ps.spawn_detached(["x"], system=ps.WINDOWS)
-    assert calls["creationflags"] == ps.DETACHED_PROCESS | ps.CREATE_NEW_PROCESS_GROUP
+    assert calls["creationflags"] == ps.CREATE_NO_WINDOW | ps.CREATE_NEW_PROCESS_GROUP
 
     calls.clear()
     with m.patch.object(ps.subprocess, "Popen", fake_popen):

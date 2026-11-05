@@ -79,6 +79,13 @@ if defined PYTHON_EXE (
   py -3 sync_ats_companies.py
 )
 
+echo [run.bat] Syncing vendor/JobSpy...
+if defined PYTHON_EXE (
+  "%PYTHON_EXE%" sync_jobspy.py
+) else (
+  py -3 sync_jobspy.py
+)
+
 if not defined PYTHON_EXE (
   where py >nul 2>nul
   if errorlevel 1 (
@@ -99,6 +106,11 @@ if exist "%~dp0logs\bot_console.log" for %%F in ("%~dp0logs\bot_console.log") do
   copy /y "%~dp0logs\bot_console.log" "%~dp0logs\bot_console.log.1" >nul
   type nul > "%~dp0logs\bot_console.log"
 )
+
+rem Unbuffered, as run.py (-u) and deploy/discordbot.service already are: with
+rem stdout redirected to the log, print() output otherwise sits in an 8KB
+rem buffer for minutes, so the log stops mid-event while stderr keeps going.
+set "PYTHONUNBUFFERED=1"
 
 if defined PYTHON_EXE (
   echo [run.bat] Starting bot with: "%PYTHON_EXE%" src\app.py

@@ -347,7 +347,7 @@ class _StillRunning:
         raise ps.subprocess.TimeoutExpired(cmd="child", timeout=timeout)
 
 
-def test_spawn_detached_uses_windows_detached_creationflags(monkeypatch):
+def test_spawn_detached_uses_a_hidden_console_on_windows(monkeypatch):
     calls: list[tuple[list[str], dict]] = []
 
     def fake_popen(args, **kwargs):
@@ -363,7 +363,7 @@ def test_spawn_detached_uses_windows_detached_creationflags(monkeypatch):
     assert (ok, detail) == (True, "")
     args, kwargs = calls[0]
     assert args == ["python", "run.py", "--forcerun"]
-    assert kwargs["creationflags"] == ps.DETACHED_PROCESS | ps.CREATE_NEW_PROCESS_GROUP
+    assert kwargs["creationflags"] == ps.CREATE_NO_WINDOW | ps.CREATE_NEW_PROCESS_GROUP
     assert "start_new_session" not in kwargs
     assert kwargs["cwd"] == "/bot"
 
@@ -576,18 +576,28 @@ def test_low_priority_args_are_hidden_as_well_as_backgrounded():
     assert flags & ps.BELOW_NORMAL_PRIORITY_CLASS, "lost the priority flag"
 
 
-def test_no_window_is_not_combined_with_detached_process():
-    """CREATE_NO_WINDOW and DETACHED_PROCESS are mutually exclusive on Windows.
+def test_spawn_detached_does_not_use_detached_process():
+    """CREATE_NO_WINDOW and DETACHED_PROCESS are mutually exclusive on Windows,
+    and it is DETACHED_PROCESS that has to go.
 
-    Passing both makes CreateProcess fail outright, so spawn_detached must keep
-    using DETACHED_PROCESS alone -- a detached child has no console anyway.
+    "A detached child has no console anyway" was the reasoning, and it is true
+    of the child only. Every console program *it* starts gets a new visible
+    window -- after each .reset that was the bot itself, whose output then went
+    into that window rather than any log (tests/test_reset_output_capture.py).
     """
-    import inspect
+    flags = ps.CREATE_NO_WINDOW | ps.CREATE_NEW_PROCESS_GROUP
+    calls: dict = {}
 
-    source = inspect.getsource(ps.spawn_detached)
+    def fake_popen(args, **kwargs):
+        calls.update(kwargs)
+        return _StillRunning()
 
-    assert "DETACHED_PROCESS" in source
-    assert "CREATE_NO_WINDOW" not in source
+    import unittest.mock as m
+    with m.patch.object(ps.subprocess, "Popen", fake_popen):
+        ps.spawn_detached(["x"], system=ps.WINDOWS)
+
+    assert calls["creationflags"] == flags
+    assert not calls["creationflags"] & ps.DETACHED_PROCESS
 
 
 def test_every_subprocess_spawn_suppresses_its_console():

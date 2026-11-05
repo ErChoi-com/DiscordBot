@@ -1,6 +1,10 @@
 from __future__ import annotations
 
 import json
+import os
+import shutil
+import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -36,7 +40,6 @@ JOB_DEFAULTS: dict[str, Any] = {
     "results_wanted": 50,
     "refresh_seconds": 900,
     "country_indeed": "AUTO",
-    "allow_north_america": False,
     # nomic @768 scale (services.semantic.thresholds): MiniLM's 0.30 / 0.20.
     "semantic_threshold": DEFAULT_SEMANTIC_THRESHOLD,
     "ats_semantic_threshold": DEFAULT_ATS_SEMANTIC_THRESHOLD,
@@ -75,7 +78,6 @@ DEFAULT_CONFIG_OVERRIDES: tuple[tuple[dict[str, Any], tuple[tuple[str, str, type
             ("results_wanted", "job_default_results_wanted", int),
             ("refresh_seconds", "job_default_refresh_seconds", int),
             ("country_indeed", "job_default_country_indeed", str),
-            ("allow_north_america", "job_default_allow_north_america", bool),
         ),
     ),
     (
@@ -100,9 +102,117 @@ def init_store_defaults(config: Any) -> None:
     REDDIT_DEFAULTS["subreddits"] = [str(getattr(config, "reddit_default_subreddit", "wallpapers"))]
 
 
+_MISSING = object()
+
+# Sections whose values are per-channel (or per-guild) dicts of settings: an
+# outside edit to one key must not take the rest of that channel's settings
+# with it.
+_NESTED_SECTIONS = (
+    "channel_scrape_settings",
+    "channel_job_settings",
+    "channel_reddit_settings",
+    "guild_quotas",
+)
+_FLAT_SECTIONS = ("channel_modes", "channel_cheatsheet_ids")
+
+
+def _merge_section(ours: dict, base: dict, theirs: dict, nested: bool) -> dict:
+    """Three-way merge: whatever the other writer changed since ``base`` wins, the rest stays ours."""
+    merged = dict(ours)
+    for key in base.keys() | theirs.keys():
+        before = base.get(key, _MISSING)
+        after = theirs.get(key, _MISSING)
+        if before == after:
+            continue
+        if after is _MISSING:
+            merged.pop(key, None)
+            continue
+        current = merged.get(key, _MISSING)
+        if nested and isinstance(after, dict) and isinstance(current, dict):
+            merged[key] = _merge_section(current, before if isinstance(before, dict) else {}, after, nested=False)
+        else:
+            merged[key] = after
+    return merged
+
+
+def _merge_seen(ours: dict, base: dict, theirs: dict) -> dict:
+    """Seen links merge as sets: keep our adds, take theirs, honour what they removed."""
+    merged: dict[str, list[str]] = {}
+    for key in ours.keys() | theirs.keys():
+        mine = set(ours.get(key, ()))
+        before = set(base.get(key, ()))
+        after = set(theirs.get(key, ()))
+        links = (mine | (after - before)) - (before - after)
+        if links or key in theirs:
+            merged[key] = list(links)
+    return merged
+
+
+def merge_state_payloads(ours: dict, base: dict, theirs: dict) -> dict:
+    merged = dict(ours)
+    for section in _NESTED_SECTIONS + _FLAT_SECTIONS:
+        merged[section] = _merge_section(
+            ours.get(section) or {},
+            base.get(section) or {},
+            theirs.get(section) or {},
+            nested=section in _NESTED_SECTIONS,
+        )
+    merged["channel_job_seen"] = _merge_seen(
+        ours.get("channel_job_seen") or {},
+        base.get("channel_job_seen") or {},
+        theirs.get("channel_job_seen") or {},
+    )
+    return merged
+
+
+def _file_signature(path: Path) -> tuple[int, int] | None:
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    return (st.st_mtime_ns, st.st_size)
+
+
+def write_text_atomic(path: Path, text: str) -> None:
+    """Replace ``path`` in one step so a reader in another process never sees half a file.
+
+    Windows refuses the rename while another process has the file open, and
+    those readers are brief, so it retries before falling back to a plain write.
+    """
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    try:
+        tmp.write_text(text, encoding="utf-8")
+    except OSError:
+        tmp.unlink(missing_ok=True)  # a full disk leaves half a temp file behind
+        raise
+    for attempt in range(6):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError:
+            time.sleep(0.02 * (attempt + 1))
+    try:
+        path.write_text(text, encoding="utf-8")
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
 class RuntimeStore:
+    """The bot's per-channel state, kept in memory and mirrored to ``.bot_state.json``.
+
+    The bot is not the only writer: the MCP server changes settings and clears
+    seen links in the same file. So a save merges in whatever changed on disk
+    since this store last read or wrote it, instead of overwriting it, and
+    ``refresh_if_changed`` pulls those outside edits in between saves.
+    """
+
     def __init__(self, state_path: Path) -> None:
         self.state_path = state_path
+        self._lock = threading.RLock()
+        # What the file held when this store last synced with it (the merge
+        # base), and the file signature at that moment.
+        self._base: dict[str, Any] = {}
+        self._disk_signature: tuple[int, int] | None = None
         self.channel_modes: dict[int, str] = {}
         self.channel_scrape_settings: dict[int, dict[str, Any]] = {}
         self.channel_job_settings: dict[int, dict[str, Any]] = {}
@@ -188,8 +298,8 @@ class RuntimeStore:
         current[key] = value
         self.save()
 
-    def save(self) -> None:
-        payload = {
+    def _payload(self) -> dict[str, Any]:
+        return {
             "channel_modes": {str(k): v for k, v in self.channel_modes.items()},
             "channel_scrape_settings": {str(k): v for k, v in self.channel_scrape_settings.items()},
             "channel_job_settings": {str(k): v for k, v in self.channel_job_settings.items()},
@@ -199,19 +309,84 @@ class RuntimeStore:
             "guild_quotas": {str(k): v for k, v in self.guild_quotas.items()},
             "semantic_scale": SEMANTIC_SCALE,
         }
-        try:
-            self.state_path.write_text(json.dumps(payload, ensure_ascii=True, indent=2), encoding="utf-8")
-        except OSError as exc:
-            print(f"Failed to save runtime state: {exc}")
 
-    def load(self) -> None:
-        if not self.state_path.exists():
-            return
+    def _read_disk(self) -> dict[str, Any] | None:
         try:
             payload = json.loads(self.state_path.read_text(encoding="utf-8"))
         except Exception:
-            return
+            return None
+        return payload if isinstance(payload, dict) else None
 
+    def _outside_edit(self) -> tuple[dict[str, Any], tuple[int, int] | None] | None:
+        """The file's contents, when something other than this store wrote it since the last sync."""
+        signature = _file_signature(self.state_path)
+        if signature is None or signature == self._disk_signature:
+            return None
+        payload = self._read_disk()
+        if payload is None:
+            return None
+        return payload, signature
+
+    def refresh_if_changed(self) -> bool:
+        """Pull in edits another process made to the state file. True when there were any."""
+        with self._lock:
+            edit = self._outside_edit()
+            if edit is None:
+                return False
+            theirs, signature = edit
+            merged = merge_state_payloads(self._payload(), self._base, theirs)
+            self._apply_payload(merged)
+            self._base = theirs
+            self._disk_signature = signature
+            return True
+
+    def save(self) -> None:
+        with self._lock:
+            payload = self._payload()
+            edit = self._outside_edit()
+            if edit is not None:
+                # Something else wrote the file since we last did: keep its
+                # changes rather than overwrite them with our older copy.
+                merged = merge_state_payloads(payload, self._base, edit[0])
+                self._apply_payload(merged)
+                payload = self._payload()
+            text = json.dumps(payload, ensure_ascii=True, indent=2)
+            try:
+                write_text_atomic(self.state_path, text)
+            except OSError as exc:
+                print(f"Failed to save runtime state: {exc}")
+                return
+            self._base = json.loads(text)
+            self._disk_signature = _file_signature(self.state_path)
+
+    def load(self) -> None:
+        with self._lock:
+            if not self.state_path.exists():
+                return
+            signature = _file_signature(self.state_path)
+            payload = self._read_disk()
+            if payload is None:
+                # The store starts empty and its first save replaces the file,
+                # so keep the unreadable copy: it holds every channel's settings.
+                backup = self.state_path.with_name(f"{self.state_path.stem}.corrupt-{int(time.time())}.json")
+                try:
+                    shutil.copy2(self.state_path, backup)
+                    print(f"Runtime state unreadable; kept a copy at {backup.name}")
+                except OSError as exc:
+                    print(f"Runtime state unreadable and could not be copied: {exc}")
+                return
+            needs_scale_migration = self._apply_payload(payload)
+            self._base = payload
+            self._disk_signature = signature
+            if needs_scale_migration:
+                self.save()
+
+    def _apply_payload(self, payload: dict[str, Any]) -> bool:
+        """Set the in-memory state from a file payload. True when thresholds were migrated.
+
+        Seen-link sets are updated in place: a running job watcher holds a
+        reference to its channel's set across a whole send cycle.
+        """
         self.channel_modes = {int(k): str(v) for k, v in payload.get("channel_modes", {}).items()}
         self.guild_quotas = {}
         for key, value in (payload.get("guild_quotas") or {}).items():
@@ -243,13 +418,23 @@ class RuntimeStore:
                 del d["subreddit"]
             migrated_reddit[int(k)] = d
         self.channel_reddit_settings = migrated_reddit
-        self.channel_job_seen = {
+        incoming_seen = {
             int(k): {str(item) for item in values}
             for k, values in payload.get("channel_job_seen", {}).items()
         }
+        for channel_id, current in self.channel_job_seen.items():
+            if channel_id not in incoming_seen:
+                # Emptied, not dropped, so a watcher's reference stays live.
+                current.clear()
+        for channel_id, links in incoming_seen.items():
+            current = self.channel_job_seen.get(channel_id)
+            if current is None:
+                self.channel_job_seen[channel_id] = links
+            elif current != links:
+                current.clear()
+                current.update(links)
         self.channel_cheatsheet_ids = {
             str(k): int(v)
             for k, v in payload.get("channel_cheatsheet_ids", {}).items()
         }
-        if needs_scale_migration:
-            self.save()
+        return needs_scale_migration

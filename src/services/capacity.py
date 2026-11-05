@@ -56,11 +56,38 @@ _CGROUP_V1_MEM = Path("/sys/fs/cgroup/memory/memory.limit_in_bytes")
 _MEMINFO = Path("/proc/meminfo")
 
 
-def _read_int(path: Path) -> int | None:
-    try:
-        raw = path.read_text(encoding="utf-8").strip()
-    except OSError:
+# The built-in probe paths only. A pseudo-filesystem that is not mounted when
+# the process starts does not appear later, so once one of these is missing it
+# stays missing -- and on Windows all of them are, which made every workers() /
+# timeout() call raise and catch five FileNotFoundErrors (~90us of GIL time).
+# Paths handed in by callers (tests use tmp files) are never remembered.
+_SYSTEM_PATHS = frozenset(
+    (_CGROUP_V2_CPU, _CGROUP_V1_QUOTA, _CGROUP_V1_PERIOD,
+     _CGROUP_V2_MEM, _CGROUP_V1_MEM, _MEMINFO)
+)
+_ABSENT: set[Path] = set()
+
+
+def _read_text(path: Path) -> str | None:
+    if path in _ABSENT:
         return None
+    try:
+        return path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        if path in _SYSTEM_PATHS:
+            _ABSENT.add(path)
+        return None
+    except (OSError, UnicodeDecodeError):
+        # UnicodeDecodeError: a probe file that is not text (some container
+        # runtimes bind-mount odd things over /proc) reads as unavailable.
+        return None
+
+
+def _read_int(path: Path) -> int | None:
+    raw = _read_text(path)
+    if raw is None:
+        return None
+    raw = raw.strip()
     try:
         return int(raw)
     except ValueError:
@@ -73,10 +100,7 @@ def cgroup_cpu_limit(
     v1_period: Path = _CGROUP_V1_PERIOD,
 ) -> float | None:
     """Effective cores from a cgroup CPU quota, or None if unlimited/absent."""
-    try:
-        raw = v2.read_text(encoding="utf-8").split()
-    except OSError:
-        raw = []
+    raw = (_read_text(v2) or "").split()
     if len(raw) == 2 and raw[0] != "max":
         try:
             v2_quota, v2_period = int(raw[0]), int(raw[1])
@@ -107,11 +131,14 @@ def cpu_limit() -> float:
 
 
 def _meminfo_bytes(meminfo: Path = _MEMINFO) -> int | None:
+    text = _read_text(meminfo)
+    if text is None:
+        return None
     try:
-        for line in meminfo.read_text(encoding="utf-8").splitlines():
+        for line in text.splitlines():
             if line.startswith("MemTotal:"):
                 return int(line.split()[1]) * 1024
-    except (OSError, ValueError, IndexError):
+    except (ValueError, IndexError):
         pass
     return None
 
@@ -126,10 +153,10 @@ def memory_limit_bytes() -> int | None:
     physical = _meminfo_bytes() or platform_support.total_physical_memory()
 
     for path in (_CGROUP_V2_MEM, _CGROUP_V1_MEM):
-        try:
-            raw = path.read_text(encoding="utf-8").strip()
-        except OSError:
+        raw = _read_text(path)
+        if raw is None:
             continue
+        raw = raw.strip()
         if raw == "max":
             continue
         try:

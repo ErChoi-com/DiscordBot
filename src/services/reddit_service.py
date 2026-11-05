@@ -6,6 +6,7 @@ import os
 import random
 import threading
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
@@ -14,6 +15,7 @@ from services.net_util import parse_proxy_pool, pick_proxy
 from services.priority_scheduler import BACKGROUND, PriorityWorkScheduler
 from services.rss_service import extract_link_from_html, fetch_and_parse_atom
 from services import scheduler_labels
+from state.store import write_text_atomic
 
 try:
     from curl_cffi import requests as cffi_requests
@@ -247,8 +249,6 @@ def _make_cffi_session(proxy_url: str | None, impersonation: str) -> Any:
 
 def _cffi_get(session: Any, url: str, params: dict, headers: dict, timeout: int) -> Any:
     """Unified GET that works for both curl_cffi and plain requests sessions."""
-    if _CURL_CFFI_AVAILABLE and isinstance(session, cffi_requests.Session):
-        return session.get(url, params=params, headers=headers, timeout=timeout)
     return session.get(url, params=params, headers=headers, timeout=timeout)
 
 
@@ -309,7 +309,13 @@ def _scrape_via_rss(
 
         if cutoff_unix is not None and entry["published"]:
             try:
-                ts = int(time.mktime(time.strptime(entry["published"][:19], "%Y-%m-%dT%H:%M:%S")))
+                # Atom times carry an offset (Reddit sends +00:00). mktime read
+                # them as local time, so on a UTC-4 host every post looked 4h
+                # newer and older posts slipped past the cutoff.
+                published = datetime.fromisoformat(entry["published"].replace("Z", "+00:00"))
+                if published.tzinfo is None:
+                    published = published.replace(tzinfo=timezone.utc)
+                ts = int(published.timestamp())
                 if ts < cutoff_unix:
                     continue
             except Exception:
@@ -919,7 +925,40 @@ def save_seen_ids(state_file: Path, seen_ids: list[str], seen_urls: list[str] | 
     payload: dict[str, Any] = {"seen_ids": trimmed}
     if seen_urls is not None:
         payload["seen_urls"] = seen_urls[-max(1, max_keep):]
-    state_file.write_text(json.dumps(payload, ensure_ascii=True), encoding="utf-8")
+    _write_seen_file(state_file, payload)
+
+
+def _write_seen_file(state_file: Path, payload: dict[str, Any]) -> None:
+    # Write then rename: a crash mid-write used to leave a truncated file,
+    # which loads as empty and reposts every post the channel had seen.
+    write_text_atomic(state_file, json.dumps(payload, ensure_ascii=True))
+
+
+def clear_channel_seen_files(base_dir: Path, channel_id: int | str) -> int:
+    """Empty every seen file a channel's Reddit watcher reads. Returns the post IDs cleared.
+
+    A channel following one subreddit uses ``.reddit_seen_<channel>.json``;
+    one following several keeps a ``.reddit_seen_<channel>_<subreddit>.json``
+    per subreddit. The seen URLs go too: they block a repost on their own.
+    """
+    cleared = 0
+    stem = f".reddit_seen_{channel_id}"
+    paths = [base_dir / f"{stem}.json", *base_dir.glob(f"{stem}_*.json")]
+    for path in paths:
+        if not path.is_file():
+            continue
+        seen_ids, _ = load_seen_ids(path)
+        cleared += len(seen_ids)
+        _write_seen_file(path, {"seen_ids": [], "seen_urls": []})
+    return cleared
+
+
+def _seen_file_signature(state_file: Path) -> tuple[int, int] | None:
+    try:
+        st = state_file.stat()
+    except OSError:
+        return None
+    return (st.st_mtime_ns, st.st_size)
 
 
 async def poll_subreddit_media(
@@ -939,6 +978,7 @@ async def poll_subreddit_media(
     seen_ids, seen_urls = load_seen_ids(state_file)
     seen_lookup = set(seen_ids)
     seen_url_set = set(seen_urls)
+    seen_signature = _seen_file_signature(state_file)
     fingerprint_cursor = random.randint(0, max(0, len(REDDIT_FINGERPRINTS) - 1))
     proxy_pool = parse_proxy_pool(os.getenv("REDDIT_PROXIES"))
     proxy_cursor = random.randint(0, max(0, len(proxy_pool) - 1)) if proxy_pool else 0
@@ -946,6 +986,14 @@ async def poll_subreddit_media(
 
     while True:
         sleep_seconds = max(60, interval_seconds)
+        # .clearredditseen and the MCP clear_seen_reddit empty this file while
+        # the loop runs. Without re-reading it, the next post would write the
+        # old in-memory list straight back.
+        if _seen_file_signature(state_file) != seen_signature:
+            seen_ids, seen_urls = load_seen_ids(state_file)
+            seen_lookup = set(seen_ids)
+            seen_url_set = set(seen_urls)
+            seen_signature = _seen_file_signature(state_file)
         try:
             _scrape_kwargs = dict(
                 subreddit=subreddit,
@@ -1011,6 +1059,7 @@ async def poll_subreddit_media(
                     seen_url_set.discard(evicted_url)
                 try:
                     save_seen_ids(state_file, seen_ids, seen_urls)
+                    seen_signature = _seen_file_signature(state_file)
                 except Exception as save_exc:
                     print(f"[reddit] Failed to persist seen state for r/{subreddit}: {save_exc}")
             failure_streak = 0

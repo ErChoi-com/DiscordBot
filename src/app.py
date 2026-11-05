@@ -6,6 +6,7 @@ import signal
 from pathlib import Path
 from typing import Any
 
+import aiohttp
 import discord
 from discord.ext import commands
 
@@ -16,14 +17,33 @@ from services.health import WatcherHealthTracker
 from services.priority_scheduler import PriorityWorkScheduler
 from services.resumes.resume import migrate_legacy_profile_keys_with_usernames
 from services import browser_service
+from services import loop_executor, perf_flags
+from services.gateway_resolver import CachingResolver
 from state.store import RuntimeStore, init_store_defaults
 from watchers.manager import WatcherManager
+
+
+class _Bot(commands.Bot):
+    async def login(self, token: str) -> None:
+        # The connector must be built on the running loop, so here rather than
+        # in __init__; static_login only makes its own when this is MISSING.
+        # See services.gateway_resolver for why Discord's DNS stays off the
+        # default executor.
+        # First, so every to_thread from here on submits without the lock all
+        # ThreadPoolExecutors share. See services.loop_executor.
+        # Each is switchable on its own (services.perf_flags) for A/B runs.
+        print(perf_flags.describe())
+        if perf_flags.enabled("LOOP_EXECUTOR"):
+            loop_executor.install()
+        if self.http.connector is discord.utils.MISSING and perf_flags.enabled("GATEWAY_RESOLVER"):
+            self.http.connector = aiohttp.TCPConnector(limit=0, resolver=CachingResolver())
+        await super().login(token)
 
 
 def create_client() -> discord.Client:
     intents = discord.Intents.default()
     intents.message_content = True
-    return commands.Bot(command_prefix=commands.when_mentioned_or("."), intents=intents)
+    return _Bot(command_prefix=commands.when_mentioned_or("."), intents=intents)
 
 
 def read_tracked_process_id(pid_path: Path) -> int | None:
@@ -75,6 +95,11 @@ def read_runtime_lock_owner(lock_path: Path) -> int | None:
             return int(raw_text)
         except ValueError:
             return None
+    if isinstance(payload, int):
+        # A bare pid is valid JSON too, and json.loads already parsed it.
+        return payload
+    if not isinstance(payload, dict):
+        return None
     try:
         return int(payload.get("pid"))
     except (TypeError, ValueError):

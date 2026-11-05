@@ -152,3 +152,59 @@ def test_a_quiet_window_prints_no_histogram():
 
     asyncio.run(_main())
     assert lines == []
+
+
+class _StdoutThatNeverReturns:
+    """A console with a QuickEdit selection in it: every write blocks."""
+
+    def __init__(self) -> None:
+        self.release = threading.Event()
+
+    def write(self, text: str) -> int:
+        self.release.wait()
+        return len(text)
+
+    def flush(self) -> None:
+        self.release.wait()
+
+
+def test_the_default_reporter_writes_the_stall_to_a_file_before_stdout(monkeypatch, tmp_path):
+    """The stall that froze the bot on 2026-09-26 printed its stack to a
+    console window that died with the process. The report must reach the file
+    even when stdout is the thing that is blocked."""
+    report = tmp_path / "loop_watch.log"
+    monkeypatch.setattr(loop_watch, "REPORT_LOG", report)
+    blocked = _StdoutThatNeverReturns()
+    monkeypatch.setattr(sys, "stdout", blocked)
+
+    async def _main():
+        loop_watch.start(stale_after=0.2)
+        await asyncio.sleep(0.15)
+        _hold_the_loop_for(0.7)
+        await asyncio.sleep(0.1)
+
+    try:
+        asyncio.run(_main())
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline and "has not ticked" not in (
+            report.read_text(encoding="utf-8") if report.exists() else ""
+        ):
+            time.sleep(0.05)
+        text = report.read_text(encoding="utf-8")
+        assert "has not ticked" in text
+        assert "_hold_the_loop_for" in text, "the file must carry the stack, not just the headline"
+    finally:
+        blocked.release.set()
+        if loop_watch._active is not None:
+            loop_watch._active.stop()
+
+
+def test_the_report_log_rotates_instead_of_growing_without_bound(monkeypatch, tmp_path):
+    report = tmp_path / "loop_watch.log"
+    report.write_text("x" * 64, encoding="utf-8")
+    monkeypatch.setattr(loop_watch, "REPORT_LOG_ROTATE_BYTES", 32)
+
+    loop_watch.log_to_file_then_print("fresh line", path=report)
+
+    assert (tmp_path / "loop_watch.log.1").read_text(encoding="utf-8") == "x" * 64
+    assert report.read_text(encoding="utf-8").rstrip().endswith("fresh line")

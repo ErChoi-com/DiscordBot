@@ -302,6 +302,9 @@ def _posix_chrome_processes(
     return procs
 
 
+_physical_memory_cache: list[int] = []
+
+
 def total_physical_memory(system: str | None = None) -> int | None:
     """Physical RAM in bytes, or None if it cannot be determined.
 
@@ -311,6 +314,10 @@ def total_physical_memory(system: str | None = None) -> int | None:
     """
     if not is_windows(system):
         return None
+    if system is None and _physical_memory_cache:
+        # Installed RAM does not change under a running process; asking again
+        # cost ~22us, mostly from defining the ctypes struct on every call.
+        return _physical_memory_cache[0]
     try:
         import ctypes
 
@@ -330,7 +337,10 @@ def total_physical_memory(system: str | None = None) -> int | None:
         status = _MemoryStatusEx()
         status.dwLength = ctypes.sizeof(_MemoryStatusEx)
         if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
-            return int(status.ullTotalPhys)
+            total = int(status.ullTotalPhys)
+            if system is None:
+                _physical_memory_cache.append(total)
+            return total
     except Exception:
         pass
     return None
@@ -637,7 +647,14 @@ def spawn_detached(
         "stderr": subprocess.STDOUT if handle is not None else sink,
     }
     if is_windows(system):
-        kwargs["creationflags"] = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
+        # A hidden console of its own, not DETACHED_PROCESS's none: a console
+        # program started from a process with no console gets a brand-new
+        # *visible* window. run.py's bot, the ATS sync, a venv/py launcher
+        # stub's real interpreter -- every console child below a .reset drew
+        # one, and the bot's output went into it instead of any log. Its own
+        # console, like DETACHED_PROCESS, still ties the child to nothing of
+        # the parent's, so it outlives the parent just the same.
+        kwargs["creationflags"] = CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
     else:
         kwargs["start_new_session"] = True
 

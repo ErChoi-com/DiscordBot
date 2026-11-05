@@ -233,6 +233,9 @@ def _iter_src_files():
         if "__pycache__" in path.parts:
             continue
         yield path
+    # The launcher spawns the bot itself. Left out of the scan, its bare Popen
+    # gave every .reset-started bot a visible console window for four days.
+    yield SRC_ROOT.parent / "run.py"
 
 
 def _current_funcname(path: Path, lineno: int) -> str | None:

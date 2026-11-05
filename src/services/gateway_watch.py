@@ -100,7 +100,12 @@ def sample(keepalive: Any, now: float) -> dict[str, float] | None:
         return None
     try:
         last_recv = float(keepalive._last_recv)
-        last_send = float(keepalive._last_send)
+        # The loop-side stamp when stamp_heartbeat_sends() is installed: the
+        # keep-alive thread re-stamps `_last_send` after the ack can already
+        # have landed, which would read as a beat outstanding for a whole
+        # interval.
+        loop_send = getattr(keepalive, "_loop_send", None)
+        last_send = float(loop_send if isinstance(loop_send, (int, float)) else keepalive._last_send)
         last_ack = float(keepalive._last_ack)
         interval = getattr(keepalive, "interval", None)
     except Exception:
@@ -237,6 +242,48 @@ def _loop_location() -> str:
     except Exception:
         pass
     return "(unknown)"
+
+
+def stamp_heartbeat_sends(ws_class: Any = None) -> bool:
+    """Record a heartbeat's send time on the loop, where the ack is handled.
+
+    The 41.4-43.5s "Can't keep up" warnings are a race, not a missed beat.
+    KeepAliveHandler sends from its own thread and stamps `_last_send` only
+    after `f.result()` returns there, while the ack is handled on the loop.
+    The ack comes back in tens of milliseconds; under a scrape wave the
+    keep-alive thread is one of hundreds waiting for the GIL and can take
+    longer than that to wake. When the ack wins, `ack()` measures against the
+    *previous* beat's stamp -- one heartbeat interval (41.25s) plus the real
+    round trip, which is exactly the band every warning fell in. It also sets
+    `client.latency` to that figure.
+
+    Stamping inside send_heartbeat, on the loop thread, orders the stamp
+    before the ack by construction. The thread's own stamp still lands later;
+    the latency it would have fed is already computed, but it leaves
+    `_last_send` newer than `_last_ack` until the next ack, which made
+    `sample()` report every such beat as "unacked for 41s". So the loop's
+    stamp is also kept as `_loop_send`, which nothing else writes, and the
+    watch reads that. Idempotent, and a no-op on a discord.py whose shape
+    differs.
+    """
+    try:
+        if ws_class is None:
+            from discord.gateway import DiscordWebSocket as ws_class
+        original = ws_class.send_heartbeat
+    except Exception:
+        return False
+    if getattr(original, "_stamps_last_send", False):
+        return True
+
+    async def send_heartbeat(self: Any, data: Any) -> None:
+        keepalive = getattr(self, "_keep_alive", None)
+        if keepalive is not None:
+            keepalive._last_send = keepalive._loop_send = time.perf_counter()
+        await original(self, data)
+
+    send_heartbeat._stamps_last_send = True  # type: ignore[attr-defined]
+    ws_class.send_heartbeat = send_heartbeat
+    return True
 
 
 _active: GatewayWatch | None = None

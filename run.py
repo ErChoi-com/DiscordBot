@@ -39,9 +39,68 @@ LAST_START_FILE = ROOT / ".last_start.txt"
 # SIGKILL, so a process that survives several rounds is not going to die.
 MAX_STOP_ATTEMPTS = 5
 
+# --log rotates at the same size run.bat rotates logs/bot_console.log at, so the
+# two launchers keep one previous generation of the same file.
+LOG_ROTATE_BYTES = 5 * 1024 * 1024
+
 
 def _log(message: str) -> None:
     print(f"[run] {message}", flush=True)
+
+
+def _has_console() -> bool:
+    """Whether this process is attached to a console of its own.
+
+    `.reset` starts run.py DETACHED_PROCESS, so it has none. A console child
+    started from a process with no console gets a brand-new *visible* console
+    window, and every print the bot made after a .reset went into that window
+    instead of any file: four days of output, including loop_watch's stack for
+    the stall that froze the bot, lost when the process was killed. The window
+    also left the bot one stray click from freezing -- QuickEdit selection
+    blocks every write to a console until it is cleared, loop thread included.
+    """
+    if os.name != "nt":
+        return True
+    try:
+        import ctypes
+
+        return bool(ctypes.windll.kernel32.GetConsoleWindow())
+    except (AttributeError, OSError):
+        return True
+
+
+def _child_no_window_kwargs() -> dict:
+    """no_window_kwargs() when run.py has no console, else nothing: a child of
+    a console process shares that console and draws no window of its own, and
+    hiding it there would cut the bot off from the terminal it was run in."""
+    return {} if _has_console() else platform_support.no_window_kwargs()
+
+
+def _open_bot_log(path: Path):
+    """Open `path` for the bot's stdout/stderr, rotating it to `<name>.1` first
+    once it passes LOG_ROTATE_BYTES. Rotation is best-effort: a file another
+    process still holds open is appended to rather than refusing to start."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        if path.stat().st_size > LOG_ROTATE_BYTES:
+            os.replace(path, path.with_name(path.name + ".1"))
+    except OSError:
+        pass
+    return open(path, "ab", buffering=0)
+
+
+def _inherited(stream):
+    """`stream` if it is backed by a real handle, else DEVNULL.
+
+    Passed explicitly rather than left to inheritance: Popen with no stdio
+    arguments does not hand a detached parent's redirected handles to the child
+    on Windows, which is how the bot's output ended up in a console window."""
+    try:
+        stream.flush()
+        stream.fileno()
+    except (AttributeError, OSError, ValueError):
+        return subprocess.DEVNULL
+    return stream
 
 
 def _interpreter() -> str:
@@ -168,6 +227,11 @@ def main() -> int:
                         help="stop any running instance before starting")
     parser.add_argument("--skip-ats-sync", action="store_true",
                         help="skip the ATS company list refresh")
+    parser.add_argument("--skip-jobspy-sync", action="store_true",
+                        help="skip fast-forwarding vendor/JobSpy to upstream")
+    parser.add_argument("--log", type=Path, default=None,
+                        help="append the bot's output to this file (rotated at 5 MB) "
+                             "instead of this launcher's own stdout")
     args = parser.parse_args()
 
     if not APP.exists():
@@ -186,17 +250,37 @@ def main() -> int:
 
     if not args.skip_ats_sync and (sync := ROOT / "sync_ats_companies.py").exists():
         _log("syncing ATS company lists...")
-        rc = subprocess.run([python_exe, str(sync)], cwd=ROOT).returncode
+        rc = subprocess.run(
+            [python_exe, str(sync)], cwd=ROOT, stdin=subprocess.DEVNULL,
+            stdout=_inherited(sys.stdout), stderr=_inherited(sys.stderr),
+            **_child_no_window_kwargs(),
+        ).returncode
         if rc != 0:
             # Non-fatal: the bot runs with whatever lists are already on disk.
             _log(f"ATS sync exited {rc}; continuing with existing lists")
 
+    if not args.skip_jobspy_sync and (sync := ROOT / "sync_jobspy.py").exists():
+        _log("syncing vendor/JobSpy...")
+        rc = subprocess.run(
+            [python_exe, str(sync)], cwd=ROOT, stdin=subprocess.DEVNULL,
+            stdout=_inherited(sys.stdout), stderr=_inherited(sys.stderr),
+            **_child_no_window_kwargs(),
+        ).returncode
+        if rc != 0:
+            # Non-fatal: the bot runs with whatever checkout is on disk.
+            _log(f"JobSpy sync exited {rc}; continuing with the current checkout")
+
     _record_start()
-    _log(f"starting: {python_exe} {APP}")
-    return _run_bot_forwarding_signals(python_exe)
+    log_file = _open_bot_log(args.log) if args.log is not None else None
+    _log(f"starting: {python_exe} {APP}" + (f" (output -> {args.log})" if log_file else ""))
+    try:
+        return _run_bot_forwarding_signals(python_exe, log_file)
+    finally:
+        if log_file is not None:
+            log_file.close()
 
 
-def _run_bot_forwarding_signals(python_exe: str) -> int:
+def _run_bot_forwarding_signals(python_exe: str, log_file=None) -> int:
     """Launch the bot and relay shutdown signals to it.
 
     This wrapper is the unit's MainPID, so it must not exit while the bot is
@@ -217,7 +301,13 @@ def _run_bot_forwarding_signals(python_exe: str) -> int:
     # Any host started through run.py -- which is every restart driven by
     # .reset -- was getting the un-flushed behaviour the deployment had already
     # ruled out.
-    proc = subprocess.Popen([python_exe, "-u", str(APP)], cwd=ROOT)
+    out = log_file if log_file is not None else _inherited(sys.stdout)
+    err = log_file if log_file is not None else _inherited(sys.stderr)
+    proc = subprocess.Popen(
+        [python_exe, "-u", str(APP)], cwd=ROOT,
+        stdin=subprocess.DEVNULL, stdout=out, stderr=err,
+        **_child_no_window_kwargs(),
+    )
 
     def _forward(signum, _frame):
         _log(f"received signal {signum}; forwarding to bot pid={proc.pid}")

@@ -19,16 +19,47 @@ side and nothing else.
 from __future__ import annotations
 
 import asyncio
+import collections
+import os
 import sys
 import threading
 import time
 import traceback
+from pathlib import Path
 from typing import Callable
 
 DEFAULT_STALE_AFTER_S = 5.0
 DEFAULT_LATE_AFTER_S = 1.5
 DEFAULT_REPORT_EVERY_S = 60.0
 _TICK_S = 1.0
+
+REPORT_LOG = Path(__file__).resolve().parents[2] / "logs" / "loop_watch.log"
+REPORT_LOG_ROTATE_BYTES = 2 * 1024 * 1024
+
+
+def log_to_file_then_print(message: str, path: Path | None = None) -> None:
+    """The default reporter: append to logs/loop_watch.log, then print.
+
+    File first, and not only print, because stdout is the one thing a stall
+    report cannot rely on. After a .reset the bot's stdout was a console
+    window: when the loop froze for good on 2026-09-26 the stack went there and
+    was lost with the process. Worse, a blocked console write is itself a way
+    to freeze the loop, and then this thread's print blocks on the very thing
+    it is reporting.
+    """
+    target = path or REPORT_LOG
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            if target.stat().st_size > REPORT_LOG_ROTATE_BYTES:
+                os.replace(target, target.with_name(target.name + ".1"))
+        except OSError:
+            pass
+        with open(target, "a", encoding="utf-8") as fh:
+            fh.write(f"{time.strftime('%Y-%m-%dT%H:%M:%S')} {message}\n")
+    except OSError:
+        pass
+    print(message, flush=True)
 
 
 class LoopWatch:
@@ -53,7 +84,9 @@ class LoopWatch:
         self._thread: threading.Thread | None = None
         self._task: asyncio.Task | None = None
         self.stalls: list[tuple[float, str]] = []   # (seconds, first frame line), newest last
-        self.late_windows: list[dict[str, int]] = []  # per report window: location -> late ticks
+        # Per report window: location -> late ticks. Bounded: the watch lives as
+        # long as the process, and a window is appended every report period.
+        self.late_windows: collections.deque[dict[str, int]] = collections.deque(maxlen=120)
 
     # ── the loop side ────────────────────────────────────────────────────────
 
@@ -154,10 +187,10 @@ class LoopWatch:
 _active: LoopWatch | None = None
 
 
-def start(stale_after: float = DEFAULT_STALE_AFTER_S, log: Callable[[str], None] = print) -> LoopWatch:
+def start(stale_after: float = DEFAULT_STALE_AFTER_S, log: Callable[[str], None] | None = None) -> LoopWatch:
     """Start watching the running loop; idempotent per process."""
     global _active
     if _active is None:
-        _active = LoopWatch(stale_after=stale_after, log=log)
+        _active = LoopWatch(stale_after=stale_after, log=log or log_to_file_then_print)
         _active.start()
     return _active
