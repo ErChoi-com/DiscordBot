@@ -1,0 +1,9 @@
+{"text": "100% remote work anywhere in the USA", "label": "remote", "split": "train", "created_at": "2026-09-27T16:35:31.590721+00:00"}
+{"text": "Fully remote software engineer position", "label": "remote", "split": "val", "created_at": "2026-09-27T16:35:31.590749+00:00"}
+{"text": "Work from home with occasional team meetups", "label": "remote", "split": "train", "created_at": "2026-09-27T16:35:31.590753+00:00"}
+{"text": "Hybrid 2 days in our Austin office and 3 days remote", "label": "hybrid", "split": "train", "created_at": "2026-09-27T16:35:31.590755+00:00"}
+{"text": "Hybrid role based in New York City with flexible schedule", "label": "hybrid", "split": "train", "created_at": "2026-09-27T16:35:31.590757+00:00"}
+{"text": "Must be willing to work hybrid model in Seattle", "label": "hybrid", "split": "train", "created_at": "2026-09-27T16:35:31.590759+00:00"}
+{"text": "Onsite laboratory technician required 5 days a week", "label": "onsite", "split": "train", "created_at": "2026-09-27T16:35:31.590762+00:00"}
+{"text": "100% in-person role at our manufacturing facility", "label": "onsite", "split": "val", "created_at": "2026-09-27T16:35:31.590763+00:00"}
+{"text": "On-site hardware testing engineer in San Jose", "label": "onsite", "split": "train", "created_at": "2026-09-27T16:35:31.590765+00:00"}

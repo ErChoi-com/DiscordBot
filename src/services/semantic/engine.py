@@ -256,29 +256,116 @@ class SemanticEngine:
         if not capacity.can_afford(MIN_MEMORY_GB):
             return None
 
-        if single:
-            key = (text_list[0], target_dim, task_type, normalize)
-            with self._cache_lock:
+        # Check cache for each text
+        cached_results: dict[int, np.ndarray] = {}
+        misses_indices: dict[str, list[int]] = {}
+
+        with self._cache_lock:
+            for idx, text in enumerate(text_list):
+                key = (text, target_dim, task_type, normalize)
                 hit = self._embedding_cache.get(key)
-            if hit is not None:
-                return hit.copy()
+                if hit is not None:
+                    cached_results[idx] = hit.copy()
+                else:
+                    misses_indices.setdefault(text, []).append(idx)
 
+        # Fast path: if all texts are cached, return immediately
+        if len(cached_results) == len(text_list):
+            out_vecs = np.empty((len(text_list), target_dim), dtype=np.float32)
+            for idx in range(len(text_list)):
+                out_vecs[idx] = cached_results[idx]
+            return out_vecs[0] if single else out_vecs
+
+        # Encode distinct missed texts
+        unique_miss_texts = list(misses_indices.keys())
         with self._inference_lock:
-            vecs = self._backend_encode([f"{prefix}{t}" for t in text_list], batch_size)
-        if vecs is None:
+            encoded_misses = self._backend_encode([f"{prefix}{t}" for t in unique_miss_texts], batch_size)
+        if encoded_misses is None:
             return None
-        vecs = vecs[:, :target_dim]
+        encoded_misses = encoded_misses[:, :target_dim]
         if normalize:
-            vecs = _unit(vecs)
+            encoded_misses = _unit(encoded_misses)
 
-        if single:
-            with self._cache_lock:
-                if len(self._embedding_cache) >= self._max_cache_entries:
-                    for k in list(self._embedding_cache)[: self._max_cache_entries // 4]:
-                        self._embedding_cache.pop(k, None)
-                self._embedding_cache[key] = vecs[0].copy()
-            return vecs[0]
-        return vecs
+        # Assemble full output array
+        out_vecs = np.empty((len(text_list), target_dim), dtype=np.float32)
+        for idx, vec in cached_results.items():
+            out_vecs[idx] = vec
+
+        new_cache_entries: list[tuple[tuple[str, int, str, bool], np.ndarray]] = []
+        for text, vec in zip(unique_miss_texts, encoded_misses):
+            for idx in misses_indices[text]:
+                out_vecs[idx] = vec
+            new_cache_entries.append(((text, target_dim, task_type, normalize), vec.copy()))
+        self._cache_put(new_cache_entries)
+
+        return out_vecs[0] if single else out_vecs
+
+    def _cache_put(self, entries: list[tuple[tuple[str, int, str, bool], np.ndarray]]) -> None:
+        with self._cache_lock:
+            excess = (len(self._embedding_cache) + len(entries)) - self._max_cache_entries
+            if excess > 0:
+                evict_count = max(excess, self._max_cache_entries // 4)
+                for k in list(self._embedding_cache)[:evict_count]:
+                    self._embedding_cache.pop(k, None)
+            for key, vec in entries:
+                self._embedding_cache[key] = vec
+
+    def encode_with_tokens(
+        self,
+        texts: Sequence[str],
+        dim: int | None = None,
+        task_type: str = TASK_CLASSIFICATION,
+        batch_size: int = 32,
+    ) -> tuple[np.ndarray, list[tuple[list[int], Any]]] | None:
+        """Unit pooled vectors AND per-token last hidden states, from one forward pass.
+
+        The pooled vectors are exactly what encode(texts, dim, task_type,
+        normalize=True) returns and are stored under the same cache keys, so
+        a later encode() of these texts (the boilerplate head's) is a cache
+        hit. The token states are (input_ids, (L, 768) float tensor) per text,
+        trimmed to that text's own tokens; they are not cached.
+
+        None when the model cannot run on this host.
+        """
+        target_dim = _check_dim(dim if dim is not None else self.get_dimension())
+        text_list = list(texts)
+        if not text_list:
+            return np.empty((0, target_dim), dtype=np.float32), []
+        if not capacity.can_afford(MIN_MEMORY_GB):
+            return None
+        model = self._load_model()
+        if model is None:
+            return None
+        import torch
+
+        prefixed = [f"{task_prefix(task_type)}{t}" for t in text_list]
+        # model.encode(output_value=None) would return both, but it indexes
+        # every output feature per sentence and crashes on the string-valued
+        # one (sentence-transformers 5.5), so batch through forward() here the
+        # way encode() does: longest first, so batches pad little.
+        order = sorted(range(len(prefixed)), key=lambda i: -len(prefixed[i]))
+        pooled = np.empty((len(prefixed), MASTER_EMBEDDING_DIM), dtype=np.float32)
+        tokens: list[tuple[list[int], Any]] = [([], None)] * len(prefixed)
+        with self._inference_lock, torch.inference_mode():
+            for start in range(0, len(order), batch_size):
+                idx = order[start:start + batch_size]
+                # sentence-transformers 5.5 renamed tokenize to preprocess and
+                # warns on the old name; older installs only have tokenize.
+                prepare = getattr(model, "preprocess", None) or model.tokenize
+                features = prepare([prefixed[i] for i in idx])
+                features = {k: v.to(model.device) if isinstance(v, torch.Tensor) else v for k, v in features.items()}
+                out = model.forward(features)
+                sentence = out["sentence_embedding"].float().cpu()
+                states = out["token_embeddings"].float().cpu()
+                mask = out["attention_mask"].cpu()
+                ids = out["input_ids"].cpu()
+                for row, i in enumerate(idx):
+                    pooled[i] = sentence[row].numpy()
+                    n = int(mask[row].sum())
+                    tokens[i] = (ids[row, :n].tolist(), states[row, :n].clone())
+        vecs = _unit(pooled[:, :target_dim])
+        self._cache_put([((t, target_dim, task_type, True), v.copy()) for t, v in zip(text_list, vecs)])
+        return vecs, tokens
 
     def active_backend(self) -> str:
         return self._active_backend
@@ -292,6 +379,12 @@ class SemanticEngine:
             path = root / "models" / folder / "master_matryoshka_weights.pt"
             if path.is_file():
                 self.load_task_weights(task, path)
+        heads_dir = root / "data" / "semantic_heads"
+        if heads_dir.is_dir():
+            for p in heads_dir.glob("*/master_matryoshka_weights.pt"):
+                head_name = p.parent.name
+                if head_name not in self._task_weights:
+                    self.load_task_weights(head_name, p)
 
     def load_task_weights(self, task_name: str, path: str | Path) -> bool:
         """Register a head: W in R^{C x 768}, b in R^C, trained on this backend's vectors."""
@@ -600,28 +693,34 @@ class SemanticEngine:
     # ========================================================================
     def score_resume_fit(self, resume_text: str, job_text: str, dim: int | None = None) -> float:
         """Cosine of resume (query) against job (document), clipped to [0, 1]; 0.5 when unknown."""
-        if not resume_text.strip() or not job_text.strip():
+        r_text = str(resume_text or "").strip()
+        j_text = str(job_text or "").strip()
+        if not r_text or not j_text:
             return 0.5
         target_dim = self.resolve_dynamic_dimension("neural_judge", requested_dim=dim, auto_scale=False)
-        r_vec = self.encode(resume_text.strip(), dim=target_dim, task_type=TASK_SEARCH_QUERY)
-        j_vec = self.encode(job_text.strip(), dim=target_dim, task_type=TASK_SEARCH_DOC)
+        r_vec = self.encode(r_text, dim=target_dim, task_type=TASK_SEARCH_QUERY)
+        j_vec = self.encode(j_text, dim=target_dim, task_type=TASK_SEARCH_DOC)
         if r_vec is None or j_vec is None:
             return 0.5
         return max(0.0, min(1.0, float(np.dot(r_vec, j_vec))))
 
     def score_resume_fit_batch(self, resume_text: str, job_texts: list[str], dim: int | None = None) -> list[float]:
         """score_resume_fit for many jobs with one resume encode."""
-        if not resume_text.strip() or not job_texts:
-            return [0.5] * len(job_texts)
+        if not job_texts:
+            return []
+        cleaned_jobs = [str(j or "").strip() or "Job Position" for j in job_texts]
+        r_text = str(resume_text or "").strip()
+        if not r_text:
+            return [0.5] * len(cleaned_jobs)
         target_dim = self.resolve_dynamic_dimension("neural_judge", requested_dim=dim, auto_scale=False)
-        r_vec = self.encode(resume_text.strip(), dim=target_dim, task_type=TASK_SEARCH_QUERY)
+        r_vec = self.encode(r_text, dim=target_dim, task_type=TASK_SEARCH_QUERY, normalize=True)
         if r_vec is None:
-            return [0.5] * len(job_texts)
+            return [0.5] * len(cleaned_jobs)
         j_vecs = self.encode(
-            [j.strip() or "Job Position" for j in job_texts], dim=target_dim, task_type=TASK_SEARCH_DOC
+            cleaned_jobs, dim=target_dim, task_type=TASK_SEARCH_DOC, normalize=True
         )
         if j_vecs is None:
-            return [0.5] * len(job_texts)
+            return [0.5] * len(cleaned_jobs)
         return [max(0.0, min(1.0, float(s))) for s in j_vecs @ r_vec]
 
 

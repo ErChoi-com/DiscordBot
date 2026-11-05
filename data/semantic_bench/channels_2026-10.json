@@ -1,0 +1,16 @@
+[
+  {"qid": "ece", "channel": "1482891850439458857", "enrich": "software|computer|electric|electronic|embedded|firmware|hardware|developer|programm|devops|data eng|machine learning|\\bml\\b|\\bai\\b|cloud|network|cyber|\\bit\\b|automation|controls|test|qa\\b|fpga|asic|robot",
+   "intent": "Internships/co-ops in software, computer engineering or electrical/electronics engineering (software dev, embedded/firmware, hardware, electronics, controls/automation, networks/infrastructure, ML/data engineering, test automation)."},
+  {"qid": "ee_entry", "channel": "1513654492539785406", "enrich": "electric|electronic|power|controls?\\b|automation|hardware|\\bpcb\\b|circuit|embedded|instrumentation|protection|substation|\\beit\\b",
+   "intent": "Entry-level / new-grad / junior jobs in electrical or electronics engineering (power systems, electrical design, controls/automation/PLC, hardware/electronics design and test, instrumentation, EIT roles)."},
+  {"qid": "mech", "channel": "1514344239314763896", "enrich": "mechanic|design|\\bcad\\b|manufactur|production|process|industrial|mechatronic|hvac|thermal|aerospace|automotive|product dev|tooling|quality eng",
+   "intent": "Internships/co-ops in mechanical engineering (mechanical/product design, CAD, manufacturing/production/process/industrial engineering, mechatronics, HVAC/building mechanical, thermal/fluids, aerospace/automotive)."},
+  {"qid": "pcb", "channel": "1547785474616074372", "enrich": "electric|electronic|hardware|\\bpcb\\b|circuit|analog|signal|embedded|firmware|fpga|asic|power|\\brf\\b|test",
+   "intent": "Internships/co-ops in electrical/electronics hardware (PCB design, analog/mixed-signal circuits, board bring-up, hardware/electronics engineering and test, power electronics, FPGA/ASIC, embedded hardware)."},
+  {"qid": "chem", "channel": "1552166078497423380", "enrich": "chem|lab|analyt|\\bqc\\b|quality control|scien|formulat|pharma|research|technician|technologist",
+   "intent": "Entry-level jobs in chemistry (chemist, lab/analytical chemistry technician or analyst, QC/QA lab roles, formulation, chemical process/chemical engineering, research associate in chemistry)."},
+  {"qid": "retail", "channel": "1552167873521127495", "enrich": "retail|store|sales associate|cashier|merchandis|stock|customer|associate|clerk|shop|supervisor",
+   "intent": "Retail jobs (store/sales associate, cashier, customer service in stores, stock/merchandising associate, keyholder, retail supervisor or store/department manager)."},
+  {"qid": "civil", "channel": "1556504463513096262", "enrich": "civil|structur|geotech|transport|water|construct|survey|municipal|infrastructure|environment|highway|bridge|site eng",
+   "intent": "Internships/co-ops in civil engineering (structural, geotechnical, transportation, water resources/wastewater, construction engineering/site engineering, municipal infrastructure, civil technologist)."}
+]

@@ -123,6 +123,30 @@ linear through (0, 0), (default, 0.5), (1, 1)). Lower means more results,
 higher means stricter. Typed values are converted back before storing. Only
 the modal ever sees the display number.
 
+## Continuous & Iterative Head Training
+
+Classification heads can be trained and fine-tuned dynamically using `services.semantic.head_trainer.SemanticHeadManager` (`get_head_manager()`):
+
+1. **Storage Structure**:
+   - Builtin heads reside in `models/{seniority,posting}_encoder/`.
+   - Custom heads reside in `data/semantic_heads/<head_name>/` and are automatically registered by `SemanticEngine`.
+   - Each head stores:
+     - `head_meta.json`: metadata, classes, train/val counts, and evaluation metrics per Matryoshka dimension.
+     - `dataset.jsonl`: labeled text pairs (`text`, `label`, `split`).
+     - `nomic_embeddings_cache_768.pt`: precomputed 768-d unnormalized embeddings.
+     - `master_matryoshka_weights.pt`: linear weight matrix $W \in \mathbb{R}^{C \times 768}$ and bias $b \in \mathbb{R}^C$.
+2. **Warm-Start Continuous Fine-Tuning**:
+   - `train_head(..., warm_start=True)` matches existing classes with previously trained weights and initializes new classes with Kaiming uniform.
+   - Jointly optimizes cross-entropy loss across all 6 Matryoshka dimensions `[768, 512, 384, 256, 128, 64]` with inverse-frequency class weights.
+   - Saves artifacts and executes zero-downtime hot reloading directly into `SemanticEngine.load_task_weights()`.
+3. **MCP Tool Access**:
+   AI agents can manage heads directly through 5 dedicated MCP tools:
+   - `list_semantic_heads`: Inspect active heads, dataset sizes, and multi-dimensional accuracy/F1.
+   - `get_head_details`: Examine complete metadata and evaluation breakdown per dimension.
+   - `ingest_head_data`: Append labeled examples with automated deduplication and 80/20 train/val splitting.
+   - `train_semantic_head`: Run iterative multi-dimension training cycle with hot-reloading.
+   - `classify_with_head`: Perform neural inference at any Matryoshka width (default: 384-d).
+
 ## Tests
 
 ```bash
@@ -131,3 +155,8 @@ py -3 -m pytest tests/test_semantic_engine.py tests/test_semantic_thresholds.py 
 
 `test_semantic_engine.RealModel` loads the pinned checkpoint and skips on a
 host that can't.
+
+CI's main job has no torch, so these skip there. `.github/workflows/semantic.yml`
+installs the stack and runs them with `REQUIRE_SEMANTIC_MODEL=1`, which turns a
+model-unavailable skip into a failure (`tests/conftest.py`). It runs when semantic
+code, the heads or these tests change, and weekly.

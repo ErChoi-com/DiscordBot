@@ -63,7 +63,8 @@ CRITICAL DISAMBIGUATION RULES:
 
 
 def mine_titles(target_count: int = 1400) -> list[str]:
-    conn = sqlite3.connect(str(DB_PATH))
+    # Read-only: the live bot holds jobs.db open in WAL mode.
+    conn = sqlite3.connect(f"file:{DB_PATH.as_posix()}?mode=ro", uri=True)
     cur = conn.cursor()
 
     # Query diverse slices

@@ -286,9 +286,9 @@ def test_the_watcher_drops_already_sent_links_before_the_model_sees_them(tmp_pat
 
     monkeypatch.setattr(manager, "_channel_exists", _exists)
     monkeypatch.setattr(job_service, "scrape_job_postings", lambda *a, **k: [
-        {"site_label": "Glassdoor", "title": "Software Intern", "link": "https://example.invalid/job/old", "company": "Acme"},
-        {"site_label": "Glassdoor", "title": "Software Intern", "link": "https://example.invalid/job/new", "company": "Acme"},
-        {"site_label": "Glassdoor", "title": "Software Intern", "link": "", "company": "Acme"},
+        {"site_label": "Glassdoor", "title": "Software Intern", "link": "https://example.invalid/job/old", "company": "Acme", "location": "Toronto, ON"},
+        {"site_label": "Glassdoor", "title": "Software Intern", "link": "https://example.invalid/job/new", "company": "Acme", "location": "Toronto, ON"},
+        {"site_label": "Glassdoor", "title": "Software Intern", "link": "", "company": "Acme", "location": "Toronto, ON"},
     ])
     judged: list[list[str]] = []
 

@@ -1,0 +1,42 @@
+Labelling rubric for labels_2026-10.jsonl (pairs_2026-10.jsonl, channels_2026-10.json)
+
+Each row: {"id", "field": 0/1, "level": 0/1, "label": field AND level}.
+Location is never judged here (it has its own gate). Judge from title, company and
+description excerpt; when the description is empty, from the title alone.
+
+field = 1 when a person who set up this channel would want the role's *work*:
+  ece      software dev/eng, computer eng, electrical/electronics eng, embedded/firmware,
+           hardware, controls/automation eng, network/infrastructure/cloud eng, ML/data eng,
+           test automation/QA software, robotics. 0: business/data analyst without
+           engineering, IT help desk, finance/accounting/tax, sales/marketing/HR, civil/water,
+           mechanical-only, lab science.
+  ee_entry electrical/electronics eng: power systems, electrical design, controls/PLC/
+           automation, instrumentation, hardware/electronics design and test, EIT electrical,
+           electrical technologist. 0: electrician trades, software-only, mechanical/civil,
+           generic "engineering graduate" with no electrical content (0 unless the posting
+           names electrical work).
+  mech     mechanical/product design, CAD, manufacturing/production/process/industrial eng,
+           mechatronics, HVAC/building mechanical, thermal/fluids, aerospace/automotive,
+           quality engineering in manufacturing. 0: software, electrical-only, civil, business.
+  pcb      electronics hardware: PCB, analog/mixed-signal, circuits, board bring-up, hardware
+           eng/test, power electronics, FPGA/ASIC, embedded hardware, generic electrical eng.
+           0: software-only, ML/AI, mechanical, business.
+  chem     chemist, lab/analytical chemistry tech or analyst, QC/QA lab, formulation, chemical
+           process/chemical eng, chemistry research associate. 0: biology-only, production
+           operator without lab work, sales, unrelated.
+  retail   customer-facing store work: sales associate, cashier, stock/merchandising,
+           keyholder, store/department supervisor or manager, retail customer service,
+           retail bank branch frontline. 0: corporate office roles at retailers (finance, IT,
+           supply chain analyst, HR), warehouse/driver, unrelated.
+  civil    structural, geotechnical, transportation, water/wastewater, construction/site eng,
+           municipal infrastructure, civil technologist, environmental eng. 0: mechanical,
+           electrical, software, accounting, construction trades labour.
+level = 1 when:
+  internship channels (ece, mech, pcb, civil): intern, co-op, student, summer student,
+           placement. New grad / full-time = 0.
+  entry channels (ee_entry, chem): entry, junior, new grad, EIT, associate, I/1, or no level
+           marker and no demand of 3+ years. Senior/lead/manager/principal/5+ yrs = 0;
+           intern/co-op = 0.
+  retail: any level = 1.
+Borderline calls are decided toward what the channel owner would click on; when the
+excerpt is too thin to tell field, decide from the title.

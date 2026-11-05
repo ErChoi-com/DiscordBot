@@ -1,0 +1,375 @@
+{
+  "head_name": "seniority",
+  "labels": [
+    "intern",
+    "newgrad",
+    "junior",
+    "mid",
+    "senior",
+    "staff"
+  ],
+  "classes": [
+    "intern",
+    "newgrad",
+    "junior",
+    "mid",
+    "senior",
+    "staff"
+  ],
+  "task_type": "classification",
+  "master_dim": 768,
+  "default_dim": 384,
+  "supported_dims": [
+    768,
+    512,
+    384,
+    256,
+    128,
+    64
+  ],
+  "num_classes": 6,
+  "train_samples": 330,
+  "val_samples": 72,
+  "warm_started": true,
+  "epochs": 20,
+  "final_loss": 6.7868,
+  "metrics_by_dimension": {
+    "768": {
+      "accuracy": 0.6389,
+      "macro_f1": 0.6601,
+      "per_class": {
+        "intern": {
+          "precision": 1.0,
+          "recall": 1.0,
+          "f1": 1.0,
+          "support": 21
+        },
+        "newgrad": {
+          "precision": 1.0,
+          "recall": 1.0,
+          "f1": 1.0,
+          "support": 1
+        },
+        "junior": {
+          "precision": 0.3333,
+          "recall": 0.4444,
+          "f1": 0.381,
+          "support": 9
+        },
+        "mid": {
+          "precision": 0.5556,
+          "recall": 0.4762,
+          "f1": 0.5128,
+          "support": 21
+        },
+        "senior": {
+          "precision": 0.5,
+          "recall": 0.3333,
+          "f1": 0.4,
+          "support": 15
+        },
+        "staff": {
+          "precision": 0.5,
+          "recall": 1.0,
+          "f1": 0.6667,
+          "support": 5
+        }
+      }
+    },
+    "512": {
+      "accuracy": 0.6389,
+      "macro_f1": 0.6647,
+      "per_class": {
+        "intern": {
+          "precision": 0.9545,
+          "recall": 1.0,
+          "f1": 0.9767,
+          "support": 21
+        },
+        "newgrad": {
+          "precision": 1.0,
+          "recall": 1.0,
+          "f1": 1.0,
+          "support": 1
+        },
+        "junior": {
+          "precision": 0.3636,
+          "recall": 0.4444,
+          "f1": 0.4,
+          "support": 9
+        },
+        "mid": {
+          "precision": 0.5556,
+          "recall": 0.4762,
+          "f1": 0.5128,
+          "support": 21
+        },
+        "senior": {
+          "precision": 0.4545,
+          "recall": 0.3333,
+          "f1": 0.3846,
+          "support": 15
+        },
+        "staff": {
+          "precision": 0.5556,
+          "recall": 1.0,
+          "f1": 0.7143,
+          "support": 5
+        }
+      }
+    },
+    "384": {
+      "accuracy": 0.6528,
+      "macro_f1": 0.6797,
+      "per_class": {
+        "intern": {
+          "precision": 1.0,
+          "recall": 1.0,
+          "f1": 1.0,
+          "support": 21
+        },
+        "newgrad": {
+          "precision": 1.0,
+          "recall": 1.0,
+          "f1": 1.0,
+          "support": 1
+        },
+        "junior": {
+          "precision": 0.3846,
+          "recall": 0.5556,
+          "f1": 0.4545,
+          "support": 9
+        },
+        "mid": {
+          "precision": 0.5714,
+          "recall": 0.381,
+          "f1": 0.4571,
+          "support": 21
+        },
+        "senior": {
+          "precision": 0.5385,
+          "recall": 0.4667,
+          "f1": 0.5,
+          "support": 15
+        },
+        "staff": {
+          "precision": 0.5,
+          "recall": 1.0,
+          "f1": 0.6667,
+          "support": 5
+        }
+      }
+    },
+    "256": {
+      "accuracy": 0.6389,
+      "macro_f1": 0.6747,
+      "per_class": {
+        "intern": {
+          "precision": 1.0,
+          "recall": 0.9524,
+          "f1": 0.9756,
+          "support": 21
+        },
+        "newgrad": {
+          "precision": 1.0,
+          "recall": 1.0,
+          "f1": 1.0,
+          "support": 1
+        },
+        "junior": {
+          "precision": 0.4286,
+          "recall": 0.6667,
+          "f1": 0.5217,
+          "support": 9
+        },
+        "mid": {
+          "precision": 0.6154,
+          "recall": 0.381,
+          "f1": 0.4706,
+          "support": 21
+        },
+        "senior": {
+          "precision": 0.4286,
+          "recall": 0.4,
+          "f1": 0.4138,
+          "support": 15
+        },
+        "staff": {
+          "precision": 0.5,
+          "recall": 1.0,
+          "f1": 0.6667,
+          "support": 5
+        }
+      }
+    },
+    "128": {
+      "accuracy": 0.625,
+      "macro_f1": 0.5764,
+      "per_class": {
+        "intern": {
+          "precision": 1.0,
+          "recall": 1.0,
+          "f1": 1.0,
+          "support": 21
+        },
+        "newgrad": {
+          "precision": 0.5,
+          "recall": 1.0,
+          "f1": 0.6667,
+          "support": 1
+        },
+        "junior": {
+          "precision": 0.3333,
+          "recall": 0.1111,
+          "f1": 0.1667,
+          "support": 9
+        },
+        "mid": {
+          "precision": 0.5238,
+          "recall": 0.5238,
+          "f1": 0.5238,
+          "support": 21
+        },
+        "senior": {
+          "precision": 0.375,
+          "recall": 0.4,
+          "f1": 0.3871,
+          "support": 15
+        },
+        "staff": {
+          "precision": 0.5556,
+          "recall": 1.0,
+          "f1": 0.7143,
+          "support": 5
+        }
+      }
+    },
+    "64": {
+      "accuracy": 0.5556,
+      "macro_f1": 0.4231,
+      "per_class": {
+        "intern": {
+          "precision": 0.95,
+          "recall": 0.9048,
+          "f1": 0.9268,
+          "support": 21
+        },
+        "newgrad": {
+          "precision": 0.0,
+          "recall": 0.0,
+          "f1": 0.0,
+          "support": 1
+        },
+        "junior": {
+          "precision": 0.2,
+          "recall": 0.2222,
+          "f1": 0.2105,
+          "support": 9
+        },
+        "mid": {
+          "precision": 0.4545,
+          "recall": 0.4762,
+          "f1": 0.4651,
+          "support": 21
+        },
+        "senior": {
+          "precision": 0.5,
+          "recall": 0.2667,
+          "f1": 0.3478,
+          "support": 15
+        },
+        "staff": {
+          "precision": 0.4167,
+          "recall": 1.0,
+          "f1": 0.5882,
+          "support": 5
+        }
+      }
+    }
+  },
+  "production_384d_metrics": {
+    "accuracy": 0.6528,
+    "macro_f1": 0.6797,
+    "per_class": {
+      "intern": {
+        "precision": 1.0,
+        "recall": 1.0,
+        "f1": 1.0,
+        "support": 21
+      },
+      "newgrad": {
+        "precision": 1.0,
+        "recall": 1.0,
+        "f1": 1.0,
+        "support": 1
+      },
+      "junior": {
+        "precision": 0.3846,
+        "recall": 0.5556,
+        "f1": 0.4545,
+        "support": 9
+      },
+      "mid": {
+        "precision": 0.5714,
+        "recall": 0.381,
+        "f1": 0.4571,
+        "support": 21
+      },
+      "senior": {
+        "precision": 0.5385,
+        "recall": 0.4667,
+        "f1": 0.5,
+        "support": 15
+      },
+      "staff": {
+        "precision": 0.5,
+        "recall": 1.0,
+        "f1": 0.6667,
+        "support": 5
+      }
+    }
+  },
+  "full_768d_metrics": {
+    "accuracy": 0.6389,
+    "macro_f1": 0.6601,
+    "per_class": {
+      "intern": {
+        "precision": 1.0,
+        "recall": 1.0,
+        "f1": 1.0,
+        "support": 21
+      },
+      "newgrad": {
+        "precision": 1.0,
+        "recall": 1.0,
+        "f1": 1.0,
+        "support": 1
+      },
+      "junior": {
+        "precision": 0.3333,
+        "recall": 0.4444,
+        "f1": 0.381,
+        "support": 9
+      },
+      "mid": {
+        "precision": 0.5556,
+        "recall": 0.4762,
+        "f1": 0.5128,
+        "support": 21
+      },
+      "senior": {
+        "precision": 0.5,
+        "recall": 0.3333,
+        "f1": 0.4,
+        "support": 15
+      },
+      "staff": {
+        "precision": 0.5,
+        "recall": 1.0,
+        "f1": 0.6667,
+        "support": 5
+      }
+    }
+  },
+  "trained_at": "2026-09-28T04:04:13.284768+00:00"
+}

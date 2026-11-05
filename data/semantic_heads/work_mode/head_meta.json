@@ -1,0 +1,225 @@
+{
+  "head_name": "work_mode",
+  "labels": [
+    "remote",
+    "hybrid",
+    "onsite"
+  ],
+  "classes": [
+    "remote",
+    "hybrid",
+    "onsite"
+  ],
+  "task_type": "classification",
+  "master_dim": 768,
+  "default_dim": 384,
+  "supported_dims": [
+    768,
+    512,
+    384,
+    256,
+    128,
+    64
+  ],
+  "num_classes": 3,
+  "train_samples": 8,
+  "val_samples": 2,
+  "warm_started": true,
+  "epochs": 2,
+  "final_loss": 4.8772,
+  "metrics_by_dimension": {
+    "768": {
+      "accuracy": 0.5,
+      "macro_f1": 0.2222,
+      "per_class": {
+        "remote": {
+          "precision": 0.5,
+          "recall": 1.0,
+          "f1": 0.6667,
+          "support": 1
+        },
+        "hybrid": {
+          "precision": 0.0,
+          "recall": 0.0,
+          "f1": 0.0,
+          "support": 0
+        },
+        "onsite": {
+          "precision": 0.0,
+          "recall": 0.0,
+          "f1": 0.0,
+          "support": 1
+        }
+      }
+    },
+    "512": {
+      "accuracy": 0.5,
+      "macro_f1": 0.2222,
+      "per_class": {
+        "remote": {
+          "precision": 0.5,
+          "recall": 1.0,
+          "f1": 0.6667,
+          "support": 1
+        },
+        "hybrid": {
+          "precision": 0.0,
+          "recall": 0.0,
+          "f1": 0.0,
+          "support": 0
+        },
+        "onsite": {
+          "precision": 0.0,
+          "recall": 0.0,
+          "f1": 0.0,
+          "support": 1
+        }
+      }
+    },
+    "384": {
+      "accuracy": 0.5,
+      "macro_f1": 0.2222,
+      "per_class": {
+        "remote": {
+          "precision": 0.5,
+          "recall": 1.0,
+          "f1": 0.6667,
+          "support": 1
+        },
+        "hybrid": {
+          "precision": 0.0,
+          "recall": 0.0,
+          "f1": 0.0,
+          "support": 0
+        },
+        "onsite": {
+          "precision": 0.0,
+          "recall": 0.0,
+          "f1": 0.0,
+          "support": 1
+        }
+      }
+    },
+    "256": {
+      "accuracy": 0.5,
+      "macro_f1": 0.2222,
+      "per_class": {
+        "remote": {
+          "precision": 0.5,
+          "recall": 1.0,
+          "f1": 0.6667,
+          "support": 1
+        },
+        "hybrid": {
+          "precision": 0.0,
+          "recall": 0.0,
+          "f1": 0.0,
+          "support": 0
+        },
+        "onsite": {
+          "precision": 0.0,
+          "recall": 0.0,
+          "f1": 0.0,
+          "support": 1
+        }
+      }
+    },
+    "128": {
+      "accuracy": 0.5,
+      "macro_f1": 0.2222,
+      "per_class": {
+        "remote": {
+          "precision": 0.5,
+          "recall": 1.0,
+          "f1": 0.6667,
+          "support": 1
+        },
+        "hybrid": {
+          "precision": 0.0,
+          "recall": 0.0,
+          "f1": 0.0,
+          "support": 0
+        },
+        "onsite": {
+          "precision": 0.0,
+          "recall": 0.0,
+          "f1": 0.0,
+          "support": 1
+        }
+      }
+    },
+    "64": {
+      "accuracy": 0.5,
+      "macro_f1": 0.3333,
+      "per_class": {
+        "remote": {
+          "precision": 1.0,
+          "recall": 1.0,
+          "f1": 1.0,
+          "support": 1
+        },
+        "hybrid": {
+          "precision": 0.0,
+          "recall": 0.0,
+          "f1": 0.0,
+          "support": 0
+        },
+        "onsite": {
+          "precision": 0.0,
+          "recall": 0.0,
+          "f1": 0.0,
+          "support": 1
+        }
+      }
+    }
+  },
+  "production_384d_metrics": {
+    "accuracy": 0.5,
+    "macro_f1": 0.2222,
+    "per_class": {
+      "remote": {
+        "precision": 0.5,
+        "recall": 1.0,
+        "f1": 0.6667,
+        "support": 1
+      },
+      "hybrid": {
+        "precision": 0.0,
+        "recall": 0.0,
+        "f1": 0.0,
+        "support": 0
+      },
+      "onsite": {
+        "precision": 0.0,
+        "recall": 0.0,
+        "f1": 0.0,
+        "support": 1
+      }
+    }
+  },
+  "full_768d_metrics": {
+    "accuracy": 0.5,
+    "macro_f1": 0.2222,
+    "per_class": {
+      "remote": {
+        "precision": 0.5,
+        "recall": 1.0,
+        "f1": 0.6667,
+        "support": 1
+      },
+      "hybrid": {
+        "precision": 0.0,
+        "recall": 0.0,
+        "f1": 0.0,
+        "support": 0
+      },
+      "onsite": {
+        "precision": 0.0,
+        "recall": 0.0,
+        "f1": 0.0,
+        "support": 1
+      }
+    }
+  },
+  "trained_at": "2026-09-29T01:50:32.090613+00:00"
+}
