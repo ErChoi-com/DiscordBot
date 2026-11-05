@@ -15,6 +15,12 @@ name: GeoNames data
 # The .zip is published rather than the 40MB .txt for the same reason -- and
 # because it is the artifact GeoNames actually serves, so republishing it
 # unpacked would mean trusting this workflow's unzip over theirs.
+#
+# The alternate names (NYC, Bangalore, Den Haag) are the exception: GeoNames
+# serves them as one 200MB zip for every feature on earth in every language.
+# scripts/build_geo_db.py trims that to the places cities500 holds, in the
+# languages their countries write, and it is the ~2MB result that is
+# published -- so it is the one file here this workflow shapes itself.
 
 on:
   schedule:
@@ -35,9 +41,19 @@ concurrency:
 jobs:
   publish:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
 
     steps:
+      - name: Check out the trimming script
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: scripts/build_geo_db.py
+          sparse-checkout-cone-mode: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
       - name: Download the GeoNames export
         run: |
           set -euo pipefail
@@ -48,7 +64,14 @@ jobs:
           curl -fsSL --retry 3 --retry-delay 5 \
             -o out/admin1CodesASCII.txt \
             https://download.geonames.org/export/dump/admin1CodesASCII.txt
-          ls -l out
+          curl -fsSL --retry 3 --retry-delay 5 \
+            -o out/countryInfo.txt \
+            https://download.geonames.org/export/dump/countryInfo.txt
+          # Outside out/: it is trimmed below, and only the trim is published.
+          curl -fsSL --retry 3 --retry-delay 5 \
+            -o alternateNamesV2.zip \
+            https://download.geonames.org/export/dump/alternateNamesV2.zip
+          ls -l out alternateNamesV2.zip
 
       - name: Verify the download before publishing it
         # A truncated or HTML error page would otherwise be published as data,
@@ -71,7 +94,30 @@ jobs:
             echo "::error::admin1CodesASCII.txt has only $admin lines - refusing to publish"
             exit 1
           fi
-          rm out/cities500.txt
+          countries=$(grep -vc '^#' out/countryInfo.txt)
+          echo "countryInfo.txt countries: $countries"
+          if [ "$countries" -lt 200 ]; then
+            echo "::error::countryInfo.txt has only $countries countries - refusing to publish"
+            exit 1
+          fi
+
+      - name: Trim the alternate names to the published places
+        # Keeps the names build_geo_db.build() would keep, for the places the
+        # files above hold. Written as a zip with a fixed timestamp, so the
+        # same names give the same checksum and an unchanged week publishes
+        # nothing.
+        run: |
+          set -euo pipefail
+          python scripts/build_geo_db.py --raw-dir out \
+            --trim-alternates alternateNamesV2.zip \
+            --alternates-out out/alternateNames500.zip
+          names=$(unzip -p out/alternateNames500.zip alternateNames500.txt | wc -l)
+          echo "alternateNames500.txt lines: $names"
+          if [ "$names" -lt 100000 ]; then
+            echo "::error::only $names alternate names kept - refusing to publish"
+            exit 1
+          fi
+          rm out/cities500.txt alternateNamesV2.zip
 
       - name: Build the manifest
         # Consumers fetch this first: it is a few hundred bytes, so a bot can
@@ -86,7 +132,9 @@ jobs:
             echo "  \"source\": \"https://download.geonames.org/export/dump\","
             echo "  \"files\": {"
             echo "    \"cities500.zip\": \"$(sha256sum cities500.zip | cut -d' ' -f1)\","
-            echo "    \"admin1CodesASCII.txt\": \"$(sha256sum admin1CodesASCII.txt | cut -d' ' -f1)\""
+            echo "    \"admin1CodesASCII.txt\": \"$(sha256sum admin1CodesASCII.txt | cut -d' ' -f1)\","
+            echo "    \"countryInfo.txt\": \"$(sha256sum countryInfo.txt | cut -d' ' -f1)\","
+            echo "    \"alternateNames500.zip\": \"$(sha256sum alternateNames500.zip | cut -d' ' -f1)\""
             echo "  }"
             echo "}"
           } > manifest.json
@@ -95,12 +143,14 @@ jobs:
       - name: Skip when the data is unchanged
         id: changed
         # Republishing identical bytes would still move the branch and make
-        # every consumer re-download. Compare against what is already there.
+        # every consumer re-download. Compare every file's checksum against
+        # what is already there: a week where only the alternate names moved
+        # is still a week to publish.
         run: |
           set -euo pipefail
-          new=$(sha256sum out/cities500.zip | cut -d' ' -f1)
           url="https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/geonames-data/manifest.json"
-          old=$(curl -fsSL "$url" 2>/dev/null | grep -o '"cities500.zip": *"[a-f0-9]*"' | grep -o '[a-f0-9]\{64\}' || true)
+          new=$(jq -cS .files out/manifest.json)
+          old=$(curl -fsSL "$url" 2>/dev/null | jq -cS .files 2>/dev/null || true)
           echo "published: ${old:-<none>}"
           echo "fetched  : $new"
           if [ "$new" = "$old" ]; then
@@ -124,7 +174,7 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git checkout -q --orphan geonames-data
-          git add cities500.zip admin1CodesASCII.txt manifest.json
+          git add cities500.zip admin1CodesASCII.txt countryInfo.txt alternateNames500.zip manifest.json
           git commit -q -m "GeoNames export $(date -u +%Y-%m-%d)"
           git push -q --force \
             "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" \

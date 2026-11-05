@@ -96,7 +96,10 @@ def _reset_geo_state():
     saved = (
         ats_service._geo_loaded, ats_service._countries_loaded,
         ats_service._geo_failures, ats_service._geo_next_retry,
-        dict(ats_service._geo_cities), dict(ats_service._geo_admin1_name),
+        # The objects themselves, not dict() copies: loading rebinds these and
+        # never mutates them, and a copy of the index-backed mapping loses the
+        # place index every later test reads locations through.
+        ats_service._geo_cities, ats_service._geo_admin1_name,
         set(ats_service._iso_country_codes), dict(ats_service._ca_us_subdiv_codes),
     )
     ats_service._geo_loaded = False

@@ -197,6 +197,11 @@ def main() -> int:
             print(f"[geonames-sync] Rebuild failed: {exc}", file=sys.stderr)
             print("[geonames-sync] geo.db is unchanged and still usable.", file=sys.stderr)
             return 1
+    else:
+        # Without a rebuild geo.db still reflects the old sources, so leave the
+        # stamp alone: the next normal run sees the mismatch and builds it.
+        print(f"[geonames-sync] Sources pulled, rebuild skipped ({time.monotonic() - started:.1f}s).")
+        return 0
 
     # Written last: the stamp means "these sources are in place and geo.db was
     # built from them", so an interrupted run must not claim to be up to date.

@@ -493,6 +493,14 @@ def build_lookup():
 # ---- Main lookup function ----
 
 
+def _fold_city(city):
+    try:
+        from services.places import fold
+    except ImportError:  # scraper.py run directly, outside the package
+        return city
+    return fold(city) or city
+
+
 def lookup_location(location_str, maps):
     parsed = parse_job_location(location_str)
 
@@ -505,7 +513,10 @@ def lookup_location(location_str, maps):
 
     if not city:
         return {"remote": False, "coords": None}
-    
+    # geo.db keys cities by places.fold(), which reads a hyphen as a space:
+    # "winston-salem" is stored as "winston salem".
+    city = _fold_city(city)
+
     # Map NYC boroughs to New York City (only when admin explicitly NY)
     if city in NYC_BOROUGHS and admin == "ny":
         city = "new york city"

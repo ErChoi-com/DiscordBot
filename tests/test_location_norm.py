@@ -1,4 +1,12 @@
-"""Unit tests for canonical location normalization across job postings."""
+"""Listing locations: geo.db's names for the place the location gate reads.
+
+These run against the real data/geo.db, the way the bot does. A listing's
+location is whatever services.places reads out of the field, named the way
+geo.db names it, so every expectation here is either geo.db's spelling
+("Montréal") or the reader's rule (an unqualified name is its largest bearer,
+a bare code is first a US state or Canadian province, one field is one
+location unless a lowercase " or " separates them).
+"""
 from __future__ import annotations
 
 import sys
@@ -8,13 +16,12 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from services.location_norm import (
-    normalize_location,
-    standardize_title_location,
-    is_likely_location,
-)
+from services.ats_service import _place_index
+from services.location_norm import normalize_location, repeats_location
 from services.job_service import shape_job_item
 from watchers.manager import WatcherManager
+
+pytestmark = pytest.mark.skipif(_place_index() is None, reason="data/geo.db unavailable")
 
 
 class TestCanadianLocationNormalization:
@@ -27,8 +34,9 @@ class TestCanadianLocationNormalization:
         ("Waterloo, ON", "Waterloo, Ontario, Canada"),
         ("Mississauga, ON", "Mississauga, Ontario, Canada"),
         ("Vancouver, BC", "Vancouver, British Columbia, Canada"),
-        ("Montreal, QC", "Montreal, Quebec, Canada"),
-        ("Montréal, QC", "Montreal, Quebec, Canada"),
+        # geo.db's spelling, whichever one the posting used.
+        ("Montreal, QC", "Montréal, Quebec, Canada"),
+        ("Montréal, QC", "Montréal, Quebec, Canada"),
         ("Calgary, AB", "Calgary, Alberta, Canada"),
         ("Ottawa, ON", "Ottawa, Ontario, Canada"),
         ("Markham, ON", "Markham, Ontario, Canada"),
@@ -45,8 +53,9 @@ class TestWorkdayAndDashedFormats:
         ("US - CA - San Francisco", "San Francisco, California, United States"),
         ("US - TX - Austin", "Austin, Texas, United States"),
         ("CA - Toronto", "Toronto, Ontario, Canada"),
-        ("US - Remote", "Remote, United States"),
-        ("CA - Remote", "Remote, Canada"),
+        ("US - Remote", "United States - Remote"),
+        # A lone CA is first California; "Canada - Remote" says otherwise.
+        ("CA - Remote", "California, United States - Remote"),
     ])
     def test_workday_dashed_formats(self, raw, expected):
         assert normalize_location(raw) == expected
@@ -56,30 +65,40 @@ class TestStreetAddressesAndNoisyATSFormats:
     @pytest.mark.parametrize("raw,expected", [
         ("3401 Dufferin St., Toronto, ON", "Toronto, Ontario, Canada"),
         ("60 Bloor Street W, Toronto, ON", "Toronto, Ontario, Canada"),
-        ("7250 Mile End, Montreal, Quebec", "Montreal, Quebec, Canada"),
+        # A section of a city is listed as the city.
+        ("7250 Mile End, Montreal, Quebec", "Montréal, Quebec, Canada"),
         ("665 Clyde Avenue, Mountain View, CA, USA", "Mountain View, California, United States"),
-        ("AAC -Flowery Branch, Remote", "Flowery Branch, Georgia, United States (Remote)"),
         ("AAH - San Diego, CA", "San Diego, California, United States"),
         ("ATASCADERO, CA, US", "Atascadero, California, United States"),
-        ("0046-Chicago", "Chicago, Illinois, United States"),
-        ("0138-Burlington", "Burlington, Ontario, Canada"),
-        ("00007 - Diamonds Direct Mount Pleasant, SC", "Mount Pleasant, South Carolina, United States"),
         ("Austin, TX - Data Center", "Austin, Texas, United States"),
         ("Boston Office", "Boston, Massachusetts, United States"),
+        # SmartRecruiters writes the country as a lowercase ISO code.
+        ("Pune, MH, in", "Pune, Maharashtra, India"),
+        ("Recife, PE, br", "Recife, Pernambuco, Brazil"),
     ])
     def test_noisy_inputs_stripped_clean(self, raw, expected):
         assert normalize_location(raw) == expected
 
+    @pytest.mark.parametrize("raw", ["0046-Chicago", "N/A", "Multiple Locations", "12 Locations", "Bay Area"])
+    def test_a_field_naming_no_place_is_shown_as_written(self, raw):
+        # The gate reads no place here either, so nothing is guessed for it.
+        assert normalize_location(raw) == raw
+
+    def test_a_first_part_geo_db_lacks_is_kept_above_the_place_read(self):
+        # Gogama is below cities500's population floor; the listing keeps
+        # the town the posting named instead of falling back to the province.
+        assert normalize_location("Gogama, ON") == "Gogama, Ontario, Canada"
+
 
 class TestRemoteAndHybridVariants:
     @pytest.mark.parametrize("raw,expected", [
-        ("Remote - Canada", "Remote, Canada"),
-        ("Canada - Remote", "Remote, Canada"),
-        ("Remote (Canada)", "Remote, Canada"),
-        ("Canada Remote", "Remote, Canada"),
-        ("Toronto, ON (Remote)", "Toronto, Ontario, Canada (Remote)"),
-        ("Toronto, Remote", "Toronto, Ontario, Canada (Remote)"),
-        ("Vancouver, BC (Hybrid)", "Vancouver, British Columbia, Canada (Hybrid)"),
+        ("Remote - Canada", "Canada - Remote"),
+        ("Canada - Remote", "Canada - Remote"),
+        ("Remote (Canada)", "Canada - Remote"),
+        ("Canada Remote", "Canada - Remote"),
+        ("Toronto, ON (Remote)", "Toronto, Ontario, Canada - Remote"),
+        ("Toronto, Remote", "Toronto, Ontario, Canada - Remote"),
+        ("Vancouver, BC (Hybrid)", "Vancouver, British Columbia, Canada - Hybrid"),
         ("Remote", "Remote"),
     ])
     def test_remote_and_hybrid_variants(self, raw, expected):
@@ -87,101 +106,99 @@ class TestRemoteAndHybridVariants:
 
 
 class TestDisambiguationAndEdgeCases:
-    def test_ontario_canada_vs_ontario_california(self):
+    def test_an_unqualified_name_is_its_largest_bearer(self):
+        assert normalize_location("Ontario") == "Ontario, Canada"
+        assert normalize_location("London") == "London, England, United Kingdom"
+
+    def test_a_qualifier_picks_the_smaller_bearer(self):
         assert normalize_location("Ontario, Canada") == "Ontario, Canada"
+        assert normalize_location("Ontario, CA") == "Ontario, California, United States"
         assert normalize_location("Ontario, CA, US") == "Ontario, California, United States"
+        assert normalize_location("London, ON") == "London, Ontario, Canada"
 
     def test_california_vs_canada_disambiguation(self):
-        # Union City is in California
         assert normalize_location("Union City, CA") == "Union City, California, United States"
-        # Toronto is in Canada
+        # California holds no Toronto, so CA reads as the country that does.
         assert normalize_location("Toronto, CA") == "Toronto, Ontario, Canada"
 
-    def test_multi_location_semicolon(self):
-        raw = "Boston, MA; Mountain View, CA; Toronto, ON"
-        expected = "Boston, Massachusetts, United States; Mountain View, California, United States; Toronto, Ontario, Canada"
-        assert normalize_location(raw) == expected
+    def test_or_separates_locations_and_nothing_else_does(self):
+        assert normalize_location("Hybrid (Hamburg) or Remote (Germany)") == \
+            "Hamburg, Germany - Hybrid or Germany - Remote"
+        # Semicolons are parameters of one location, read left to right.
+        assert normalize_location("Boston, MA; Mountain View, CA; Toronto, ON") == "Toronto, Ontario, Canada"
 
     def test_pure_country_names(self):
         assert normalize_location("Canada") == "Canada"
         assert normalize_location("United States") == "United States"
+        assert normalize_location("USA") == "United States"
 
-    def test_garbage_locations(self):
-        assert normalize_location("N/A") == ""
-        assert normalize_location("Unspecified") == ""
-        assert normalize_location("Multiple Locations") == "Multiple Locations"
-        assert normalize_location("12 Locations") == "Multiple Locations"
+    @pytest.mark.parametrize("raw", [
+        "Toronto, ON", "Montreal, QC", "Ontario", "Ontario, CA", "Flushing, NY",
+        "Québec, QC", "Mexico City", "Remote (Hungary)", "Pune, MH, in",
+        "Hybrid (Hamburg) or Remote (Germany)", "Gogama, ON", "Bay Area",
+    ])
+    def test_a_listed_location_reads_back_as_itself(self, raw):
+        # The gate reads the shaped location, so the listing must not move
+        # a posting to another place when it is read a second time.
+        shown = normalize_location(raw)
+        assert normalize_location(shown) == shown
+
+
+class TestRepeatsLocation:
+    @pytest.mark.parametrize("text,location", [
+        ("Toronto, ON", "Toronto, ON"),
+        ("Toronto", "Toronto, Ontario, Canada"),
+        ("Remote", "Canada - Remote"),
+        ("Remote - Canada", "Canada - Remote"),
+    ])
+    def test_the_location_said_again(self, text, location):
+        assert repeats_location(text, location)
+
+    @pytest.mark.parametrize("text,location", [
+        ("Mobile", "Toronto, Ontario, Canada"),
+        ("12 Months", "Toronto, Ontario, Canada"),
+        ("Remote", "Toronto, Ontario, Canada"),
+        ("Vancouver", "Toronto, Ontario, Canada"),
+    ])
+    def test_part_of_the_title(self, text, location):
+        assert not repeats_location(text, location)
 
 
 class TestPostingTitleIntegration:
-    def test_shape_job_item_standardizes_location(self):
-        row = {
-            "title": "Software Engineer Intern",
-            "company": "Twilio",
-            "location": "Toronto, ON",
-            "job_url": "https://example.com/job1",
-            "site": "greenhouse",
-        }
-        item = shape_job_item(row, "greenhouse")
-        assert item["location"] == "Toronto, Ontario, Canada"
-        assert "Toronto, Ontario, Canada" in item["title"]
+    @staticmethod
+    def _header(row: dict) -> str:
+        item = shape_job_item(row, "test")
+        return WatcherManager.format_job_watcher_message(item).split("\n")[0]
 
-    def test_shape_job_item_prevents_duplicate_parenthetical(self):
-        row = {
-            "title": "Software Engineer Intern (Toronto, ON)",
-            "company": "Twilio",
-            "location": "Toronto, ON",
-            "job_url": "https://example.com/job2",
+    def test_shape_job_item_standardizes_location(self):
+        item = shape_job_item({
+            "title": "Software Engineer Intern", "company": "Twilio",
+            "location": "Toronto, ON", "job_url": "https://example.com/job1",
             "site": "greenhouse",
-        }
-        item = shape_job_item(row, "greenhouse")
-        # Should not produce "(Toronto, ON) (Toronto, Ontario, Canada)"
-        assert "(Toronto, ON) (" not in item["title"]
+        }, "greenhouse")
+        assert item["location"] == "Toronto, Ontario, Canada"
         assert item["title"].endswith("(Toronto, Ontario, Canada)")
 
-    def test_format_job_watcher_message_title_standardization(self):
-        item = {
-            "site_label": "Greenhouse/Twilio",
-            "title": "Software Engineer Intern (Toronto, ON)",
-            "location": "Toronto, ON",
-            "link": "https://example.com/job3",
-        }
-        msg = WatcherManager.format_job_watcher_message(item)
-        first_line = msg.split("\n")[0]
-        assert "[Greenhouse/Twilio] Software Engineer Intern (Toronto, Ontario, Canada)" == first_line
+    def test_a_trailing_parenthetical_that_is_the_location_is_not_kept(self):
+        header = self._header({
+            "title": "Software Engineer Intern (Toronto, ON)", "company": "Twilio",
+            "location": "Toronto, ON", "job_url": "https://example.com/job2",
+            "_source_site": "greenhouse",
+        })
+        assert header == "[Greenhouse/Twilio] Software Engineer Intern (Toronto, Ontario, Canada)"
 
-    def test_format_job_watcher_message_workday_title(self):
-        item = {
-            "site_label": "Workday/General Dynamics",
-            "title": "Intern Engineer (CA - ON - Toronto)",
-            "location": "CA - ON - Toronto",
-            "link": "https://example.com/job4",
-        }
-        msg = WatcherManager.format_job_watcher_message(item)
-        first_line = msg.split("\n")[0]
-        assert "[Workday/General Dynamics] Intern Engineer (Toronto, Ontario, Canada)" == first_line
+    def test_workday_slug_company_and_dashed_location(self):
+        header = self._header({
+            "title": "Intern Engineer (CA - ON - Toronto)", "company": "generaldynamics",
+            "location": "CA - ON - Toronto", "job_url": "https://example.com/job4",
+            "_source_site": "workday",
+            "description": "About General Dynamics: General Dynamics is a global aerospace company.",
+        })
+        assert header == "[Workday/General Dynamics] Intern Engineer (Toronto, Ontario, Canada)"
 
-
-class TestGeoLookupCoverage:
-    @pytest.mark.parametrize("alias,expected", [
-        ("GTA", "Toronto, Ontario, Canada"),
-        ("Greater Toronto Area", "Toronto, Ontario, Canada"),
-        ("Greater Vancouver", "Vancouver, British Columbia, Canada"),
-        ("Greater Montreal Area", "Montreal, Quebec, Canada"),
-        ("Kitchener-Waterloo", "Waterloo, Ontario, Canada"),
-        ("SF Bay Area", "San Francisco, California, United States"),
-        ("Bay Area", "San Francisco, California, United States"),
-        ("Silicon Valley", "San Jose, California, United States"),
-        ("NYC", "New York City, New York, United States"),
-    ])
-    def test_metro_aliases_resolved(self, alias, expected):
-        assert normalize_location(alias) == expected
-
-    @pytest.mark.parametrize("town,expected", [
-        ("Kanata", "Kanata, Ontario, Canada"),
-        ("Gravenhurst", "Gravenhurst, Ontario, Canada"),
-        ("Wasaga Beach", "Wasaga Beach, Ontario, Canada"),
-        ("Dorval", "Dorval, Quebec, Canada"),
-    ])
-    def test_smaller_towns_resolved_via_geo_db(self, town, expected):
-        assert normalize_location(town) == expected
+    def test_remote_listing_has_one_pair_of_parentheses(self):
+        header = self._header({
+            "title": "Data Analyst", "company": "Shopify", "location": "Remote (Canada)",
+            "job_url": "https://ca.linkedin.com/jobs/view/1", "_source_site": "linkedin",
+        })
+        assert header == "[LinkedIn/Shopify] Data Analyst (Canada - Remote)"

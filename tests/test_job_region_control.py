@@ -1,18 +1,9 @@
-"""The region gate, reachable from the job settings panel.
+"""The repeats control and advanced settings on the job settings panel.
 
-`allow_north_america` gates the archive (job_match._matches_channel_region), the
-live scrape (job_service.filter_rows_by_region) and the watcher (manager.py) --
-and had no control anywhere. format_job_settings_summary printed which mode was
-active, so the panel reported a setting it offered no way to change.
-
-It is not cosmetic. The ATS fleet is global: over a measured 3-day window 1.9%
-of archived ATS rows were Canadian against roughly 29% US, so a channel left on
-the default discards the largest single block of what the bot already collected.
-
-A button rather than a dropdown because the panel's five action rows are full --
-rows 0-2 are selects and a select occupies a whole row. That is also why
-JobRoleFilterDropdown has never been attached to anything; role_filters remains
-reachable through the free-text modal.
+Verifies:
+1. Standalone repeats toggle button (Repeats: Blocked vs Repeats: Allowed).
+2. Advanced modal aggregating exclusions and thresholds.
+3. Row budget and layout safety.
 """
 from __future__ import annotations
 
@@ -25,18 +16,18 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from ui.views import JobSettingsView  # noqa: E402
+from ui.views import JobSettingsView, JobAdvancedModal, JobTextModal  # noqa: E402
 
 
 class _Store:
-    def __init__(self, allow_north_america: bool = False):
+    def __init__(self, location: str = "Canada", allow_repeats: bool = False):
         self.settings: dict[str, object] = {
             "enabled": True,
-            "allow_north_america": allow_north_america,
-            "sites": ["indeed"], "keywords": "k", "location": "Canada",
-            "radius_miles": 25, "role_filters": [], "exclusion_terms": [],
+            "sites": ["indeed"], "keywords": "k", "location": location,
+            "radius_miles": 25, "role_filters": [], "exclusion_terms": ["staff", "senior"],
             "hours_old": 24, "results_wanted": 10, "refresh_seconds": 900,
             "semantic_threshold": 0.3, "ats_semantic_threshold": 0.3,
+            "allow_repeats": allow_repeats, "cross_platform_repeats": allow_repeats,
         }
         self.writes: list[tuple[str, object]] = []
 
@@ -52,16 +43,22 @@ class _Interaction:
     def __init__(self, user_id: int = 456):
         self.edited: dict[str, object] = {}
         self.sent: list[str] = []
+        self.modal_sent: discord.ui.Modal | None = None
         self.user = type("U", (), {"id": user_id})()
         self.guild = None
+        self.message = type("M", (), {"edit": self._async_edit})()
         outer = self
 
         class _Resp:
             def is_done(self): return False
             async def edit_message(self, **kw): outer.edited = kw
             async def send_message(self, msg, **kw): outer.sent.append(msg)
+            async def send_modal(self, modal): outer.modal_sent = modal
 
         self.response = _Resp()
+
+    async def _async_edit(self, **kw):
+        self.edited = kw
 
 
 def _panel(store: _Store) -> JobSettingsView:
@@ -71,23 +68,20 @@ def _panel(store: _Store) -> JobSettingsView:
     )
 
 
-def _button(view: JobSettingsView) -> discord.ui.Button:
-    btn = view._region_toggle_button()
-    assert btn is not None, "the region control is not on the panel"
+def _repeats_button(view: JobSettingsView) -> discord.ui.Button:
+    btn = view._repeats_toggle_button()
+    assert btn is not None, "the repeats control is not on the panel"
     return btn
 
 
 # ── it exists and fits ───────────────────────────────────────────────────────
 
-def test_the_panel_carries_a_region_control():
-    assert _button(_panel(_Store())) is not None
+def test_the_panel_carries_a_repeats_control():
+    assert _repeats_button(_panel(_Store())) is not None
 
 
 def test_the_panel_still_fits_discords_row_budget():
-    """Five action rows, width 5 each; a select fills a row on its own. Adding
-    a control that does not fit silently fails to render, which would put the
-    setting straight back out of reach.
-    """
+    """Five action rows, width 5 each; a select fills a row on its own."""
     view = _panel(_Store())
     width: dict[int, int] = {}
     for item in view.children:
@@ -103,79 +97,40 @@ def test_no_two_selects_share_a_row():
     assert len(rows) == len(set(rows)), f"selects collide: {rows}"
 
 
-# ── the label reports the state ──────────────────────────────────────────────
+# ── the label reports repeats status and toggles ─────────────────────────────
 
-def test_the_label_reports_canada_only_by_default():
-    assert "Canada only" in (_button(_panel(_Store(False))).label or "")
-
-
-def test_the_label_reports_north_america_when_the_gate_is_open():
-    assert "Canada + US" in (_button(_panel(_Store(True))).label or "")
+def test_the_label_reports_repeats_status():
+    assert "Repeats: Blocked" in (_repeats_button(_panel(_Store(allow_repeats=False))).label or "")
+    assert "Repeats: Allowed" in (_repeats_button(_panel(_Store(allow_repeats=True))).label or "")
 
 
-def test_the_label_is_refreshed_after_a_toggle():
-    store = _Store(False)
+def test_clicking_repeats_toggles_setting():
+    store = _Store(allow_repeats=False)
     view = _panel(store)
-    asyncio.run(view.toggle_region.callback(_Interaction()))
-    assert "Canada + US" in (_button(view).label or ""), "the label went stale after toggling"
+    inter = _Interaction(user_id=456)
+    asyncio.run(view.toggle_repeats.callback(inter))
+    assert store.settings["allow_repeats"] is True
+    assert "Repeats: Allowed" in (_repeats_button(view).label or "")
 
 
-# ── it writes what the filters read ──────────────────────────────────────────
-
-def test_toggling_from_canada_opens_the_gate():
-    store = _Store(False)
-    asyncio.run(_panel(store).toggle_region.callback(_Interaction()))
-    assert ("allow_north_america", True) in store.writes
-
-
-def test_toggling_from_north_america_closes_it_again():
-    store = _Store(True)
-    asyncio.run(_panel(store).toggle_region.callback(_Interaction()))
-    assert ("allow_north_america", False) in store.writes
-
-
-def test_the_stored_value_is_a_bool():
-    """Every consumer does bool(settings.get("allow_north_america", False)), so
-    a stored string would be truthy and make "Canada only" silently mean both.
-    """
-    store = _Store(False)
+def test_a_stranger_cannot_change_repeats():
+    store = _Store(allow_repeats=False)
     view = _panel(store)
-    for _ in range(2):
-        asyncio.run(view.toggle_region.callback(_Interaction()))
-    assert all(isinstance(v, bool) for k, v in store.writes if k == "allow_north_america")
-
-
-def test_toggling_twice_returns_to_the_original_setting():
-    store = _Store(False)
-    view = _panel(store)
-    for _ in range(2):
-        asyncio.run(view.toggle_region.callback(_Interaction()))
-    assert store.settings["allow_north_america"] is False
-
-
-def test_the_summary_is_refreshed_so_it_cannot_contradict_the_button():
-    store = _Store(False)
-    inter = _Interaction()
-    asyncio.run(_panel(store).toggle_region.callback(inter))
-    assert "North America" in str(inter.edited.get("content", ""))
-
-
-# ── permission ───────────────────────────────────────────────────────────────
-
-def test_a_stranger_cannot_change_the_region_and_nothing_is_written():
-    """Same gate the rest of the panel uses. A write that happened before the
-    refusal would leave the setting changed and the user told it was not.
-    """
-    store = _Store(False)
     inter = _Interaction(user_id=999)
-    asyncio.run(_panel(store).toggle_region.callback(inter))
-
-    assert store.writes == [], "a rejected click still changed the setting"
+    asyncio.run(view.toggle_repeats.callback(inter))
+    assert store.settings["allow_repeats"] is False
     assert inter.sent and "owner" in inter.sent[0].lower()
 
 
-@pytest.mark.parametrize("start,expected", [(False, True), (True, False)])
-def test_each_starting_state_flips_to_the_other(start, expected):
-    store = _Store(start)
-    asyncio.run(_panel(store).toggle_region.callback(_Interaction()))
-    assert store.settings["allow_north_america"] is expected
+def test_advanced_modal_aggregates_exclusions_and_thresholds():
+    store = _Store()
+    view = _panel(store)
+    inter = _Interaction(user_id=456)
+    asyncio.run(view.edit_advanced.callback(inter))
+    assert inter.modal_sent is not None
+    assert isinstance(inter.modal_sent, JobAdvancedModal)
+    assert hasattr(inter.modal_sent, "exclusion_terms")
+    assert hasattr(inter.modal_sent, "semantic_threshold")
+    assert hasattr(inter.modal_sent, "ats_semantic_threshold")
+
+
