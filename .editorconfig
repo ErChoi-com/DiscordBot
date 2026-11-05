@@ -1,0 +1,26 @@
+# Editor defaults. Line endings are git's business (.gitattributes stores LF,
+# core.autocrlf decides the working copy), so none is set for ordinary files.
+root = true
+
+[*]
+charset = utf-8
+insert_final_newline = true
+indent_style = space
+indent_size = 4
+
+[*.{yml,yaml,json,toml,html,css,js,cjs,mjs}]
+indent_size = 2
+
+[*.{bat,cmd,vbs}]
+end_of_line = crlf
+
+[Makefile]
+indent_style = tab
+
+[{data,models,vendor}/**]
+# Generated or upstream files: leave them exactly as they are.
+charset = unset
+end_of_line = unset
+insert_final_newline = unset
+indent_style = unset
+indent_size = unset

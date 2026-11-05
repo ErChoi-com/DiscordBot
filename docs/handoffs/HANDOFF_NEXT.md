@@ -1,6 +1,8 @@
 # Handoff — ATS company-site discovery
 
-Repo: `C:\Users\ernes\.vscode\discordbot\rebuilt_app`, branch `ats-commoncrawl-harvest`.
+Repo: `C:\Users\ernes\.vscode\discordbot\rebuilt_app`. Written on branch `ats-commoncrawl-harvest`,
+which was retired on 2026-09-22 — the tag `archive/ats-commoncrawl-harvest`
+preserves it.
 Python 3.14, venv at `.venv/Scripts/python.exe`. Remote is named `DiscordBot`, not `origin`.
 
 > **This file is the current handoff — start here.** Two older ones sit beside it and are

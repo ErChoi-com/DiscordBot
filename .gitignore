@@ -53,6 +53,10 @@ Thumbs.db
 
 # Logs and databases
 *.log
+# Rotated logs. `*.log` does not match a rotated suffix, which is how a 4.9MB
+# .browser_service.log.1 ended up committed -- browser_service rotates its own
+# log at 5MB (services/browser_service.py::_log).
+*.log.[0-9]
 logs/
 *.sqlite3
 *.db
@@ -110,18 +114,39 @@ chrome_profile_runtime/
 # Misc
 node_modules/
 
+# Core dumps.
+core
+core.[0-9]*
+
+# End-to-end pipeline output: real tailored resumes as .tex and .pdf, named
+# after the profile they were built for. Regenerable by .e2e_pipeline.py, and
+# personal data besides -- .dockerignore already keeps it out of the image.
+.e2e_output/
+
 # Local ML models / weights
 models/sentence-transformers_all-MiniLM-L6-v2/
 models/**/pytorch_model.bin
 models/**/*.safetensors
 models/**/*.onnx
 models/**/*.pt
+# The trained task heads are ~20KB each and the engine needs them to run the
+# boilerplate cut and the seniority head; without them a fresh clone (and CI)
+# silently runs with neither.
+!models/*/master_matryoshka_weights.pt
 models/**/*.pth
 models/**/*.ckpt
 models/**/*.gguf
 
 # Nested ATS company list repo (has its own git history)
 data/ats_companies/
+
+# Nested upstream JobSpy repo (has its own git history), cloned and
+# fast-forwarded by sync_jobspy.py, and the venv it runs in.
+vendor/JobSpy/
+.venv-jobspy/
+
+# The retired JobSpy fork, kept as its own local repo (see its FORK.md).
+retired/
 
 # Common Crawl harvest, republished weekly to the ats-harvest orphan branch by
 # .github/workflows/ats-harvest.yml and pulled by sync_ats_companies.py. Same

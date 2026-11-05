@@ -1,0 +1,28 @@
+# Text is stored as LF. Every tracked text file already is, so this changes no
+# stored content; it stops a CRLF or mixed file from being committed (Git
+# Bash `sed -i` on a CRLF checkout is the usual way one appears).
+# No eol= here: that would also force LF into working copies, which follow
+# core.autocrlf.
+* text=auto
+
+# Windows-only launchers: cmd.exe and wscript want CRLF on disk.
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.vbs text eol=crlf
+
+# Never touch these.
+*.db binary
+*.sqlite binary
+*.pdf binary
+*.png binary
+*.jpg binary
+*.ico binary
+*.zip binary
+*.gz binary
+*.onnx binary
+*.safetensors binary
+*.bin binary
+*.pt binary
+*.npy binary
+*.npz binary
+*.parquet binary
