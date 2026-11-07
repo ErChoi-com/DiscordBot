@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
-from services import capacity
+from services import capacity, reddit_html
 from services.net_util import parse_proxy_pool, pick_proxy
 from services.priority_scheduler import BACKGROUND, PriorityWorkScheduler
 from services.rss_service import extract_link_from_html, fetch_and_parse_atom
@@ -270,6 +270,31 @@ def _rss_post_id(atom_id: str) -> str:
     return atom_id.split("_", 1)[-1] if "_" in atom_id else atom_id
 
 
+_IMAGE_SUFFIXES = (".jpg", ".jpeg", ".png", ".gif", ".webp")
+
+
+def _classify_post_link(mode: str, post_link: str, permalink: str) -> tuple[str, str] | None:
+    """(media_type, link) for a post known only by its outbound link, or None
+    when the watcher's media mode excludes it. Used by the RSS and HTML layers,
+    which have no media metadata."""
+    is_video = "v.redd.it" in post_link
+    is_image = post_link.lower().split("?")[0].endswith(_IMAGE_SUFFIXES)
+    is_gallery = "/gallery/" in post_link
+    if mode == "link":
+        result = ("link", permalink)
+    elif is_video and mode in ("video", "all"):
+        result = ("video", post_link)
+    elif mode == "video":
+        return None
+    elif is_image or is_gallery:
+        result = ("image", post_link)
+    elif mode == "all":
+        result = ("link", post_link)
+    else:  # image mode
+        return None
+    return result if result[1] else None
+
+
 def _scrape_via_rss(
     sub: str,
     listing: str,
@@ -328,31 +353,10 @@ def _scrape_via_rss(
         permalink = entry["permalink"]
         post_link = extract_link_from_html(entry["content_html"], skip=_RSS_REDDIT_SKIP) or permalink
 
-        # Determine media type and link based on mode
-        is_video  = "v.redd.it" in post_link
-        is_image  = any(post_link.lower().endswith(ext) for ext in (".jpg", ".jpeg", ".png", ".gif", ".webp"))
-        is_gallery = "/gallery/" in post_link
-
-        if mode == "video":
-            if not is_video:
-                continue
-            media_type, link = "video", post_link
-        elif mode == "link":
-            media_type, link = "link", permalink
-        elif mode == "all":
-            if is_video:
-                media_type, link = "video", post_link
-            elif is_image or is_gallery:
-                media_type, link = "image", post_link
-            else:
-                media_type, link = "link", post_link
-        else:  # image mode
-            if not (is_image or is_gallery):
-                continue
-            media_type, link = "image", post_link
-
-        if not link:
+        classified = _classify_post_link(mode, post_link, permalink)
+        if classified is None:
             continue
+        media_type, link = classified
 
         candidate = {
             "id":          post_id,
@@ -405,14 +409,9 @@ def _supplement_rss_galleries(
 
     print(f"[reddit][diag] r/{sub}: {len(needs)} RSS gallery posts need image URL supplementation")
 
-    # Playwright gallery-only fetch — may succeed if Chrome came back since the earlier attempt
-    json_items = _scrape_via_playwright(
-        sub=sub, listing=listing, tf=tf, max_items=max_items * 3,
-        cutoff_unix=cutoff_unix, seen_lookup=None,
-        include_nsfw=True, include_spoiler=True,
-        wanted_flairs=set(), mode=mode,
-        gallery_only=True, seen_url_set=None,
-    )
+    # Per-post JSON through the browser for exactly these posts — may succeed
+    # if Chrome came back since the listing attempt.
+    json_items = _playwright_post_items(list(needs), sub, mode)
 
     if json_items is None:
         try:
@@ -731,25 +730,20 @@ def _scrape_via_playwright(
     include_spoiler: bool,
     wanted_flairs: set[str],
     mode: str,
-    gallery_only: bool = False,
     seen_url_set: set[str] | None = None,
 ) -> list[dict[str, Any]] | None:
     """
-    Fetch via Chrome puppeteered by Playwright using the user's persistent profile.
-    Returns None if the browser isn't ready or the request fails, so the caller
-    can fall through to the next layer.
+    Read the subreddit's old.reddit listing page in the bot's logged-in Chrome
+    (the reddit_session cookie rides on every request). Returns None if the
+    browser isn't ready or the page isn't a listing, so the caller can fall
+    through to the next layer.
 
-    When gallery_only=True, only gallery posts are processed — used to supplement
-    the RSS layer which handles single images but cannot extract gallery image URLs.
+    Reddit 403s the listing .json endpoints since 2026-11-03, but single-post
+    .json still loads, so galleries, Reddit-hosted videos and crossposts get
+    their media from one per-post fetch each.
     """
-    try:
-        from services import browser_service
-    except ImportError:
-        print(f"[reddit][diag] r/{sub}: Playwright layer import failed")
-        return None
-
-    if _playwright_breaker_is_open():
-        print(f"[reddit][diag] r/{sub}: Playwright breaker open, skipping to next layer")
+    browser = _browser_service_or_none(sub)
+    if browser is None:
         return None
     if not _playwright_call_gate.acquire(timeout=_PLAYWRIGHT_GATE_WAIT_SECONDS):
         # Gate saturation is congestion, not brokenness -- don't feed the breaker.
@@ -757,49 +751,138 @@ def _scrape_via_playwright(
         return None
 
     try:
-        if not browser_service.ensure_ready():
+        if not browser.ensure_ready():
             print(f"[reddit][diag] r/{sub}: Playwright ensure_ready returned False")
             _record_playwright_result(False)
             return None
-
-        url = (
-            f"https://www.reddit.com/r/{sub}/{listing}.json"
-            f"?limit={max_items * 3}&t={tf}&raw_json=1&include_over_18=1&over18=yes"
-        )
-        data = browser_service.fetch_json(url)
-        if data is None:
-            print(f"[reddit][diag] r/{sub}: Playwright fetch_json returned None")
-            _record_playwright_result(False)
-            return None
-        if not isinstance(data, dict):
-            print(f"[reddit][diag] r/{sub}: Playwright fetch_json returned {type(data).__name__}, expected dict")
+        page = browser.fetch_html(reddit_html.old_listing_url(sub, listing, tf, max_items * 3))
+        rows = reddit_html.parse_old_listing(page) if page else None
+        if rows is None:
+            why = "fetch_html returned None" if not page else "page had no post listing"
+            print(f"[reddit][diag] r/{sub}: Playwright {why}")
             _record_playwright_result(False)
             return None
         _record_playwright_result(True)
     finally:
         _playwright_call_gate.release()
 
-    children = (data.get("data") or {}).get("children") or []
-    if not children:
-        return []
+    if page and not reddit_html.is_logged_in(page):
+        print(f"[reddit][diag] r/{sub}: old.reddit listing loaded without the reddit_session login")
 
-    if gallery_only:
-        children = [c for c in children if (c.get("data") or {}).get("is_gallery")]
-        if not children:
-            return []
+    out: list[dict[str, Any]] = []
+    for row in rows:
+        if len(out) >= max_items:
+            break
+        if not _listing_row_passes(row, cutoff_unix, seen_lookup, include_nsfw, include_spoiler, wanted_flairs):
+            continue
+        item = _item_from_listing_row(browser, row, sub, mode)
+        if item is None:
+            continue
+        if seen_url_set is not None and any(u in seen_url_set for u in _item_dedup_urls(item)):
+            continue
+        out.append(item)
+    return out
 
-    return _parse_reddit_json_page(
-        children=children,
-        sub=sub,
-        max_items=max_items,
-        cutoff_unix=cutoff_unix,
-        seen_lookup=seen_lookup,
-        include_nsfw=include_nsfw,
-        include_spoiler=include_spoiler,
-        wanted_flairs=wanted_flairs,
-        mode=mode,
-        seen_url_set=seen_url_set,
+
+def _browser_service_or_none(sub: str) -> Any:
+    """browser_service when the Playwright layer may run now, else None."""
+    try:
+        from services import browser_service
+    except ImportError:
+        print(f"[reddit][diag] r/{sub}: Playwright layer import failed")
+        return None
+    if _playwright_breaker_is_open():
+        print(f"[reddit][diag] r/{sub}: Playwright breaker open, skipping to next layer")
+        return None
+    return browser_service
+
+
+def _listing_row_passes(
+    row: dict[str, Any],
+    cutoff_unix: int | None,
+    seen_lookup: set[str] | None,
+    include_nsfw: bool,
+    include_spoiler: bool,
+    wanted_flairs: set[str],
+) -> bool:
+    """The watcher's post filters, applied to one parsed listing row."""
+    if seen_lookup is not None and row["id"] in seen_lookup:
+        return False
+    if cutoff_unix is not None and (row["created_utc"] is None or row["created_utc"] < cutoff_unix):
+        return False
+    if row["stickied"] or row["promoted"]:
+        return False
+    if (row["nsfw"] and not include_nsfw) or (row["spoiler"] and not include_spoiler):
+        return False
+    return not wanted_flairs or row["flair"].lower() in wanted_flairs
+
+
+def _item_from_listing_row(browser: Any, row: dict[str, Any], sub: str, mode: str) -> dict[str, Any] | None:
+    """Build the watcher item for a listing row; posts whose media the listing
+    can't show (galleries, Reddit-hosted video, crossposts) are filled in from
+    their own .json, and keep the listing's link if that fetch fails."""
+    url = row["url"]
+    is_crosspost = "/comments/" in url and url.rstrip("/") != row["permalink"].rstrip("/")
+    # Link mode posts the permalink, so only a gallery's image list is worth a fetch.
+    needs_detail = (
+        row["is_gallery"]
+        or ("v.redd.it" in url and mode in ("video", "all"))
+        or (is_crosspost and mode != "link")
     )
+    classified = _classify_post_link(mode, url, row["permalink"])
+    if classified is None and not needs_detail:
+        return None
+    detailed = _post_json_items(browser, [row["id"]], sub, mode) if needs_detail else []
+    if detailed:
+        media_type, link, gallery = detailed[0]["type"], detailed[0]["link"], detailed[0]["gallery_links"]
+    elif classified is not None:
+        (media_type, link), gallery = classified, []
+    else:
+        return None
+    return {
+        "id": row["id"],
+        "title": row["title"] or "(untitled)",
+        "link": link,
+        "permalink": row["permalink"],
+        "source_url": f"https://www.reddit.com/r/{sub}/",
+        "subreddit": sub,
+        "flair": row["flair"],
+        "nsfw": row["nsfw"],
+        "spoiler": row["spoiler"],
+        "type": media_type,
+        "gallery_links": gallery,
+    }
+
+
+def _post_json_items(browser: Any, post_ids: list[str], sub: str, mode: str) -> list[dict[str, Any]]:
+    """Watcher items for single posts read from /comments/<id>.json, one gate
+    slot per fetch. Posts that fail to load are left out."""
+    children: list[dict[str, Any]] = []
+    for post_id in post_ids:
+        if not _playwright_call_gate.acquire(timeout=_PLAYWRIGHT_GATE_WAIT_SECONDS):
+            print(f"[reddit][diag] r/{sub}: Playwright call gate saturated, skipping post {post_id} detail")
+            break
+        try:
+            payload = browser.fetch_json(f"https://www.reddit.com/comments/{post_id}.json?raw_json=1")
+        finally:
+            _playwright_call_gate.release()
+        try:
+            children.append(payload[0]["data"]["children"][0])  # type: ignore[index]
+        except (TypeError, KeyError, IndexError):
+            print(f"[reddit][diag] r/{sub}: post {post_id} .json did not load")
+    return _parse_reddit_json_page(
+        children=children, sub=sub, max_items=len(children), cutoff_unix=None,
+        seen_lookup=None, include_nsfw=True, include_spoiler=True,
+        wanted_flairs=set(), mode=mode,
+    )
+
+
+def _playwright_post_items(post_ids: list[str], sub: str, mode: str) -> list[dict[str, Any]] | None:
+    """Per-post JSON for the given ids, or None when the browser layer can't run."""
+    browser = _browser_service_or_none(sub)
+    if browser is None or not browser.ensure_ready():
+        return None
+    return _post_json_items(browser, post_ids, sub, mode)
 
 
 def _scrape_once(

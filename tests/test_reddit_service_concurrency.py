@@ -8,6 +8,8 @@ import time
 
 from services import browser_service, reddit_service
 
+_EMPTY_LISTING = '<div id="siteTable" class="sitetable linklisting"></div>'
+
 
 def _call_scrape(sub: str = "testsub"):
     return reddit_service._scrape_via_playwright(
@@ -31,17 +33,17 @@ def test_gate_caps_concurrent_playwright_callers(monkeypatch):
     def fake_ensure_ready() -> bool:
         return True
 
-    def fake_fetch_json(url, timeout_ms=15_000):
+    def fake_fetch_html(url, timeout_ms=20_000):
         with lock:
             inflight["now"] += 1
             inflight["max"] = max(inflight["max"], inflight["now"])
         time.sleep(0.15)
         with lock:
             inflight["now"] -= 1
-        return {"data": {"children": []}}
+        return _EMPTY_LISTING
 
     monkeypatch.setattr(browser_service, "ensure_ready", fake_ensure_ready)
-    monkeypatch.setattr(browser_service, "fetch_json", fake_fetch_json)
+    monkeypatch.setattr(browser_service, "fetch_html", fake_fetch_html)
     reddit_service._playwright_breaker_open_until = 0.0
 
     threads = [threading.Thread(target=_call_scrape, args=(f"sub{i}",)) for i in range(6)]
@@ -75,9 +77,7 @@ def test_gate_saturation_returns_none_without_breaker_penalty(monkeypatch, capsy
 
 def test_successful_scrape_passes_through_gate(monkeypatch):
     monkeypatch.setattr(browser_service, "ensure_ready", lambda: True)
-    monkeypatch.setattr(
-        browser_service, "fetch_json", lambda url, timeout_ms=15_000: {"data": {"children": []}}
-    )
+    monkeypatch.setattr(browser_service, "fetch_html", lambda url, timeout_ms=20_000: _EMPTY_LISTING)
     reddit_service._playwright_breaker_open_until = 0.0
 
     assert _call_scrape() == []
