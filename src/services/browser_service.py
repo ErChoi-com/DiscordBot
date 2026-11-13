@@ -9,6 +9,7 @@ import threading
 import time
 from pathlib import Path
 
+from typing import TYPE_CHECKING
 from services import capacity, platform_support
 
 try:
@@ -17,6 +18,8 @@ try:
 except ImportError:
     _PLAYWRIGHT_AVAILABLE = False
 
+if TYPE_CHECKING:
+    from playwright.sync_api import Playwright
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _DEFAULT_PROFILE = str(_REPO_ROOT / "chrome_profile")
 
@@ -50,7 +53,7 @@ _UA = platform_support.chrome_user_agent()
 # This keeps asyncio state out of the main thread, avoiding conflicts with discord.py's
 # asyncio.run() which requires no running event loop in the main thread.
 _executor: concurrent.futures.ThreadPoolExecutor | None = None
-_pw = None
+_pw: Playwright | None = None
 _context = None
 
 _restart_lock = threading.Lock()
@@ -440,6 +443,8 @@ def _launch_context(path: str):
     # only Chromium is present. _do_start has already resolved a real binary
     # through the platform shim, so point Playwright straight at it.
     return _pw.chromium.launch_persistent_context(
+    if _pw is None:
+        raise RuntimeError("Playwright is not started")  # _do_start starts it first
         user_data_dir=path,
         executable_path=_find_chrome(),
         headless=True,
@@ -824,12 +829,14 @@ def ensure_ready() -> bool:
         if is_ready():
             if time.monotonic() - _last_session_check > _SESSION_CHECK_INTERVAL:
                 try:
-                    _executor.submit(_do_check_session).result(timeout=10)
+                    if _executor is not None:
+                        _executor.submit(_do_check_session).result(timeout=10)
                 except Exception:
                     pass
             if not _session_valid and time.monotonic() - _last_resync_attempt > _RESYNC_INTERVAL:
                 try:
-                    _executor.submit(_do_resync_session).result(timeout=120)
+                    if _executor is not None:
+                        _executor.submit(_do_resync_session).result(timeout=120)
                 except Exception:
                     pass
             return is_ready()

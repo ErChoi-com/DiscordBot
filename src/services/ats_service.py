@@ -18,7 +18,7 @@ from datetime import date, timedelta
 import time
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, as_completed, wait
 from pathlib import Path
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import Any
 import datetime as _dt
 import html
@@ -831,12 +831,12 @@ _COUNTRY_ALIASES: dict[str, str] = {
 
 # ── GeoNames 632k-city lookup (built offline from cities500.txt) ─────────────
 
-def _load_geo_lookup() -> tuple[dict, dict, dict]:
+def _load_geo_lookup() -> tuple[Mapping, dict, Mapping]:
     from services.jba.geo_db import load_geo_lookup_from_db
     return load_geo_lookup_from_db()
 
-_geo_cities: dict = {}
-_geo_admin1_name: dict = {}
+_geo_cities: Mapping = {}
+_geo_admin1_name: Mapping = {}
 _iso_country_codes: set[str] = set()
 _ca_us_subdiv_codes: dict[str, str] = {}
 _geo_loaded = False
@@ -1255,9 +1255,9 @@ def _locality_overlap(job_location: str, search_location: str, search_country: s
         # CA") or on its spelled-out name, whichever way the search wrote it:
         # "ON, Canada" matching only the code dropped every "Toronto, Ontario".
         region_country = _ca_us_subdiv_codes.get(target_region)
-        return bool(region_country) and target_region in _regions_named(
-            job_location, region_country
-        )
+        if not region_country:
+            return False
+        return target_region in _regions_named(job_location, region_country)
 
     # The whole name, not any one of its words: "Long Beach" matching on
     # "beach" admitted Palm Beach Gardens. Folded the way geo.db folds names,
@@ -1541,7 +1541,8 @@ def _enrich_map(fn: Callable[[Any], Any], keys: list[Any], width: int,
         try:
             return fn(key)
         finally:
-            gate.release()
+            if gate is not None:  # only submitted when there is a gate
+                gate.release()
 
     def _top_up() -> None:
         nonlocal held
@@ -1563,7 +1564,11 @@ def _enrich_map(fn: Callable[[Any], Any], keys: list[Any], width: int,
             if gate is not None:
                 # A task that ran gave its slot back in _gated_call; one
                 # cancelled before it started never will.
-                future.add_done_callback(lambda f: f.cancelled() and gate.release())
+                def _release_if_cancelled(f: Any, slot: threading.Semaphore = gate) -> None:
+                    if f.cancelled():
+                        slot.release()
+
+                future.add_done_callback(_release_if_cancelled)
             in_flight[future] = held
             held = _NO_KEY
 
@@ -4329,7 +4334,7 @@ def scrape_ats_platform(
         all_rows.clear()
         kept = _stamp_levels(_drop_already_archived(platform, chunk), levels)
         del chunk
-        if kept:
+        if kept and on_rows is not None:  # _flush runs only for a caller that gave on_rows
             on_rows(kept)
 
     # Tenants whose rows came back unnamed: {company: a posting url}.

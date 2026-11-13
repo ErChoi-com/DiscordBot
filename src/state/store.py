@@ -427,12 +427,12 @@ class RuntimeStore:
                 # Emptied, not dropped, so a watcher's reference stays live.
                 current.clear()
         for channel_id, links in incoming_seen.items():
-            current = self.channel_job_seen.get(channel_id)
-            if current is None:
+            existing = self.channel_job_seen.get(channel_id)
+            if existing is None:
                 self.channel_job_seen[channel_id] = links
-            elif current != links:
-                current.clear()
-                current.update(links)
+            elif existing != links:
+                existing.clear()
+                existing.update(links)
         self.channel_cheatsheet_ids = {
             str(k): int(v)
             for k, v in payload.get("channel_cheatsheet_ids", {}).items()
