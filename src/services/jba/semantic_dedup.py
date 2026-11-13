@@ -145,8 +145,8 @@ def find_semantic_duplicates(
 
     # Group by normalized company
     companies: dict[str, list[int]] = {}
-    for idx, j in enumerate(jobs):
-        comp = str(j.get("company") or "").strip().lower()
+    for idx, job in enumerate(jobs):
+        comp = str(job.get("company") or "").strip().lower()
         if comp:
             companies.setdefault(comp, []).append(idx)
 

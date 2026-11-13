@@ -16,6 +16,7 @@ week is 10 days, so 11 always spans one full week plus the day it rolled.
 from __future__ import annotations
 
 import gzip
+import io
 import json
 import os
 import re
@@ -23,6 +24,7 @@ import shutil
 import sqlite3
 import subprocess
 import tempfile
+from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -106,6 +108,7 @@ def snapshot(db_path: Path, dest: Path) -> dict:
 
 def compress(src: Path, dest_stem: Path) -> Path:
     """zstd where the interpreter has it (3.14's stdlib), gzip otherwise."""
+    opener: Callable[[], io.BufferedIOBase]
     try:
         from compression import zstd
     except ImportError:

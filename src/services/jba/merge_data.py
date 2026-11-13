@@ -19,7 +19,7 @@ import zipfile
 from services import platform_support
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Iterator, Literal
 from urllib.parse import parse_qs, urlparse
 
 _JOBS_DIR = Path(__file__).resolve().parent.parent.parent.parent / "data" / "jba" / "jobs"
@@ -125,7 +125,7 @@ def _migrate_dedup_keys(conn: sqlite3.Connection) -> None:
             conn.execute("ROLLBACK")
             return
 
-        winners: dict[tuple[str, str], tuple[str, int]] = {}
+        winners: dict[tuple[str, str], tuple[tuple[str, int], int]] = {}
         losers: list[int] = []
         updates: list[tuple[str, int]] = []
 
@@ -217,7 +217,7 @@ def _archive_old_weeks(today: str) -> None:
             except Exception:
                 pass
 
-        mode = "a" if zpath.exists() else "w"
+        mode: Literal["a", "w"] = "a" if zpath.exists() else "w"
         try:
             with zipfile.ZipFile(zpath, mode, zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
                 for dk in sorted(dates):

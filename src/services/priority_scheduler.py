@@ -362,14 +362,11 @@ class PriorityWorkScheduler:
             # from everyone else's; the tier totals cannot, so ATS was
             # subtracting its own backlog from its own budget.
             queued_labels = [t.label for t in self._heap if t.label]
-            in_flight = sorted(
-                (
-                    {"label": label, "age_seconds": round(now - started, 1)}
-                    for label, started in self._in_flight.values()
-                ),
-                key=lambda entry: entry["age_seconds"],
-                reverse=True,
-            )
+            # Oldest first: the earliest start is the largest age.
+            in_flight = [
+                {"label": label, "age_seconds": round(now - started, 1)}
+                for label, started in sorted(self._in_flight.values(), key=lambda item: item[1])
+            ]
             result = {
                 "workers": self._max_workers,
                 "reserved_interactive": self._reserved_interactive,

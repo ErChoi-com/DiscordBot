@@ -81,7 +81,7 @@ def scrape_url(
             if nested:
                 href = nested.get("href")
 
-        full_link = urljoin(url, href) if href else url
+        full_link = urljoin(url, href) if isinstance(href, str) and href else url
         title = text or "(no title)"
         key = f"{title}|{full_link}"
         if key in seen:

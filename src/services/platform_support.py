@@ -19,7 +19,7 @@ import signal
 import subprocess
 import time
 from pathlib import Path
-from typing import Callable, Iterator, Mapping
+from typing import IO, Callable, Iterator, Mapping
 
 WINDOWS = "Windows"
 LINUX = "Linux"
@@ -627,7 +627,7 @@ def spawn_detached(
     settle_seconds=0 skips the wait for a caller that genuinely only wants the
     process created.
     """
-    sink = subprocess.DEVNULL
+    sink: int | IO[str] = subprocess.DEVNULL
     handle = None
     if log_path is not None:
         try:
