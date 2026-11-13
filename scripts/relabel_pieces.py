@@ -241,28 +241,28 @@ def audit_and_relabel(rows: list[dict]) -> tuple[list[dict], dict]:
             if exact_head:
                 current_section = exact_head
                 new_label = exact_head
-                reason = "Heading matched rubric"
+                # Heading matched rubric
             elif RE_EEO.search(text):
                 new_label = "BOILERPLATE"
-                reason = "EEO / Legal / Application boilerplate detected"
+                # EEO / Legal / Application boilerplate detected
             elif re.search(r"(?i)\b(?:how to (?:submit|apply)|please submit|in one document please submit|submit your (?:application|resume)|application deadline|closing date)\b", text):
                 new_label = "BOILERPLATE"
-                reason = "Application logistics / submission instruction"
+                # Application logistics / submission instruction
             elif RE_BENEFITS.search(text) and not any(k in text.lower() for k in ["degree", "bachelor", "experience with", "responsible for"]):
                 new_label = "BOILERPLATE"
-                reason = "Benefits / perks list without requirements"
+                # Benefits / perks list without requirements
             elif re.search(r"(?i)^(?:about [A-Z]|headquartered in|proudly headquartered|founded in \d{4}|who we are\b)", text):
                 new_label = "COMPANY_CONTEXT"
-                reason = "Company introduction / background"
+                # Company introduction / background
             elif old_label == "BOILERPLATE" and any(k in text.lower() for k in ["must have", "bachelor", "master's", "years of experience", "proficiency in", "responsible for designing", "responsible for developing"]):
                 new_label = "SKILL_DUTY"
-                reason = "Requirement text rescued from boilerplate"
+                # Requirement text rescued from boilerplate
             elif old_label in LABELS:
                 new_label = old_label
-                reason = "Retained valid label"
+                # Retained valid label
             else:
                 new_label = current_section or "BOILERPLATE"
-                reason = "Fallback to section context"
+                # Fallback to section context
                 
             if new_label != old_label:
                 stats[f"label_change_{old_label}_to_{new_label}"] += 1

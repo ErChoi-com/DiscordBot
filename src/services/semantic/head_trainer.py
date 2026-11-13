@@ -13,9 +13,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-import os
 import random
-import sys
 import time
 from collections import Counter
 from datetime import datetime, timezone
@@ -585,7 +583,6 @@ class SemanticHeadManager:
             val_samples = list(train_samples)
 
         label2id = {c: i for i, c in enumerate(classes)}
-        id2label = {i: c for i, c in enumerate(classes)}
 
         # Load / precompute embeddings
         engine = get_semantic_engine()

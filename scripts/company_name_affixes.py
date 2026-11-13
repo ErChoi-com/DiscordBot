@@ -123,7 +123,6 @@ def _verdict(cut: str, ref: str) -> str:
 def sweep(path: Path, shares: list[float], show: int) -> None:
     data = json.loads(path.read_text(encoding="utf-8"))
     cleaner = CompanyNameCleaner()
-    tidy = CompanyNameCleaner(max_length=10_000, vendor_names=())
     print("tenants:", {p: len(v) for p, v in sorted(data.items())})
     rows = [(p, r["raw"]) for p, v in data.items() for r in v]
     pooled_names = [raw for _p, raw in rows]

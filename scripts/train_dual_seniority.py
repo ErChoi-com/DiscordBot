@@ -29,9 +29,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
-import os
 import random
-import sys
 import time
 from collections import Counter
 from pathlib import Path
@@ -236,7 +234,7 @@ def train_dual_seniority(
     prefix = "classification: " if is_nomic else ""
 
     print("=" * 70)
-    print(f"Dual-Backbone Seniority Classifier Training")
+    print("Dual-Backbone Seniority Classifier Training")
     print(f"Backbone: {backbone_id}")
     print(f"Prefix: '{prefix}'")
     print(f"Matryoshka Target Dimension: {TARGET_EMBED_DIM}")

@@ -3,7 +3,6 @@ from __future__ import annotations
 import asyncio
 import heapq
 import itertools
-import os
 import statistics
 import threading
 import time

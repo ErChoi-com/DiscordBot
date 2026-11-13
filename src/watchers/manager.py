@@ -1615,9 +1615,9 @@ class WatcherManager:
             print(f"[ats-scrape] could not refresh the geo index ({exc})")
 
     async def _run_ats_scrape_loop(self) -> None:
-        ATS_PLATFORMS, BAMBOOHR, scrape_ats_platform = _ATS_PLATFORMS, _BAMBOOHR, _scrape_ats_platform
+        ATS_PLATFORMS, BAMBOOHR = _ATS_PLATFORMS, _BAMBOOHR
         from services.jba.db_release import publish_daily as publish_db_release_daily
-        from services.jba.merge_data import commit_archives_daily, log_jobs
+        from services.jba.merge_data import commit_archives_daily
 
         ATS_SCRAPES_PER_DAY = ats_run_log.KEEP
         ATS_SCRAPE_INTERVAL = 86400 // ATS_SCRAPES_PER_DAY  # 6 hours

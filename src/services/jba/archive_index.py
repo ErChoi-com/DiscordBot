@@ -37,7 +37,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable, Iterator
 
-from services.jba.merge_data import _collides, _dedup_key, _identity, _posted_key
+from services.jba.merge_data import _collides, _identity, _posted_key
 
 _JOBS_DIR = Path(__file__).resolve().parent.parent.parent.parent / "data" / "jba" / "jobs"
 _INDEX_PATH = _JOBS_DIR / "archive_index.db"

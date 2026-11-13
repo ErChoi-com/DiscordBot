@@ -15,7 +15,6 @@ Usage:
 from __future__ import annotations
 
 import argparse
-import csv
 import json
 import sys
 from pathlib import Path
@@ -24,7 +23,7 @@ from typing import Any
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from services.resumes.posting_classifier import load_posting_classifier, retain_resume_relevant_text  # noqa: E402
+from services.resumes.posting_classifier import load_posting_classifier  # noqa: E402
 
 LABELS_PATH = ROOT / ".resume_lab" / "boilerplate" / "pieces.jsonl"
 

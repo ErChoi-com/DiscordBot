@@ -9,8 +9,6 @@ Usage (from rebuilt_app/):
 from __future__ import annotations
 
 import argparse
-import json
-import os
 import sys
 import time
 from pathlib import Path
@@ -145,7 +143,7 @@ def harvest_token(profile_path: Path, force_login: bool = False, timeout_seconds
 
 
 def test_live_query(token: str) -> bool:
-    print(f"\nTesting live query against DeepSeek web API...")
+    print("\nTesting live query against DeepSeek web API...")
     try:
         reply = deepseek_web.generate(token, "Say 'DeepSeek connected!' in 3 words.", timeout_seconds=45.0)
         print("\nLive Response Received:")

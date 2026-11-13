@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import asyncio
 import io
 import json
 import re
@@ -2265,7 +2264,8 @@ class CommandRouter:
             "",
             f"**Would send: {len(fresh)}** of {count_raw} retrieved",
             "",
-            f"Timing — scrape: {scrape_sec:.1f}s | filters+dedup: {total_sec:.1f}s",
+            f"Timing — scrape: {scrape_sec:.1f}s | filters: {filter_sec:.1f}s | "
+            f"dedup: {total_sec - scrape_sec - filter_sec:.1f}s | total: {total_sec:.1f}s",
         ]
 
         if fresh:
@@ -2480,7 +2480,6 @@ class CommandRouter:
     async def handle_job_settings(self, message: discord.Message) -> bool:
 
         try:
-            guild_owner_id = getattr(getattr(message, "guild", None), "owner_id", None)
             cache_root = Path(__file__).resolve().parents[1] / "services" / "resumes" / "resumes_cache"
             profile_key = discord_profile_key(message.author.id, self._author_profile_name(message.author))
             resume_profile_dir = await self._run_interactive(

@@ -1786,7 +1786,6 @@ def load_company_lists(
     search: Any = "",
     format: Any = "compact",
 ) -> dict[str, Any] | str:
-    from services import ats_service
     target_platform = str(platform or "greenhouse").strip().lower()
     lists = _company_lists()
     slugs = lists.get(target_platform, [])

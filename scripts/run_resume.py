@@ -169,7 +169,7 @@ def main() -> None:
         print("[warn] Description is very short — the page may have blocked scraping.")
 
     # ── Step 2: LLM rewrite ──────────────────────────────────────────────────
-    print(f"\n[2/3] Generating tailored resume via LLM...")
+    print("\n[2/3] Generating tailored resume via LLM...")
     job = JobContext(
         title=scraped.title,
         posting_url=url,
@@ -199,7 +199,7 @@ def main() -> None:
     print(f"  LaTeX  -> {OUT_TEX.name}")
 
     # ── Step 3: compile ───────────────────────────────────────────────────────
-    print(f"\n[3/3] Compiling LaTeX to PDF...")
+    print("\n[3/3] Compiling LaTeX to PDF...")
     t2 = time.monotonic()
     compiled = compile_latex_to_pdf(
         rewrite.latex_document,

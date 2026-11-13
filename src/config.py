@@ -176,7 +176,6 @@ def load_config(base_dir: Path | None = None) -> AppConfig:
     # Push .env values into os.environ so service modules can reach them via os.getenv()
     for k, v in env_values.items():
         os.environ.setdefault(k, v)
-    resumes_cache_root = root / "src" / "services" / "resumes" / "resumes_cache"
 
     # Secrets — from .env / OS environment only, never from settings.toml
     discord_token = os.getenv("discordtoken", env_values.get("discordtoken"))

@@ -274,7 +274,6 @@ def cmd_run(args) -> int:
     from services.resumes.configkey import load_gemini_settings
     import services.resumes.listing as listing
     from services.resumes.listing import JobContext, ScrapedJobPosting, generate_resume_rewrite
-    from services.resumes.resume import RESUMES_CACHE_ROOT
 
     # Record the exact render inputs (catalog, LLM selection, JD tools) of each
     # build so `rerender` can replay them through changed render code with no
@@ -986,7 +985,7 @@ def _compile(rec: dict, pdf_path: Path, inputs) -> tuple[int | None, int]:
     """Compile exactly as the .resumebuild handler does, including the
     deterministic page fit. Returns (raw_pages, bullets_shed)."""
     from services.resumes.listing import fit_structured_to_pages
-    from services.resumes.resume import RESUMES_CACHE_ROOT, compile_latex_to_pdf
+    from services.resumes.resume import compile_latex_to_pdf
 
     template = sandbox_profile(rec["profile"]) / "template.tex"
 

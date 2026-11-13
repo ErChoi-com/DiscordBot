@@ -11,10 +11,8 @@ Usage:
     # result => {"remote": False, "coords": [37.7749, -122.4194]}
 """
 
-import json
 import re
 import unicodedata
-from pathlib import Path
 
 
 # ---- Constants ----
