@@ -31,9 +31,12 @@ import threading
 import time
 from collections import deque
 from contextlib import contextmanager
-from typing import Any, Callable, Iterator, Protocol
+from typing import TYPE_CHECKING, Any, Callable, Iterator, Protocol, cast
 
 from .deepseek_pow import PowChallenge, pow_response_header
+
+if TYPE_CHECKING:
+    from curl_cffi.requests import BrowserTypeLiteral
 
 #: What a build reports as the model: the web chat picks its own (model_type
 #: "default"), so there is no model id to name.
@@ -472,7 +475,7 @@ class CurlTransport:
         from curl_cffi import requests as curl_requests
 
         self.base_url = base_url.rstrip("/")
-        self._session = curl_requests.Session(impersonate=impersonate)
+        self._session = curl_requests.Session(impersonate=cast("BrowserTypeLiteral", impersonate))
 
     def post(self, path: str, headers: dict[str, str], body: dict[str, Any], *, timeout: float) -> HttpResponse:
         return self._session.post(
@@ -507,7 +510,7 @@ def _raise_for_envelope(op: str, status: int, raw: bytes) -> dict[str, Any]:
 
 
 def _raise_for_payload(op: str, status: int, payload: dict[str, Any]) -> dict[str, Any]:
-    data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
+    data = _got if isinstance(_got := payload.get("data"), dict) else {}
     code = payload.get("code")
     biz_code = data.get("biz_code")
     msg = str(payload.get("msg") or "")

@@ -428,12 +428,12 @@ def _scrape_indeed_job_posting_with_graphql(
                 if isinstance(job, dict):
                     title = normalize_space(str(job.get("title") or "")) or None
                     company = normalize_space(str(job.get("sourceEmployerName") or "")) or None
-                    job_location = job.get("location") if isinstance(job.get("location"), dict) else None
+                    job_location = _got if isinstance(_got := job.get("location"), dict) else None
                     if isinstance(job_location, dict):
                         city = normalize_space(str(job_location.get("city") or ""))
                         postal = normalize_space(str(job_location.get("postalCode") or ""))
                         location = normalize_space(", ".join(part for part in (city, postal) if part)) or None
-                    job_description = job.get("description") if isinstance(job.get("description"), dict) else None
+                    job_description = _got if isinstance(_got := job.get("description"), dict) else None
                     if isinstance(job_description, dict):
                         text_value = normalize_space(str(job_description.get("text") or ""))
                         html_value = normalize_space(str(job_description.get("html") or ""))
@@ -643,7 +643,7 @@ def _scrape_greenhouse_job_posting_with_api(
 
     title = normalize_space(str(data.get("title") or "")) or "Job Posting"
     company = normalize_space(str(data.get("company_name") or "")) or None
-    location_data = data.get("location") if isinstance(data.get("location"), dict) else None
+    location_data = _got if isinstance(_got := data.get("location"), dict) else None
     location = normalize_space(str(location_data.get("name") or "")) if location_data else None
     location = location or None
 
@@ -714,13 +714,13 @@ def _scrape_lever_job_posting_with_api(
     # company identifier, so humanize that instead (same convention used for
     # other ATS slugs in ats_service.py).
     company_name = normalize_space(company.replace("-", " ").replace("_", " ")).title() or None
-    categories = data.get("categories") if isinstance(data.get("categories"), dict) else {}
+    categories = _got if isinstance(_got := data.get("categories"), dict) else {}
     location = normalize_space(str(categories.get("location") or "")) or None
     team = normalize_space(str(categories.get("team") or categories.get("department") or ""))
 
     detail_html = str(data.get("descriptionPlain") or data.get("description") or "")
     detail_text = normalize_space(BeautifulSoup(detail_html, "html.parser").get_text("\n", strip=True)) if "<" in detail_html else normalize_space(detail_html)
-    lists = data.get("lists") if isinstance(data.get("lists"), list) else []
+    lists = _got if isinstance(_got := data.get("lists"), list) else []
     list_lines: list[str] = []
     if team:
         list_lines.append(f"Team: {team}")
@@ -910,12 +910,12 @@ def _scrape_workday_job_posting_with_api(
 
     if not isinstance(data, dict):
         return None
-    info = data.get("jobPostingInfo") if isinstance(data.get("jobPostingInfo"), dict) else None
+    info = _got if isinstance(_got := data.get("jobPostingInfo"), dict) else None
     if not info:
         return None
 
     title = normalize_space(str(info.get("title") or "")) or "Job Posting"
-    hiring_org = data.get("hiringOrganization") if isinstance(data.get("hiringOrganization"), dict) else {}
+    hiring_org = _got if isinstance(_got := data.get("hiringOrganization"), dict) else {}
     company_name = normalize_space(str(hiring_org.get("name") or "")) or None
     location = normalize_space(str(info.get("location") or "")) or None
 
@@ -1014,7 +1014,7 @@ def _posting_from_ld_json(html_text: str, posting_url: str, site: str) -> Scrape
         return None
 
     title = normalize_space(str(posting.get("title") or "")) or "Job Posting"
-    hiring_org = posting.get("hiringOrganization") if isinstance(posting.get("hiringOrganization"), dict) else {}
+    hiring_org = _got if isinstance(_got := posting.get("hiringOrganization"), dict) else {}
     company = normalize_space(str(hiring_org.get("name") or "")) or None
 
     job_location = posting.get("jobLocation")
@@ -1729,6 +1729,9 @@ def _generate_with_gemini(
             genai_types.HttpOptions(timeout=int(timeout_seconds * 1000)) if timeout_seconds else None
         )
         factory = lambda api_key: genai.Client(api_key=api_key, http_options=http_options)
+    if not settings.api_key:
+        # The provider pass skips a provider with no key, so this is unreachable there.
+        raise RuntimeError("Gemini API key is missing")
     client = factory(settings.api_key)
 
     model = model_override or normalize_gemini_model_name(settings.model)
@@ -1750,7 +1753,7 @@ def _extract_openai_compatible_content(payload: dict[str, Any]) -> str:
     first = choices[0]
     if not isinstance(first, dict):
         return ""
-    message = first.get("message") if isinstance(first.get("message"), dict) else None
+    message = _got if isinstance(_got := first.get("message"), dict) else None
     if not isinstance(message, dict):
         return ""
 
@@ -2745,9 +2748,10 @@ def generate_resume_rewrite(
         # The Discord listing still names the role (and often company and
         # location), which is exactly what the thin-description path below
         # already tailors from and warns about.
-        scraped_job = posting_from_listing_message(job)
-        if scraped_job is None:
+        fallback = posting_from_listing_message(job)
+        if fallback is None:
             return ResumeRewriteResult(status="error", message=f"Failed to scrape posting URL: {exc}")
+        scraped_job = fallback
     else:
         # A JS-shell page "succeeds" with no description; the listing's own
         # preview text is then the better source.

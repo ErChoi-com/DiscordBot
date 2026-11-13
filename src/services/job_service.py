@@ -15,13 +15,16 @@ from contextlib import contextmanager
 from datetime import date, datetime, timedelta, timezone
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any, Callable, cast
 from urllib.parse import parse_qs, urlencode, urlparse, urlunparse
 
 from bs4 import BeautifulSoup
 
 from services import capacity, jobspy_vendor, platform_support, ziprecruiter_page
 from services.net_util import parse_proxy_pool, pick_proxy, retry_backoff_delay
+
+if TYPE_CHECKING:
+    from curl_cffi.requests import BrowserTypeLiteral, ProxySpec
 
 DEFAULT_JOBSPY_EXE = Path(sys.executable)
 # The job boards come from vendor/JobSpy, a clone of upstream python-jobspy that
@@ -757,7 +760,7 @@ def is_job_message_duplicate(dedup_key: str, cross_platform_key: str | None, lis
     if is_message_duplicate(dedup_key, listing_file, days_threshold=DEDUP_JOB_WINDOW_DAYS):
         return True
     return bool(cross_platform_key) and is_message_duplicate(
-        cross_platform_key, listing_file, days_threshold=DEDUP_CROSS_PLATFORM_WINDOW_DAYS
+        cross_platform_key or "", listing_file, days_threshold=DEDUP_CROSS_PLATFORM_WINDOW_DAYS
     )
 
 
@@ -2012,9 +2015,10 @@ def _ziprecruiter_fetch_page(
     last_attempt = len(order) - 1
     for attempt, impersonate in enumerate(order):
         proxy = pick_proxy(proxy_pool, cursor + attempt)
-        proxies = {"http": proxy, "https": proxy} if proxy else None
+        proxies: ProxySpec | None = {"http": proxy, "https": proxy} if proxy else None
         try:
-            session = curl_requests.Session(impersonate=impersonate)
+            # Names come from a configured list; curl_cffi rejects an unknown one at runtime.
+            session = curl_requests.Session(impersonate=cast("BrowserTypeLiteral", impersonate))
             # The homepage hands out the __cf_bm clearance cookie that the
             # search route expects; without it the first search request is
             # noticeably more likely to draw a challenge.

@@ -8,7 +8,7 @@ import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Awaitable, Callable
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, cast
 
 from services import capacity, reddit_html
 from services.net_util import parse_proxy_pool, pick_proxy
@@ -25,6 +25,9 @@ except ImportError:
     _CURL_CFFI_AVAILABLE = False
 
 import requests
+
+if TYPE_CHECKING:
+    from curl_cffi.requests import BrowserTypeLiteral
 
 
 REDDIT_FINGERPRINTS: tuple[str, ...] = (
@@ -158,7 +161,7 @@ def time_filter_cutoff_unix(time_filter: str) -> int | None:
 
 def _candidate_posts(post: dict[str, Any]) -> list[dict[str, Any]]:
     candidates: list[dict[str, Any]] = [post]
-    crossposts = post.get("crosspost_parent_list") if isinstance(post.get("crosspost_parent_list"), list) else []
+    crossposts = _got if isinstance(_got := post.get("crosspost_parent_list"), list) else []
     for entry in crossposts:
         if isinstance(entry, dict):
             candidates.append(entry)
@@ -170,9 +173,9 @@ def _normalize_reddit_url(raw_url: str) -> str:
 
 
 def _extract_gallery_metadata_urls(post: dict[str, Any]) -> list[str]:
-    gallery_data = post.get("gallery_data") if isinstance(post.get("gallery_data"), dict) else {}
-    media_metadata = post.get("media_metadata") if isinstance(post.get("media_metadata"), dict) else {}
-    items = gallery_data.get("items") if isinstance(gallery_data.get("items"), list) else []
+    gallery_data = _got if isinstance(_got := post.get("gallery_data"), dict) else {}
+    media_metadata = _got if isinstance(_got := post.get("media_metadata"), dict) else {}
+    items = _got if isinstance(_got := gallery_data.get("items"), list) else []
     if not items:
         return []
 
@@ -188,11 +191,11 @@ def _extract_gallery_metadata_urls(post: dict[str, Any]) -> list[str]:
             continue
 
         raw_url = ""
-        source = metadata.get("s") if isinstance(metadata.get("s"), dict) else {}
+        source = _got if isinstance(_got := metadata.get("s"), dict) else {}
         if source:
             raw_url = str(source.get("u") or source.get("gif") or source.get("mp4") or "")
         if not raw_url:
-            previews = metadata.get("p") if isinstance(metadata.get("p"), list) else []
+            previews = _got if isinstance(_got := metadata.get("p"), list) else []
             if previews and isinstance(previews[-1], dict):
                 raw_url = str(previews[-1].get("u") or "")
 
@@ -203,13 +206,13 @@ def _extract_gallery_metadata_urls(post: dict[str, Any]) -> list[str]:
 
 
 def _extract_preview_image_urls(post: dict[str, Any]) -> list[str]:
-    preview = post.get("preview") if isinstance(post.get("preview"), dict) else {}
-    images = preview.get("images") if isinstance(preview.get("images"), list) else []
+    preview = _got if isinstance(_got := post.get("preview"), dict) else {}
+    images = _got if isinstance(_got := preview.get("images"), list) else []
     out: list[str] = []
     for image in images:
         if not isinstance(image, dict):
             continue
-        source = image.get("source") if isinstance(image.get("source"), dict) else {}
+        source = _got if isinstance(_got := image.get("source"), dict) else {}
         url = _normalize_reddit_url(str(source.get("url") or ""))
         if url.startswith("http") and url not in out:
             out.append(url)
@@ -241,7 +244,7 @@ def _make_cffi_session(proxy_url: str | None, impersonation: str) -> Any:
             sess.proxies.update({"http": proxy_url, "https": proxy_url})
         return sess
 
-    sess = cffi_requests.Session(impersonate=impersonation)
+    sess = cffi_requests.Session(impersonate=cast("BrowserTypeLiteral", impersonation))
     if proxy_url:
         sess.proxies = {"http": proxy_url, "https": proxy_url}
     return sess
@@ -655,9 +658,9 @@ def _parse_reddit_json_page(
         flair = str(post.get("link_flair_text") or "")
         if wanted_flairs and flair.lower() not in wanted_flairs:
             continue
-        media = primary.get("media") if isinstance(primary.get("media"), dict) else {}
-        secure_media = primary.get("secure_media") if isinstance(primary.get("secure_media"), dict) else {}
-        preview = primary.get("preview") if isinstance(primary.get("preview"), dict) else {}
+        media = _got if isinstance(_got := primary.get("media"), dict) else {}
+        secure_media = _got if isinstance(_got := primary.get("secure_media"), dict) else {}
+        preview = _got if isinstance(_got := primary.get("preview"), dict) else {}
         image_url = ""
         gallery_urls = extract_gallery_image_urls(post)
         video_url = str(
