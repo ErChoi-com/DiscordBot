@@ -2273,6 +2273,34 @@ def get_perf_report(hours: Any = 24, format: Any = "compact") -> dict[str, Any] 
 
 
 @mcp.tool(
+    name="get_memory_trend",
+    description="The bot process's memory across its current run, from the watchdog's sample every 5 min: private/RSS MB, the post-warm-up growth rate and fit, Python block, task and thread counts, and flags where growth looks steady. A surface signal for a closer look, not a leak verdict; Chrome's own processes are not included.",
+    annotations=READ_ONLY,
+)
+@_compact_by_default
+def get_memory_trend(hours: Any = 720, format: Any = "compact") -> dict[str, Any] | str:
+    from services import memory_soak
+
+    span = _coerce_float(hours, 720.0, 1.0, 24.0 * 60)
+    now = time.time()
+    rows = [r for r in memory_soak.load() if r["ts"] >= now - span * 3600]
+    if not rows:
+        return {"error": f"no memory samples in the last {span:g}h at {memory_soak.SAMPLE_LOG} "
+                         "(the watchdog writes one every 5 min once the bot runs this code)"}
+    report = memory_soak.trend(rows)
+
+    def _reading(row: dict[str, Any]) -> str:
+        stamp = datetime.fromtimestamp(row["ts"]).strftime("%m-%d %H:%M")
+        return (f"{stamp} private={row.get('private_mb')}MB rss={row.get('rss_mb')}MB "
+                f"blocks={row.get('py_blocks')} tasks={row.get('tasks')} threads={row.get('threads')}")
+
+    report["first"] = _reading(report["first"])
+    report["latest"] = _reading(report["latest"])
+    report["flags"] = report["flags"] or ["none"]
+    return report
+
+
+@mcp.tool(
     name="get_channel_health",
     description="Get diagnostic health metrics for a channel watcher (e.g. #ece-job-goon): last scrape time, postings found, deduplication rate, consecutive error counts.",
     annotations=READ_ONLY,
@@ -3892,6 +3920,7 @@ def _run_selftest() -> int:
         "get_channel_health": {"channel_id": "ece-job-goon", "format": "compact"},
         "get_scheduler_diagnostics": {"format": "compact"},
         "get_perf_report": {"hours": "24"},
+        "get_memory_trend": {"hours": "72"},
         "get_reddit_config": {"channel_id": "1482888064706674779"},
         "update_job_setting": {"channel_id": "1482891850439458857", "key": "radius_miles", "value": "100"},
         "update_reddit_setting": {"channel_id": "1482888064706674779", "key": "limit", "value": "10"},

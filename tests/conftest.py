@@ -106,6 +106,19 @@ def _isolate_archive_index(tmp_path, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _isolate_memory_soak(tmp_path, monkeypatch):
+    """Keep the watchdog's memory samples out of the real logs/memory_soak.jsonl:
+    a test's pid there would read as the latest bot run."""
+    try:
+        from services import memory_soak
+    except ImportError:
+        yield
+        return
+    monkeypatch.setattr(memory_soak, "SAMPLE_LOG", tmp_path / "logs" / "memory_soak.jsonl")
+    yield
+
+
+@pytest.fixture(autouse=True)
 def _isolate_company_names(tmp_path):
     """Keep employer names out of the real data/company_names.json.
 

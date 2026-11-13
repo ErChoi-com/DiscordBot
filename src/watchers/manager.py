@@ -8,6 +8,7 @@ import re
 import subprocess
 import sys
 import threading
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Coroutine, Iterator, Sequence, TypeVar, cast
@@ -20,6 +21,7 @@ from config import AppConfig
 from services import ats_run_log
 from services import capacity
 from services import job_service, reddit_service
+from services import memory_soak
 from services import platform_support
 from services.ats_service import ATS_PLATFORMS as _ATS_PLATFORMS, BAMBOOHR as _BAMBOOHR, scrape_ats_platform as _scrape_ats_platform
 from services.health import WatcherHealthTracker, compact_age
@@ -2004,7 +2006,9 @@ class WatcherManager:
         task died (e.g. an exception escaping a loop's own try/except, such as a
         corrupt settings read outside the guarded block) and restart them. Without
         this, a single unexpected failure would silently kill that watcher until
-        the whole bot process restarts."""
+        the whole bot process restarts. It also appends a memory sample every
+        few minutes, for the run-long trend in memory_soak."""
+        last_memory_sample = 0.0
         while True:
             await asyncio.sleep(interval_seconds)
             try:
@@ -2070,6 +2074,10 @@ class WatcherManager:
                         for label, info in sorted(stats["label_costs"].items())
                     )
                     print(f"[watchdog] scheduler learned costs: {label_summary}")
+                now = time.monotonic()
+                if now - last_memory_sample >= memory_soak.SAMPLE_EVERY_S:
+                    last_memory_sample = now
+                    memory_soak.record(memory_soak.sample())
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
