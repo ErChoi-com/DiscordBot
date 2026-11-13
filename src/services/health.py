@@ -2,8 +2,9 @@ from __future__ import annotations
 
 import re
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypedDict
 
 from services import capacity
 
@@ -38,6 +39,16 @@ def _fmt_uptime(seconds: float) -> str:
     if h > 0:
         return f"{h}h {m}m"
     return f"{m}m {s}s"
+
+
+class CoverageRow(TypedDict):
+    """One platform's share of its fleet reached in the last ATS cycle."""
+
+    platform: str
+    submitted: int
+    completed: int
+    reached_pct: float
+    lifetime_reached_pct: float | None
 
 
 @dataclass
@@ -301,7 +312,7 @@ class WatcherHealthTracker:
         self._ats.roster = tuple(str(p) for p in platforms)
         self._ats.disabled = frozenset(str(p) for p in disabled)
 
-    def ats_fleet_coverage(self) -> list[dict[str, object]]:
+    def ats_fleet_coverage(self) -> list[CoverageRow]:
         """What fraction of each platform's fleet the last cycle actually reached.
 
         The question this answers could not previously be asked from inside the
@@ -313,7 +324,7 @@ class WatcherHealthTracker:
         Platforms with no recorded cycle are omitted rather than reported as 0%,
         which would be indistinguishable from a platform that reached nothing.
         """
-        out: list[dict[str, object]] = []
+        out: list[CoverageRow] = []
         for name, ph in self._ats.per_platform.items():
             if ph.last_submitted <= 0:
                 continue
@@ -751,7 +762,7 @@ def build_channel_health_embed(
         main.add_field(name="Work Queue", value=_format_queue_field(scheduler_stats), inline=False)
 
     # ATS embed
-    ats_color = _discord.Color.blurple() if ats.task_alive else _discord.Color.dark_gray()
+    ats_color = _discord.Color.blurple() if ats.task_alive else _discord.Color.dark_grey()
     ats_embed = _discord.Embed(title="ATS Scrape Loop", color=ats_color)
 
     ats_icon = "🟢" if ats.task_alive else "🔴"
@@ -788,7 +799,7 @@ def build_channel_health_embed(
 
 def build_all_health_embed(
     tracker: WatcherHealthTracker,
-    channel_job_tasks: dict[int, object],
+    channel_job_tasks: Mapping[int, object],
     channel_names: dict[int, str],
     active_job_watchers: int,
     active_reddit_watchers: int,

@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from functools import wraps
 from pathlib import Path
-from typing import Any, Awaitable, Callable
+from typing import Any, Awaitable, Callable, cast
 
 import discord
 
@@ -53,6 +53,8 @@ from watchers.manager import WatcherManager
 from services.semantic.thresholds import DEFAULT_SEMANTIC_THRESHOLD
 
 MessageHandler = Callable[[discord.Message], Awaitable[bool]]
+# The same handler before it is bound: a CommandRouter method.
+_RouterMethod = Callable[["CommandRouter", discord.Message], Awaitable[bool]]
 
 
 class _MessageReferenceAdapter:
@@ -83,6 +85,11 @@ class _InteractionMessageAdapter:
     def to_reference(self, fail_if_not_exists: bool = False) -> None:
         _ = fail_if_not_exists
         return None
+
+
+def _with_content(message: discord.Message, content: str) -> discord.Message:
+    """The message with a different `.content`; the wrapper stands in for a discord.Message."""
+    return cast(discord.Message, _ContentOverrideMessage(message, content))
 
 
 class _ContentOverrideMessage:
@@ -524,11 +531,11 @@ def log_panel_send_event(context: str, **fields: Any) -> None:
         pass
 
 
-def command_handler(*prefixes: str, normalize: bool = False) -> Callable[[MessageHandler], MessageHandler]:
+def command_handler(*prefixes: str, normalize: bool = False) -> Callable[[_RouterMethod], _RouterMethod]:
     expanded_prefixes = _expand_command_aliases(prefixes)
     match_prefixes = tuple(prefix.lower() for prefix in expanded_prefixes) if normalize else expanded_prefixes
 
-    def decorator(func: MessageHandler) -> MessageHandler:
+    def decorator(func: _RouterMethod) -> _RouterMethod:
         @wraps(func)
         async def wrapper(self: CommandRouter, message: discord.Message) -> bool:
             raw_content = message.content
@@ -631,6 +638,8 @@ class CommandRouter:
             return
         if not hasattr(channel, "send"):
             return
+        # Anything with send() is a text-like channel; the union get_channel returns cannot say so.
+        sender = cast(discord.abc.Messageable, channel)
 
         expected_title, expected_description = CHEATSHEET_METADATA.get(sheet_kind, CHEATSHEET_METADATA[CHEATSHEET_KIND_GENERAL])
         new_embed = build_commands_cheatsheet_embed(sheet_kind=sheet_kind)
@@ -662,7 +671,7 @@ class CommandRouter:
         stored_id = self.store.get_cheatsheet_message_id(channel_id, sheet_kind)
         if stored_id is not None:
             try:
-                existing = await channel.fetch_message(stored_id)
+                existing = await sender.fetch_message(stored_id)
                 if _is_bot_cheatsheet(existing):
                     try:
                         await existing.edit(embed=new_embed)
@@ -704,7 +713,7 @@ class CommandRouter:
                 print(f"Could not read history in channel {channel_id}: {exc}")
 
         try:
-            sent_message = await channel.send(embed=new_embed)
+            sent_message = await sender.send(embed=new_embed)
             self.store.set_cheatsheet_message_id(channel_id, sheet_kind, sent_message.id)
             if can_pin:
                 try:
@@ -1312,7 +1321,7 @@ class CommandRouter:
         # non-empty: ".resumebuild ()" strips to nothing but must still be
         # re-wrapped, or the bare "()" is read as a target username.
         if stripped_content != raw_content:
-            message = _ContentOverrideMessage(message, stripped_content)
+            message = _with_content(message, stripped_content)
 
         request = await self._prepare_resume_request(message, CMD_RESUME, PRIMARY_RESUME_SLASH_COMMAND)
         if request is None:
@@ -1568,7 +1577,7 @@ class CommandRouter:
         stripped_content, user_directive = _extract_llm_directive(raw_content)
         stripped_content, _aggressive, _strong = _extract_aggressiveness_flags(stripped_content)
         if stripped_content != raw_content:
-            message = _ContentOverrideMessage(message, stripped_content)
+            message = _with_content(message, stripped_content)
 
         request = await self._prepare_resume_request(message, CMD_RESUME_COVER, "/resumecoverbuild")
         if request is None:
@@ -1655,7 +1664,7 @@ class CommandRouter:
         # across the resume family and `(...)` is never read as a username.
         check_content, _directive = _extract_llm_directive(str(getattr(message, "content", "")))
         if check_content != str(getattr(message, "content", "")):
-            message = _ContentOverrideMessage(message, check_content)
+            message = _with_content(message, check_content)
 
         guild_owner_id = getattr(getattr(message, "guild", None), "owner_id", None)
         if guild_owner_id is None:
@@ -1671,7 +1680,7 @@ class CommandRouter:
                 CMD_RESUME_CHECK,
                 cache_root,
             )
-            if owner_override_error is not None:
+            if owner_override_error is not None or owner_profile_key_override is None:
                 await message.channel.send(target_error)
                 return True
             profile_key = owner_profile_key_override
@@ -1797,7 +1806,7 @@ class CommandRouter:
                 message, profile_token, RESUMES_CACHE_ROOT
             )
             resolved, resolve_error = self._resolve_owner_profile_key_from_payload(
-                _ContentOverrideMessage(message, f"{CMD_BEST_JOBS} {profile_token}"),
+                _with_content(message, f"{CMD_BEST_JOBS} {profile_token}"),
                 CMD_BEST_JOBS,
                 RESUMES_CACHE_ROOT,
             )
@@ -2304,7 +2313,7 @@ class CommandRouter:
                 resolved_reference=resolved_reference,
             )
             for handler in self.handlers:
-                if await handler(adapted_message):
+                if await handler(cast(discord.Message, adapted_message)):
                     return True
 
             await interaction.followup.send("Command was not recognized by the router.", ephemeral=True)

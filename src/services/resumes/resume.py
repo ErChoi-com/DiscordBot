@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Callable
 
 from services import capacity, platform_support
-from services.resumes.ats_check import TYPE3_UNREADABLE_RATIO, audit_pdf_ats
+from services.resumes.ats_check import TYPE3_UNREADABLE_RATIO, AtsAudit, audit_pdf_ats
 
 LATEX_WRAPPER_PACKAGE = "pdflatex"
 RESUMES_CACHE_ROOT = Path(__file__).resolve().parent / "resumes_cache"
@@ -336,13 +336,13 @@ def _sanitize_profile_key_component(value: str | None) -> str:
 	return sanitized[:MAX_PROFILE_NAME_PART_LEN]
 
 
-def discord_profile_key(user_id: int | str, username: str | None) -> str:
+def discord_profile_key(user_id: int | str | None, username: str | None) -> str:
 	name_part = _sanitize_profile_key_component(username).lower()
 	return name_part
 
 
 def resolve_discord_profile_key(
-	user_id: int | str,
+	user_id: int | str | None,
 	username: str | None,
 	cache_root: Path = RESUMES_CACHE_ROOT,
 ) -> str:
@@ -1863,11 +1863,11 @@ def _ensure_type1_fallback_font(latex_document: str) -> tuple[str, list[str]]:
 	keeps the document looking essentially unchanged while making the text
 	real, selectable characters.
 	"""
-	if not FONTENC_T1_PATTERN.search(latex_document) or LMODERN_PATTERN.search(latex_document):
+	match = FONTENC_T1_PATTERN.search(latex_document)
+	if match is None or LMODERN_PATTERN.search(latex_document):
 		return latex_document, []
 
 	insertion = "\\usepackage{lmodern}\n"
-	match = FONTENC_T1_PATTERN.search(latex_document)
 	line_start = latex_document.rfind("\n", 0, match.start()) + 1
 	updated = latex_document[:line_start] + insertion + latex_document[line_start:]
 	if updated == latex_document:
@@ -1953,7 +1953,7 @@ def _apply_targeted_latex_auto_fix(
 
 	if failure_kind == "list-structure":
 		updated = latex_document
-		repairs: list[str] = []
+		repairs = []
 		next_text = _normalize_unclosed_resume_lists(updated)
 		if next_text != updated:
 			repairs.append("closed unbalanced resume list blocks")
@@ -2208,7 +2208,7 @@ def compile_latex_to_pdf(
 			# A compile can succeed and still be unreadable (see the salvage
 			# block in the success branch).  At most one salvage per engine.
 			bitmap_salvage_done = False
-			unreadable_fallback: tuple[bytes, int | None, object, list[str]] | None = None
+			unreadable_fallback: tuple[bytes, int | None, AtsAudit, list[str]] | None = None
 			while True:
 				if time.monotonic() >= deadline:
 					last_excerpt = "Compilation budget exhausted before trying remaining engines."

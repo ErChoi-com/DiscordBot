@@ -40,7 +40,7 @@ class _Bot(commands.Bot):
         await super().login(token)
 
 
-def create_client() -> discord.Client:
+def create_client() -> commands.Bot:
     intents = discord.Intents.default()
     intents.message_content = True
     return _Bot(command_prefix=commands.when_mentioned_or("."), intents=intents)
@@ -169,7 +169,7 @@ def release_runtime_lock(lock_path: Path) -> None:
 
 
 def bind_client_events(
-    client: discord.Client,
+    client: commands.Bot,
     watcher_manager: WatcherManager,
     router: CommandRouter,
     sync_guild_id: int | None = None,
