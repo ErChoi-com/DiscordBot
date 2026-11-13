@@ -10,7 +10,7 @@ import sys
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Awaitable, Callable, Iterator, TypeVar
+from typing import Any, Awaitable, Callable, Coroutine, Iterator, Sequence, TypeVar, cast
 
 _T = TypeVar("_T")
 
@@ -402,7 +402,7 @@ class WatcherManager:
         self.channel_job_tasks: dict[int, asyncio.Task[Any]] = {}
         self.channel_reddit_tasks: dict[int, asyncio.Task[Any]] = {}
         self.channel_active_process: dict[int, str] = {}
-        self.channel_recent_messages: dict[int, str] = {}
+        self.channel_recent_messages: dict[tuple[int, str], str] = {}
         self.channel_listing_files: dict[tuple[int, str], Path] = {}
         self.channel_send_locks: dict[tuple[int, str], asyncio.Lock] = {}
         self.cheatsheet_ensurer: Callable[[int, str], Awaitable[None]] | None = None
@@ -672,8 +672,9 @@ class WatcherManager:
         cross-platform window (45 days, same as the job window) on top of that.
         """
         channel = self.client.get_channel(channel_id)
-        if channel is None:
+        if channel is None or not hasattr(channel, "send"):  # a forum or category takes no messages
             return False
+        sender = cast(discord.abc.Messageable, channel)
 
         text = content[:1900]
         key = (dedup_key or text)[:1900]
@@ -686,7 +687,7 @@ class WatcherManager:
                 if cross_key and await self._is_cross_platform_duplicate(channel_id, cross_key):
                     return False
 
-            await channel.send(text)
+            await sender.send(text)
             await self._record_dedup_after_send(channel_id, watcher_type, key)
             if cross_key:
                 await self._record_dedup_after_send(channel_id, watcher_type, cross_key)
@@ -695,8 +696,9 @@ class WatcherManager:
 
     async def send_reddit_gallery_message(self, channel_id: int, item: dict[str, Any]) -> bool:
         channel = self.client.get_channel(channel_id)
-        if channel is None:
+        if channel is None or not hasattr(channel, "send"):  # a forum or category takes no messages
             return False
+        sender = cast(discord.abc.Messageable, channel)
 
         title = str(item.get("title") or "(untitled)")
         permalink = str(item.get("permalink") or item.get("link") or "")
@@ -731,7 +733,7 @@ class WatcherManager:
                 embeds.append(embed)
 
             text = f"{title}\n{permalink}".strip()
-            await channel.send(content=(text or None), embeds=embeds)
+            await sender.send(content=(text or None), embeds=embeds)
             await self._record_dedup_after_send(channel_id, "reddit", dedupe_key)
             self.remember_message(channel_id, dedupe_key, watcher_type="reddit")
             return True
@@ -878,7 +880,7 @@ class WatcherManager:
         task_map: dict[int, asyncio.Task[Any]],
         channel_id: int,
         process_name: str,
-        coroutine: Awaitable[Any],
+        coroutine: Coroutine[Any, Any, Any],
     ) -> asyncio.Task[Any]:
         task = asyncio.create_task(coroutine)
         task_map[channel_id] = task
@@ -1847,7 +1849,7 @@ class WatcherManager:
         margin = getattr(
             self.config, "ats_platform_drain_margin_seconds", ATS_PLATFORM_DRAIN_MARGIN_S
         )
-        return max(60, effective - int(margin))
+        return max(60, int(effective) - int(margin))
 
     def _scrape_one_platform(self, platform: str) -> int:
         """Scrape one platform, write its postings, and return how many it scraped.
@@ -1951,7 +1953,7 @@ class WatcherManager:
 
     async def _gather_ats_platforms(
         self,
-        platforms: list[str],
+        platforms: Sequence[str],
         scrape_one: Callable[[str], Awaitable[_T]],
     ) -> list[_T]:
         """Run every platform, with worker slots dynamically recalculated from scheduler demand.

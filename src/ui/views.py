@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import io
 import traceback
 from datetime import datetime, timezone
@@ -539,7 +540,7 @@ class JobTextModal(discord.ui.Modal, title="Edit Job Watcher"):
             log_interaction_failure("job_text_modal.persist_or_refresh", exc)
             await interaction.followup.send("Interaction failed while saving settings.", ephemeral=True)
 
-    async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:
+    async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:  # type: ignore[override]  # discord.ui.Modal's own signature
         await _send_view_error(interaction, error, "job_text_modal.on_error")
 
 
@@ -584,7 +585,7 @@ class JobExclusionTermsModal(discord.ui.Modal, title="Edit Filters"):
             log_interaction_failure("job_exclusion_terms_modal.persist_or_refresh", exc)
             await interaction.followup.send("Interaction failed while saving filters.", ephemeral=True)
 
-    async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:
+    async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:  # type: ignore[override]  # discord.ui.Modal's own signature
         await _send_view_error(interaction, error, "job_exclusion_terms_modal.on_error")
 
 
@@ -677,7 +678,7 @@ class JobAdvancedModal(discord.ui.Modal, title="Advanced Job Settings"):
             log_interaction_failure("job_advanced_modal.persist_or_refresh", exc)
             await interaction.followup.send("Interaction failed while saving advanced settings.", ephemeral=True)
 
-    async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:
+    async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:  # type: ignore[override]  # discord.ui.Modal's own signature
         await _send_view_error(interaction, error, "job_advanced_modal.on_error")
 
 
@@ -726,7 +727,7 @@ class JobLocationModal(discord.ui.Modal, title="Edit Job Location"):
         except Exception as exc:
             await _send_view_error(interaction, exc, "job_location_modal.on_submit", ".job")
 
-    async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:
+    async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:  # type: ignore[override]  # discord.ui.Modal's own signature
         await _send_view_error(interaction, error, "job_location_modal.on_error")
 
 
@@ -827,7 +828,7 @@ class ResumeFileEditModal(discord.ui.Modal):
             ephemeral=True,
         )
 
-    async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:
+    async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:  # type: ignore[override]  # discord.ui.Modal's own signature
         await _send_view_error(interaction, error, self.error_source)
 
 
@@ -877,7 +878,7 @@ class TemplateEditModal(ResumeFileEditModal):
         except OSError as exc:
             return f"Template updated successfully, but preview could not be read: {exc}"
 
-        compile_args = (
+        compile_job = functools.partial(
             compile_latex_to_pdf,
             template_text,
             f"{self.profile_dir.name}-template-preview",
@@ -887,10 +888,10 @@ class TemplateEditModal(ResumeFileEditModal):
         )
         if self.scheduler is not None:
             compile_result = await self.scheduler.run(
-                *compile_args, tier=INTERACTIVE, label=scheduler_labels.RESUME_TEMPLATE_PREVIEW_COMPILE
+                compile_job, tier=INTERACTIVE, label=scheduler_labels.RESUME_TEMPLATE_PREVIEW_COMPILE
             )
         else:
-            compile_result = await asyncio.to_thread(*compile_args)
+            compile_result = await asyncio.to_thread(compile_job)
         if compile_result.status != "ok" or not compile_result.pdf_bytes:
             return (
                 "Template updated successfully, but preview generation failed: "
@@ -1290,7 +1291,8 @@ class RedditSettingsView(discord.ui.View):
             return
         await interaction.response.edit_message(content=format_reddit_settings_summary(self.store, self.channel_id), view=self)
 
+    # Not named stop: that would shadow discord.ui.View.stop(), which ends the view.
     @discord.ui.button(label="Stop watcher", style=discord.ButtonStyle.danger, row=4)
-    async def stop(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+    async def stop_watcher(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         self.manager.stop_reddit_watcher(self.channel_id)
         await interaction.response.edit_message(content=format_reddit_settings_summary(self.store, self.channel_id), view=self)
