@@ -1541,8 +1541,7 @@ def _enrich_map(fn: Callable[[Any], Any], keys: list[Any], width: int,
         try:
             return fn(key)
         finally:
-            if gate is not None:  # only submitted when there is a gate
-                gate.release()
+            gate.release()  # type: ignore[union-attr]  # _gated_call is submitted only with a gate
 
     def _top_up() -> None:
         nonlocal held
@@ -1564,11 +1563,7 @@ def _enrich_map(fn: Callable[[Any], Any], keys: list[Any], width: int,
             if gate is not None:
                 # A task that ran gave its slot back in _gated_call; one
                 # cancelled before it started never will.
-                def _release_if_cancelled(f: Any, slot: threading.Semaphore = gate) -> None:
-                    if f.cancelled():
-                        slot.release()
-
-                future.add_done_callback(_release_if_cancelled)
+                future.add_done_callback(lambda f: f.cancelled() and gate.release())  # type: ignore[func-returns-value]
             in_flight[future] = held
             held = _NO_KEY
 
