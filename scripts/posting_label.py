@@ -161,15 +161,16 @@ def choose_jobsdb_postings(per_site: int, seed: int, done: set[str]) -> list[dic
     whitespace to single spaces), because that is what the model will read."""
     import html as _html
     import sqlite3
+    from contextlib import closing
 
-    con = sqlite3.connect(f"file:{ROOT / 'data/jba/jobs/jobs.db'}?mode=ro", uri=True)
     by_site: dict[str, list[dict]] = {}
-    for (blob,) in con.execute("SELECT data FROM jobs"):
-        r = json.loads(blob)
-        raw = r.get("description") or ""
-        if len(raw) < 400:
-            continue
-        by_site.setdefault(r.get("_source_site") or r.get("site") or "?", []).append(r)
+    with closing(sqlite3.connect(f"file:{ROOT / 'data/jba/jobs/jobs.db'}?mode=ro", uri=True)) as con:
+        for (blob,) in con.execute("SELECT data FROM jobs"):
+            r = json.loads(blob)
+            raw = r.get("description") or ""
+            if len(raw) < 400:
+                continue
+            by_site.setdefault(r.get("_source_site") or r.get("site") or "?", []).append(r)
     rng = random.Random(seed)
     chosen = []
     for site, rows in sorted(by_site.items()):

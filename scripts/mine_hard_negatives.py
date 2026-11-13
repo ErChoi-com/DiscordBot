@@ -19,6 +19,7 @@ import json
 import re
 import sqlite3
 import sys
+from contextlib import closing
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -60,10 +61,8 @@ STANDARD_EEO_PHRASES = re.compile(
 
 def load_candidates_from_db(db_path: Path, max_postings: int = 1500) -> list[dict]:
     # Read-only: the live bot holds jobs.db open in WAL mode.
-    conn = sqlite3.connect(f"file:{Path(db_path).as_posix()}?mode=ro", uri=True)
-    cur = conn.cursor()
-    cur.execute("SELECT id, data FROM jobs ORDER BY RANDOM() LIMIT ?", (max_postings,))
-    rows = cur.fetchall()
+    with closing(sqlite3.connect(f"file:{Path(db_path).as_posix()}?mode=ro", uri=True)) as conn:
+        rows = conn.execute("SELECT id, data FROM jobs ORDER BY RANDOM() LIMIT ?", (max_postings,)).fetchall()
     postings = []
     for jid, raw in rows:
         try:

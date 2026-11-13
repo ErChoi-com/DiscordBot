@@ -7,6 +7,7 @@ import shutil
 import sqlite3
 import threading
 import time
+from contextlib import closing
 from pathlib import Path
 
 from typing import TYPE_CHECKING
@@ -368,12 +369,11 @@ def _find_chrome_profile_with_reddit_session() -> Path | None:
             if not cookies_db.exists():
                 continue
             try:
-                conn = sqlite3.connect(f"file:{cookies_db}?mode=ro", uri=True)
-                rows = conn.execute(
-                    "SELECT expires_utc FROM cookies "
-                    "WHERE host_key LIKE '%reddit.com%' AND name = 'reddit_session'"
-                ).fetchall()
-                conn.close()
+                with closing(sqlite3.connect(f"file:{cookies_db}?mode=ro", uri=True)) as conn:
+                    rows = conn.execute(
+                        "SELECT expires_utc FROM cookies "
+                        "WHERE host_key LIKE '%reddit.com%' AND name = 'reddit_session'"
+                    ).fetchall()
                 for (expires_utc,) in rows:
                     expires_unix = (expires_utc / 1_000_000) - _CHROME_EPOCH_OFFSET if expires_utc > 0 else float("inf")
                     if expires_unix > now:
@@ -393,12 +393,11 @@ def _stored_session_expiry_ok(profile_path: str) -> bool:
         if not cookies_db.exists():
             continue
         try:
-            conn = sqlite3.connect(f"file:{cookies_db}?mode=ro", uri=True)
-            rows = conn.execute(
-                "SELECT expires_utc FROM cookies "
-                "WHERE host_key LIKE '%reddit.com%' AND name = 'reddit_session'"
-            ).fetchall()
-            conn.close()
+            with closing(sqlite3.connect(f"file:{cookies_db}?mode=ro", uri=True)) as conn:
+                rows = conn.execute(
+                    "SELECT expires_utc FROM cookies "
+                    "WHERE host_key LIKE '%reddit.com%' AND name = 'reddit_session'"
+                ).fetchall()
         except Exception:
             continue
         for (expires_utc,) in rows:

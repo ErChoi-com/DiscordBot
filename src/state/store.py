@@ -190,7 +190,9 @@ def write_text_atomic(path: Path, text: str) -> None:
             os.replace(tmp, path)
             return
         except PermissionError:
-            time.sleep(0.02 * (attempt + 1))
+            # save() holds the store lock so its merge and this replace are one step;
+            # the retries total under 0.5 s and happen only while a reader has the file open.
+            time.sleep(0.02 * (attempt + 1))  # quality: allow QC002 (see above)
     try:
         path.write_text(text, encoding="utf-8")
     finally:
@@ -227,12 +229,14 @@ class RuntimeStore:
         return self.channel_cheatsheet_ids.get(f"{channel_id}:{sheet_kind}")
 
     def set_cheatsheet_message_id(self, channel_id: int, sheet_kind: str, message_id: int) -> None:
-        self.channel_cheatsheet_ids[f"{channel_id}:{sheet_kind}"] = message_id
-        self.save()
+        with self._lock:
+            self.channel_cheatsheet_ids[f"{channel_id}:{sheet_kind}"] = message_id
+            self.save()
 
     def clear_cheatsheet_message_id(self, channel_id: int, sheet_kind: str) -> None:
-        self.channel_cheatsheet_ids.pop(f"{channel_id}:{sheet_kind}", None)
-        self.save()
+        with self._lock:
+            self.channel_cheatsheet_ids.pop(f"{channel_id}:{sheet_kind}", None)
+            self.save()
 
     def get_quota_policy(self, guild_id: int | None):
         """The guild's QuotaPolicy, defaults when nothing has been set."""
@@ -243,15 +247,17 @@ class RuntimeStore:
         return QuotaPolicy.from_dict(self.guild_quotas.get(int(guild_id), {}))
 
     def set_quota_policy(self, guild_id: int, policy) -> None:
-        self.guild_quotas[int(guild_id)] = policy.to_dict()
-        self.save()
+        with self._lock:
+            self.guild_quotas[int(guild_id)] = policy.to_dict()
+            self.save()
 
     def get_mode(self, channel_id: int) -> str:
         return self.channel_modes.get(channel_id, DEFAULT_MODE)
 
     def set_mode(self, channel_id: int, mode_name: str) -> None:
-        self.channel_modes[channel_id] = mode_name
-        self.save()
+        with self._lock:
+            self.channel_modes[channel_id] = mode_name
+            self.save()
 
     def get_scrape_settings(self, channel_id: int) -> dict[str, Any]:
         merged = dict(SCRAPE_DEFAULTS)
@@ -259,9 +265,10 @@ class RuntimeStore:
         return merged
 
     def update_scrape_setting(self, channel_id: int, key: str, value: Any) -> None:
-        current = self.channel_scrape_settings.setdefault(channel_id, {})
-        current[key] = value
-        self.save()
+        with self._lock:
+            current = self.channel_scrape_settings.setdefault(channel_id, {})
+            current[key] = value
+            self.save()
 
     def get_job_settings(self, channel_id: int) -> dict[str, Any]:
         merged = dict(JOB_DEFAULTS)
@@ -273,15 +280,17 @@ class RuntimeStore:
         return merged
 
     def update_job_setting(self, channel_id: int, key: str, value: Any) -> None:
-        current = self.channel_job_settings.setdefault(channel_id, {})
-        current[key] = value
-        self.save()
+        with self._lock:
+            current = self.channel_job_settings.setdefault(channel_id, {})
+            current[key] = value
+            self.save()
 
     def remove_job_channel(self, channel_id: int) -> None:
         """Remove all persisted job-watcher state for a channel."""
-        self.channel_job_settings.pop(channel_id, None)
-        self.channel_job_seen.pop(channel_id, None)
-        self.save()
+        with self._lock:
+            self.channel_job_settings.pop(channel_id, None)
+            self.channel_job_seen.pop(channel_id, None)
+            self.save()
 
     def get_reddit_settings(self, channel_id: int) -> dict[str, Any]:
         merged = dict(REDDIT_DEFAULTS)
@@ -294,9 +303,10 @@ class RuntimeStore:
         return merged
 
     def update_reddit_setting(self, channel_id: int, key: str, value: Any) -> None:
-        current = self.channel_reddit_settings.setdefault(channel_id, {})
-        current[key] = value
-        self.save()
+        with self._lock:
+            current = self.channel_reddit_settings.setdefault(channel_id, {})
+            current[key] = value
+            self.save()
 
     def _payload(self) -> dict[str, Any]:
         return {

@@ -5,6 +5,7 @@ import json
 import random
 import re
 import sqlite3
+from contextlib import closing
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -63,10 +64,6 @@ CRITICAL DISAMBIGUATION RULES:
 
 
 def mine_titles(target_count: int = 1400) -> list[str]:
-    # Read-only: the live bot holds jobs.db open in WAL mode.
-    conn = sqlite3.connect(f"file:{DB_PATH.as_posix()}?mode=ro", uri=True)
-    cur = conn.cursor()
-
     # Query diverse slices
     slices = [
         "SELECT data FROM jobs WHERE id % 7 = 0 LIMIT 1500",
@@ -75,18 +72,19 @@ def mine_titles(target_count: int = 1400) -> list[str]:
     ]
 
     raw_titles = set()
-    for q in slices:
-        for (payload,) in cur.execute(q):
-            try:
-                data = json.loads(payload)
-                t = str(data.get("title") or "").strip()
-                # Basic cleanup
-                t = re.sub(r"\s+", " ", t)
-                if len(t) >= 4 and len(t) <= 90 and not t.isdigit():
-                    raw_titles.add(t)
-            except Exception:
-                continue
-    conn.close()
+    # Read-only: the live bot holds jobs.db open in WAL mode.
+    with closing(sqlite3.connect(f"file:{DB_PATH.as_posix()}?mode=ro", uri=True)) as conn:
+        for q in slices:
+            for (payload,) in conn.execute(q):
+                try:
+                    data = json.loads(payload)
+                    t = str(data.get("title") or "").strip()
+                    # Basic cleanup
+                    t = re.sub(r"\s+", " ", t)
+                    if len(t) >= 4 and len(t) <= 90 and not t.isdigit():
+                        raw_titles.add(t)
+                except Exception:
+                    continue
 
     # Categorize into priority buckets to guarantee rich distribution
     coop_intern = []
