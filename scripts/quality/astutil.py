@@ -17,6 +17,46 @@ def dotted(node: ast.AST) -> str:
     return ".".join(reversed(parts))
 
 
+def import_aliases(tree: ast.AST) -> dict[str, str]:
+    """Local name -> the dotted name it was imported as ('np' -> 'numpy', 'sleep' -> 'time.sleep')."""
+    out: dict[str, str] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.asname:
+                    out[alias.asname] = alias.name
+                else:
+                    head = alias.name.partition(".")[0]
+                    out.setdefault(head, head)
+        elif isinstance(node, ast.ImportFrom) and node.module and not node.level:
+            for alias in node.names:
+                out[alias.asname or alias.name] = f"{node.module}.{alias.name}"
+    return out
+
+
+def canonical(node: ast.AST, aliases: dict[str, str]) -> str:
+    """The dotted name of a Name/Attribute chain with its first part resolved through the imports."""
+    name = dotted(node)
+    if not name:
+        return ""
+    head, dot, rest = name.partition(".")
+    full = aliases.get(head)
+    return f"{full}{dot}{rest}" if full else name
+
+
+def name_matches(name: str, patterns: tuple[str, ...] | frozenset[str]) -> bool:
+    """'time.sleep' matches 'time.sleep'; '*.execute' matches any 'x.execute' and 'execute'."""
+    if not name:
+        return False
+    for pattern in patterns:
+        if pattern.startswith("*."):
+            if name == pattern[2:] or name.endswith(pattern[1:]):
+                return True
+        elif name == pattern:
+            return True
+    return False
+
+
 def _is_type_checking(test: ast.expr) -> bool:
     return dotted(test).rpartition(".")[2] == "TYPE_CHECKING"
 

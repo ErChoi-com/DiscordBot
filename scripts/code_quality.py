@@ -3,7 +3,7 @@
     python scripts/code_quality.py                 check against the baseline
     python scripts/code_quality.py --report        list every finding, not only regressions
     python scripts/code_quality.py --update        lower the baseline to today's counts
-    python scripts/code_quality.py --with-types    also run mypy (about two minutes cold)
+    python scripts/code_quality.py --no-types      skip mypy (about two minutes with no cache, seconds after)
     python scripts/code_quality.py --list-rules    what each rule checks
 
 The checks live in scripts/quality/; this file is only the entry point.

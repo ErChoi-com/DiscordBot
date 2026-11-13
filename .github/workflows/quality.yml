@@ -5,8 +5,8 @@ name: Code quality
 #
 # Only the pinned checkers are installed, not the bot's requirements: the
 # default families read source and run ruff and vulture, which import nothing
-# from the code. mypy (--with-types) is left to local runs because what it
-# reports depends on which packages are installed.
+# from the code. mypy is skipped (--no-types) and left to local runs, because
+# what it reports depends on which packages are installed.
 on:
   push:
     branches: [main, master]
@@ -37,4 +37,4 @@ jobs:
         run: pip install -r requirements-dev.txt
 
       - name: Check against the baseline
-        run: python scripts/code_quality.py
+        run: python scripts/code_quality.py --no-types

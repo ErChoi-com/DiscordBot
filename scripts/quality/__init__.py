@@ -6,7 +6,8 @@ The package is split by job:
     config      [tool.code_quality] from pyproject.toml
     sources     which files exist, read and parsed once per run
     astutil     small AST helpers the checks share
-    checks/     one module per in-process family (hygiene, layers, design, invariants)
+    checks/     one module per in-process family (hygiene, layers, design, invariants,
+                concurrency, flow); model.py is the per-module lock and call model they share
     external    ruff, vulture and mypy, run as subprocesses
     runner      the family registry and collect()
     ratchet     the baseline: tally, compare, update

@@ -37,6 +37,10 @@ select = [
     # (Not BLE001: catching Exception and logging it is a deliberate policy in
     # the bot's handlers and loops.)
     "S110", "S112",
+    # Leaks: lru_cache/cache on a method keeps every self alive for the life
+    # of the process (B019); open() outside a with leaves the handle to the
+    # garbage collector (SIM115).
+    "B019", "SIM115",
     # Structure (SOLID proxies): complexity, size, argument lists, globals.
     "C901", "PLR0912", "PLR0915", "PLR0913", "PLW0603",
 ]
@@ -130,7 +134,7 @@ tool_format_default = "compact"
 tail_only_names = '(?i)(?<![a-z0-9])logs?(?![a-z0-9])'
 
 [tool.mypy]
-# Run through scripts/code_quality.py --with-types, which keeps the cache
+# Run through scripts/code_quality.py (the "types" family), which keeps the cache
 # outside the repo. Module names are relative to src/, the way the bot imports.
 files = ["src"]
 mypy_path = "src"

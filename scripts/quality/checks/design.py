@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from quality.astutil import dotted
+from quality.checks import growth
 from quality.rules import Finding
 from quality.sources import python_files, under
 
@@ -34,6 +35,11 @@ def run(ctx: RunContext) -> list[Finding]:
     cfg = ctx.cfg
     findings = []
     limit, step = cfg.module_line_soft_limit, max(1, cfg.module_line_step)
+    # QD004 needs every `.X` in the repo's code, not only the run's targets,
+    # or a narrowed run would report what the whole run does not.
+    outside = growth.outside_attributes(
+        tree for rel in python_files(ctx.repo_files or ctx.files, cfg.design_roots)
+        if (tree := ctx.sources.tree(rel)) is not None)
     for rel in python_files(ctx.files, cfg.design_roots):
         text, tree = ctx.sources.text(rel), ctx.sources.tree(rel)
         if text is None or tree is None:
@@ -47,6 +53,9 @@ def run(ctx: RunContext) -> list[Finding]:
         if under(rel, cfg.shared_state_roots):
             for line, name in module_mutable_globals(tree):
                 findings.append(Finding("QD003", rel, line, f"module-level '{name}' is mutated from functions; give the state an owner"))
+            # The same roots: code that lives as long as the bot, where growth adds up.
+            for line, message in growth.findings(tree, outside):
+                findings.append(Finding("QD004", rel, line, message))
     return findings
 
 

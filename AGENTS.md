@@ -74,9 +74,10 @@ npm run selftest
 # 3. Check live scheduler balance
 node scripts/mcp_server.cjs call get_scheduler_diagnostics
 
-# 4. Code-quality ratchet (~7 seconds): no (file, rule) count may rise
+# 4. Code-quality ratchet, mypy included (~12 seconds; mypy's first run with no
+#    cache ~2 min): no (file, rule) count may rise
 npm run quality
-# or: python scripts/code_quality.py   (add --with-types for mypy)
+# or: python scripts/code_quality.py   (--no-types skips mypy)
 ```
 
 The rules and the baseline policy are in `docs/CODING_STANDARDS.md`. Never edit or raise

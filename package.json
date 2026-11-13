@@ -11,8 +11,9 @@
     "test": "pytest tests/test_mcp_server.py",
     "quality": "python scripts/code_quality.py",
     "quality:report": "python scripts/code_quality.py --report",
-    "quality:types": "python scripts/code_quality.py --with-types",
-    "test:quality": "pytest tests/test_quality_checks.py tests/test_quality_ratchet.py tests/test_quality_external.py tests/test_quality_api.py"
+    "quality:types": "python scripts/code_quality.py --only types",
+    "quality:fast": "python scripts/code_quality.py --no-types",
+    "test:quality": "pytest tests/test_quality_checks.py tests/test_quality_ratchet.py tests/test_quality_external.py tests/test_quality_api.py tests/test_quality_concurrency_flow.py"
   },
   "keywords": [
     "mcp",

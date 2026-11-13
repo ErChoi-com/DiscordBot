@@ -20,10 +20,10 @@ Prefer the MCP tool; it is the same engine and never writes anything.
 | The verdict for the files you touched | `check_code_quality(path="src/services/job_service.py")` |
 | The whole repo (about 7 s) | `check_code_quality()` |
 | One rule's findings | `check_code_quality(path="src", rule="QD002", limit=50)` |
-| Types for a folder (25 s warm, 90 s cold) | `check_code_quality(path="src/state", families="types")` |
+| Types only (seconds warm, about 2 min with no cache) | `check_code_quality(families="types")` |
 | What a rule means | `code_structure_report(kind="rules")` |
 
-From a shell: `python scripts/code_quality.py [paths] [--only fam,fam] [--report] [--with-types]`.
+From a shell: `python scripts/code_quality.py [paths] [--only fam,fam] [--report] [--no-types]`.
 Exit 0 clean, 1 a count rose, 2 a checker could not run (a skipped checker is never clean).
 
 ## Read the verdict

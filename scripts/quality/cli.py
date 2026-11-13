@@ -7,7 +7,18 @@ from collections import defaultdict
 from pathlib import Path
 
 from quality.config import Config, load_config
-from quality.ratchet import InScope, compare, load_baseline, scope, tally, updated_counts, write_baseline
+from quality.ratchet import (
+    Carry,
+    Counts,
+    InScope,
+    carried,
+    compare,
+    load_baseline,
+    scope,
+    tally,
+    updated_counts,
+    write_baseline,
+)
 from quality.rules import FAMILIES, RULES, Finding, family_of
 from quality.runner import DEFAULT_FAMILIES, RunResult, collect, normalise_targets
 
@@ -15,7 +26,7 @@ USAGE = """\
     python scripts/code_quality.py                 check against the baseline
     python scripts/code_quality.py --report        list every finding, not only regressions
     python scripts/code_quality.py --update        lower the baseline to today's counts
-    python scripts/code_quality.py --with-types    also run mypy (about two minutes cold)
+    python scripts/code_quality.py --no-types      skip mypy (about two minutes with no cache, seconds after)
     python scripts/code_quality.py src/services    only these paths
     python scripts/code_quality.py --list-rules    what each rule checks
 
@@ -34,13 +45,29 @@ def _print_report(run: RunResult) -> None:
             print(f"  {f.text()}")
 
 
-def _print_check(run: RunResult, baseline: dict, cfg: Config, in_scope: InScope, report: bool) -> int:
+def _effective(baseline: dict | None, run: RunResult, cfg: Config, in_scope: InScope,
+               targets: list[str]) -> tuple[Counts, list[Carry]]:
+    """The baseline counts, with ceilings carried to moved code on a whole-repo run."""
+    counts = (baseline or {}).get("counts", {})
+    return carried(counts, tally(run.findings), in_scope, cfg) if not targets else (counts, [])
+
+
+def _print_moves(moves: list[Carry]) -> None:
+    for path, rule, count, donors in moves:
+        shown = ", ".join(donors[:3]) + (f" and {len(donors) - 3} more" if len(donors) > 3 else "")
+        print(f"MOVED {count} {rule} to {path}, from counts freed in {shown}")
+
+
+def _print_check(run: RunResult, baseline: dict, cfg: Config, in_scope: InScope, report: bool,
+                 targets: list[str]) -> int:
     current = tally(run.findings)
-    regressions, improvements = compare(baseline.get("counts", {}), current, in_scope)
+    counts, moves = _effective(baseline, run, cfg, in_scope, targets)
+    regressions, improvements = compare(counts, current, in_scope)
     timing = ", ".join(f"{fam} {sec:.1f}s" for fam, sec in run.seconds.items())
     print(f"code quality: {sum(f.weight for f in run.findings)} counts in {len(current)} files [{timing}]")
     for family, reason in run.skipped.items():
         print(f"SKIPPED {family}: {reason}")
+    _print_moves(moves)
     for tool, version in run.tools.items():
         recorded = baseline.get("tools", {}).get(tool)
         if recorded and recorded != version:
@@ -64,13 +91,16 @@ def _print_check(run: RunResult, baseline: dict, cfg: Config, in_scope: InScope,
     return 1 if regressions else (2 if run.skipped else 0)
 
 
-def _update(run: RunResult, baseline: dict | None, cfg: Config, in_scope: InScope, allow_increase: bool) -> int:
+def _update(run: RunResult, baseline: dict | None, cfg: Config, in_scope: InScope, allow_increase: bool,
+            targets: list[str]) -> int:
     current = tally(run.findings)
     if baseline is None:
         write_baseline(cfg, current, run.tools)
         print(f"Recorded a first baseline: {sum(f.weight for f in run.findings)} counts -> {cfg.baseline}")
         return 0
-    counts, refused = updated_counts(baseline.get("counts", {}), current, in_scope, cfg, allow_increase)
+    effective, moves = _effective(baseline, run, cfg, in_scope, targets)
+    _print_moves(moves)
+    counts, refused = updated_counts(effective, current, in_scope, cfg, allow_increase)
     if refused:
         print("Not updated. These counts went up:")
         for path, rule, old, new in refused:
@@ -91,7 +121,9 @@ def _parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("paths", nargs="*", help="limit the check to these files or folders")
     parser.add_argument("--only", help=f"comma-separated families: {','.join(FAMILIES)}")
-    parser.add_argument("--with-types", action="store_true", help="also run mypy")
+    parser.add_argument("--no-types", action="store_true", help="skip mypy")
+    # mypy used to be opt-in; the old flag is still accepted and changes nothing.
+    parser.add_argument("--with-types", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--report", action="store_true", help="list every finding")
     parser.add_argument("--update", action="store_true", help="record current counts; refuses increases")
     parser.add_argument("--allow-increase", action="store_true",
@@ -113,28 +145,30 @@ def main(argv: list[str] | None = None, root: Path | None = None) -> int:
 
     cfg = load_config(root) if root else load_config()
     families = [f.strip() for f in args.only.split(",")] if args.only else list(DEFAULT_FAMILIES)
-    if args.with_types and "types" not in families:
-        families.append("types")
+    if args.no_types:
+        families = [f for f in families if f != "types"]
     unknown = sorted(set(families) - set(FAMILIES))
     if unknown:
         parser.error(f"unknown families: {', '.join(unknown)}")
 
     targets = normalise_targets(cfg, args.paths, cwd=root)
     run = collect(cfg, families, targets)
-    in_scope = scope(run.ran, targets)
+    in_scope = scope(run.ran, targets, run.failed)
     baseline = load_baseline(cfg)
 
     if args.format == "json":
-        regressions, improvements = compare((baseline or {}).get("counts", {}), tally(run.findings), in_scope)
+        counts, moves = _effective(baseline, run, cfg, in_scope, targets)
+        regressions, improvements = compare(counts, tally(run.findings), in_scope)
         print(json.dumps({
-            "ran": run.ran, "skipped": run.skipped, "tools": run.tools, "seconds": run.seconds,
+            "ran": run.ran, "skipped": run.skipped, "failed": run.failed, "tools": run.tools,
+            "seconds": run.seconds, "moved": moves,
             "regressions": regressions, "improvements": improvements,
             "findings": [f.__dict__ for f in run.findings],
         }, indent=1))
         return 1 if regressions else (2 if run.skipped else 0)
     if args.update:
-        return _update(run, baseline, cfg, in_scope, args.allow_increase)
+        return _update(run, baseline, cfg, in_scope, args.allow_increase, targets)
     if baseline is None:
         print(f"No baseline at {cfg.baseline}; record one with --update.")
         return 2
-    return _print_check(run, baseline, cfg, in_scope, args.report)
+    return _print_check(run, baseline, cfg, in_scope, args.report, targets)

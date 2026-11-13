@@ -22,10 +22,53 @@ def tally(findings: Iterable[Finding]) -> Counts:
     return {path: dict(sorted(rules.items())) for path, rules in sorted(counts.items())}
 
 
-def scope(families: Iterable[str], targets: Iterable[str]) -> InScope:
-    """Which baseline entries a run can speak for: only rules it ran, only paths it looked at."""
-    fams, tgts = set(families), list(targets)
-    return lambda path, rule: family_of(rule) in fams and (not tgts or under(path, tgts))
+def scope(families: Iterable[str], targets: Iterable[str], failed: dict[str, list[str]] | None = None) -> InScope:
+    """Which baseline entries a run can speak for: only rules it ran, only paths it looked at,
+    and not the files a family's checker crashed on."""
+    fams, tgts, crashed = set(families), list(targets), failed or {}
+
+    def in_scope(path: str, rule: str) -> bool:
+        family = family_of(rule)
+        return family in fams and (not tgts or under(path, tgts)) and path not in crashed.get(family, ())
+
+    return in_scope
+
+
+# (path, rule, count carried, the paths it came from)
+Carry = tuple[str, str, int, tuple[str, ...]]
+
+
+def carried(baseline: Counts, current: Counts, in_scope: InScope, cfg: Config) -> tuple[Counts, list[Carry]]:
+    """The baseline with ceilings moved to new files, for code that moved rather than grew.
+
+    Splitting or renaming a file moves its findings to a path the baseline has
+    never seen, where every count reads as new. Here a path missing from the
+    baseline may take up to what the same rule freed elsewhere in this run
+    (baseline minus current, over the files that dropped), so the total for a
+    rule still cannot rise. Only for a whole-repo run, which sees both ends of
+    the move; never for a zero-tolerance rule, which has no ceiling to move.
+    """
+    freed: dict[str, int] = defaultdict(int)
+    donors: dict[str, list[str]] = defaultdict(list)
+    for path, rules in baseline.items():
+        for rule, old in rules.items():
+            drop = old - current.get(path, {}).get(rule, 0)
+            if drop > 0 and in_scope(path, rule):
+                freed[rule] += drop
+                donors[rule].append(path)
+    effective: dict[str, dict[str, int]] = {p: dict(r) for p, r in baseline.items()}
+    moves: list[Carry] = []
+    for path, rules in sorted(current.items()):
+        if path in baseline:
+            continue
+        for rule, count in sorted(rules.items()):
+            take = min(count, freed.get(rule, 0))
+            if take <= 0 or not in_scope(path, rule) or cfg.is_zero_tolerance(rule):
+                continue
+            freed[rule] -= take
+            effective.setdefault(path, {})[rule] = take
+            moves.append((path, rule, take, tuple(donors[rule])))
+    return effective, moves
 
 
 def compare(baseline: Counts, current: Counts, in_scope: InScope) -> tuple[list[Change], list[Change]]:

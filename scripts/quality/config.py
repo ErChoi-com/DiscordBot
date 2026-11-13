@@ -44,6 +44,54 @@ class Config:
     tool_format_default: str = ""
     tool_format_param: str = "format"
     tail_only_names: str = ""
+    # [tool.mypy] files: what mypy checks, and so what the baseline's QT counts cover.
+    type_roots: tuple[str, ...] = ("src",)
+    # [types] mypy error codes that ask for an annotation rather than report a defect.
+    type_ignore_codes: tuple[str, ...] = ("var-annotated",)
+    # [concurrency] Generic defaults; a project adds its own blocking calls and executors.
+    concurrency_roots: tuple[str, ...] = ()   # () = python_roots less test_roots
+    lock_name_pattern: str = r"(?i)(?:^|[._])(?:\w+_)?(?:r?lock|mutex)$"
+    locked_suffix: str = r"_locked$"
+    blocking_calls: tuple[str, ...] = (
+        "time.sleep", "os.system", "input", "socket.create_connection", "urllib.request.urlopen",
+        "subprocess.run", "subprocess.call", "subprocess.check_call", "subprocess.check_output",
+        "requests.get", "requests.post", "requests.put", "requests.patch", "requests.delete",
+        "requests.head", "requests.request", "httpx.get", "httpx.post", "httpx.request",
+    )
+    async_blocking_calls: tuple[str, ...] = ()
+    executor_factories: tuple[str, ...] = (
+        "concurrent.futures.ThreadPoolExecutor", "concurrent.futures.ProcessPoolExecutor",
+        "multiprocessing.pool.ThreadPool", "multiprocessing.Pool",
+    )
+    # [flow]
+    flow_roots: tuple[str, ...] = ()          # () = python_roots less test_roots
+    # What the person running the program, or a network peer, controls. The
+    # environment is left out: it is the deployer's own configuration in most
+    # programs (EDITOR, PATH); extra_sources = ["os.environ", "os.getenv"] adds it.
+    taint_sources: tuple[str, ...] = (
+        "input", "sys.argv", "sys.stdin",
+        "requests.get", "requests.post", "requests.put", "requests.patch", "requests.delete",
+        "requests.request", "httpx.get", "httpx.post", "httpx.put", "httpx.patch", "httpx.delete",
+        "httpx.request", "*.recv", "*.recvfrom",
+    )
+    taint_sinks: tuple[str, ...] = (
+        "eval", "exec", "os.system", "os.popen", "pickle.loads", "pickle.load", "marshal.loads",
+        "yaml.load", "yaml.unsafe_load", "*.execute", "*.executemany", "*.executescript",
+        "subprocess.run@shell", "subprocess.call@shell", "subprocess.check_call@shell",
+        "subprocess.check_output@shell", "subprocess.Popen@shell",
+    )
+    taint_sanitizers: tuple[str, ...] = (
+        "int", "float", "bool", "len", "shlex.quote", "re.escape", "html.escape", "urllib.parse.quote",
+        "os.path.basename", "json.dumps",
+    )
+    taint_parameters: str = ""
+    resource_factories: tuple[str, ...] = (
+        "sqlite3.connect", "socket.socket", "socket.create_connection", "subprocess.Popen",
+        "concurrent.futures.ThreadPoolExecutor", "concurrent.futures.ProcessPoolExecutor",
+        "multiprocessing.Pool", "tempfile.NamedTemporaryFile", "tempfile.TemporaryFile",
+        "tempfile.SpooledTemporaryFile", "tempfile.TemporaryDirectory", "urllib.request.urlopen",
+        "zipfile.ZipFile", "tarfile.open", "http.client.HTTPConnection", "http.client.HTTPSConnection",
+    )
 
     def layer_rank(self) -> dict[str, int]:
         return {name: rank for rank, names in enumerate(self.layers) for name in names}
@@ -76,11 +124,35 @@ _KEYS = {
     ("invariants", "tool_format_default"): "tool_format_default",
     ("invariants", "tool_format_param"): "tool_format_param",
     ("invariants", "tail_only_names"): "tail_only_names",
+    ("types", "ignore_codes"): "type_ignore_codes",
+    ("concurrency", "roots"): "concurrency_roots",
+    ("concurrency", "lock_name_pattern"): "lock_name_pattern",
+    ("concurrency", "locked_suffix"): "locked_suffix",
+    ("concurrency", "blocking_calls"): "blocking_calls",
+    ("concurrency", "async_blocking_calls"): "async_blocking_calls",
+    ("concurrency", "executor_factories"): "executor_factories",
+    ("flow", "roots"): "flow_roots",
+    ("flow", "sources"): "taint_sources",
+    ("flow", "sinks"): "taint_sinks",
+    ("flow", "sanitizers"): "taint_sanitizers",
+    ("flow", "taint_parameters"): "taint_parameters",
+    ("flow", "resource_factories"): "resource_factories",
+}
+# Lists a project may extend rather than replace: `extra_<key>` adds to the default.
+_EXTENDABLE = {
+    ("concurrency", "extra_blocking_calls"): "blocking_calls",
+    ("concurrency", "extra_async_blocking_calls"): "async_blocking_calls",
+    ("concurrency", "extra_executor_factories"): "executor_factories",
+    ("types", "extra_ignore_codes"): "type_ignore_codes",
+    ("flow", "extra_sources"): "taint_sources",
+    ("flow", "extra_sinks"): "taint_sinks",
+    ("flow", "extra_sanitizers"): "taint_sanitizers",
+    ("flow", "extra_resource_factories"): "resource_factories",
 }
 # Path-like settings lose a trailing slash so "src/" and "src" mean the same.
 _PATH_FIELDS = frozenset({
     "python_roots", "test_roots", "hygiene_exclude", "layer_root", "design_roots", "shared_state_roots",
-    "dead_code_roots", "read_only_exempt_roots",
+    "dead_code_roots", "read_only_exempt_roots", "concurrency_roots", "flow_roots",
 })
 
 
@@ -103,7 +175,14 @@ def load_config(root: Path = ROOT) -> Config:
         section = top if not table else top.get(table, {})
         if key in section:
             values[name] = _coerce(name, section[key], defaults[name])
-    layers = top.get("layers", {}).get("order")
+    for (table, key), name in _EXTENDABLE.items():
+        extra = top.get(table, {}).get(key)
+        if extra:
+            values[name] = tuple(values.get(name, defaults[name])) + tuple(str(v) for v in extra)
+    layers =top.get("layers", {}).get("order")
     if layers is not None:
         values["layers"] = tuple(tuple(str(n) for n in group) for group in layers)
+    mypy_files = data.get("tool", {}).get("mypy", {}).get("files")
+    if mypy_files:
+        values["type_roots"] = tuple(str(f).strip("/") for f in mypy_files)
     return Config(root=root, baseline=root / top.get("baseline", "quality_baseline.json"), **values)

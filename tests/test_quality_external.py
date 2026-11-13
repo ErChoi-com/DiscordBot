@@ -16,7 +16,71 @@ from quality.external import ToolError, run_module
 from quality.runner import collect
 
 needs = {name: pytest.mark.skipif(importlib.util.find_spec(name) is None, reason=f"{name} is not installed")
-         for name in ("ruff", "vulture")}
+         for name in ("ruff", "vulture", "mypy")}
+
+
+@needs["mypy"]
+def test_mypy_checks_only_its_configured_files_whatever_the_run_is_narrowed_to(tmp_path: Path) -> None:
+    # The whole-repo run checks [tool.mypy] files and the baseline counts
+    # only those. A run narrowed to tests/ once handed tests/ to mypy, and
+    # every error there read as a regression against a baseline of nothing.
+    bad = 'def f() -> int:\n    return "x"\n'
+    cfg = make_repo(tmp_path, {"src/app.py": bad, "tests/test_app.py": bad},
+                    config='\n[tool.mypy]\nfiles = ["src"]\n')
+    assert cfg.type_roots == ("src",)
+
+    whole = collect(cfg, ["types"]).findings
+    assert rules_of(whole) == [("QT001", "src/app.py", 2)]
+    assert collect(cfg, ["types"], ["tests"]).findings == []
+    assert rules_of(collect(cfg, ["types"], ["src/app.py"]).findings) == [("QT001", "src/app.py", 2)]
+
+
+_SPREAD = '''\
+import subprocess
+def opts() -> dict[str, object]:
+    return {}
+def run(cmd: list[str], flag: dict[str, int]) -> None:
+    subprocess.run(cmd, check=False, **opts())
+    subprocess.run(cmd, check=flag)
+'''
+
+
+def test_mypy_output_keeps_defects_and_drops_what_is_not_one(tmp_path: Path) -> None:
+    from quality.sources import SourceCache
+    cfg = make_repo(tmp_path, {"src/m.py": _SPREAD})
+    union = 'Item "{0}" of "A | B | C" has no attribute "send"  [union-attr]'
+    out = "\n".join([
+        f"src/m.py:5: error: {union.format('B')}",
+        f"src/m.py:5: error: {union.format('C')}",  # same defect, next union member
+        'src/m.py:5: error: No overload variant of "run" matches argument types "list[str]", "bool", '
+        '"dict[str, object]"  [call-overload]',  # the ** spread of a dict[str, object]
+        'src/m.py:6: error: No overload variant of "run" matches argument types "list[str]", '
+        '"dict[str, int]"  [call-overload]',  # no spread: a real mismatch
+        'src/m.py:3: error: Need type annotation for "x"  [var-annotated]',
+        'src/m.py:2: error: Incompatible return value type (got "int", expected "str")  [return-value]',
+        "src/m.py:2: note: see https://mypy.readthedocs.io",
+    ])
+    kept = [(f.line, f.message) for f in external.mypy_findings(out, cfg, SourceCache(cfg.root))]
+    assert kept == [(5, union.format("B")),
+                    (6, kept[1][1]),
+                    (2, 'Incompatible return value type (got "int", expected "str")  [return-value]')]
+    assert "dict[str, int]" in kept[1][1]
+
+
+def test_the_ignored_mypy_codes_are_a_project_setting(tmp_path: Path) -> None:
+    from quality.sources import SourceCache
+    cfg = make_repo(tmp_path, {"src/m.py": _SPREAD}, config='[types]\nignore_codes = []\n')
+    out = 'src/m.py:3: error: Need type annotation for "x"  [var-annotated]'
+    assert [f.line for f in external.mypy_findings(out, cfg, SourceCache(cfg.root))] == [3]
+    extra = make_repo(tmp_path / "extra", {"src/m.py": _SPREAD}, config='[types]\nextra_ignore_codes = ["misc"]\n')
+    assert extra.type_ignore_codes == ("var-annotated", "misc")
+
+
+def test_type_targets_keep_the_configured_roots_under_a_wider_target() -> None:
+    assert external.type_targets((), ("src",)) == []
+    assert external.type_targets(("src/a.py", "tests"), ("src",)) == ["src/a.py"]
+    assert external.type_targets(("tests",), ("src",)) is None
+    assert external.type_targets(("scripts",), ("src", "scripts/lib")) == ["scripts/lib"]
 
 
 def test_a_missing_tool_is_an_error_not_a_clean_result(tmp_path: Path) -> None:

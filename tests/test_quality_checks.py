@@ -163,6 +163,95 @@ def test_design_sizes_functions_and_shared_state(tmp_path: Path) -> None:
     assert sorted(k for k in by_rule if k[0] == "QD003") == [("QD003", "src/state.py", n) for n in (1, 2, 3)]
 
 
+_GROWTH_SRC = '''\
+import collections
+import functools
+
+
+class Watch:
+    def __init__(self):
+        self._seen = {}                                  # LEAK seen
+        self._evicted = {}
+        self._table = {}
+        self._ring = collections.deque(maxlen=5)
+        self._by_kind = collections.defaultdict(list)    # LEAK by_kind
+        self._handed = []
+        self._reset = []
+        self.public = {}
+        for k in ("a", "b"):
+            self._table[k] = 1
+
+    def note(self, link, kind):
+        self._seen[link] = None
+        self._evicted[link] = None
+        self._ring.append(link)
+        self._by_kind[kind].append(link)
+        self._handed.append(link)
+        self._reset.append(link)
+        self.public[link] = 1
+        return self._table.get(kind)
+
+    def trim(self):
+        self._evicted.pop(next(iter(self._evicted)))
+        keep(self._handed)
+        self._reset = []
+
+    def count(self):
+        return len(self._seen) + sum(len(v) for v in self._by_kind.values())
+
+
+_memo = {}                                               # LEAK memo
+_trimmed = {}
+_quiet = {}  # quality: allow QD004 (bounded: two keys)
+names = []
+
+
+def lookup(key):
+    if key not in _memo:
+        _memo[key] = key.upper()
+    _trimmed[key] = 1
+    if len(_trimmed) > 10:
+        _trimmed.clear()
+    _quiet[key] = 1
+    return _memo[key]
+
+
+def local():
+    names = []
+    names.append(1)
+    return names
+
+
+@functools.cache                                         # LEAK cache
+def parse(text):
+    return text.split()
+
+
+@functools.lru_cache(maxsize=128)
+def bounded(text):
+    return text.split()
+'''
+
+
+def test_growth_reports_containers_that_only_grow_and_nothing_bounded(tmp_path: Path) -> None:
+    cfg = make_repo(tmp_path, {
+        "src/watch.py": _GROWTH_SRC,
+        # Another module trims .public, which the class alone cannot see.
+        "src/user.py": "def clean(w):\n    w.public.clear()\n",
+        "scripts/tool.py": "cache = {}\ndef put(k):\n    cache[k] = 1\n",   # a one-shot script
+    }, config="[design]\nroots = ['src', 'scripts']\nshared_state_roots = ['src']\n")
+    leaks = {i for i, line in enumerate(_GROWTH_SRC.splitlines(), 1) if "# LEAK" in line}
+    found = [f for f in _run(cfg, "design") if f.rule == "QD004"]
+    assert {(f.path, f.line) for f in found} == {("src/watch.py", n) for n in leaks}
+    messages = " | ".join(f.message for f in found)
+    assert "self._seen in Watch only grows (note add to it" in messages
+    assert "module-level '_memo' only grows (lookup" in messages
+    assert "parse has an unbounded cache" in messages
+    # A run narrowed to the one file still sees src/user.py trimming .public.
+    narrowed = collect(cfg, ["design"], ["src/watch.py"]).findings
+    assert {f.line for f in narrowed if f.rule == "QD004"} == leaks
+
+
 def test_cyclomatic_counts_decisions_like_mccabe() -> None:
     import ast
 

@@ -5,6 +5,7 @@ and each one gets its own timeout.
 """
 from __future__ import annotations
 
+import ast
 import json
 import os
 import re
@@ -18,10 +19,13 @@ from quality.rules import Finding
 from quality.sources import ARG_BUDGET, no_window, python_files, under
 
 if TYPE_CHECKING:
+    from quality.config import Config
     from quality.runner import RunContext
+    from quality.sources import SourceCache
 
 _VULTURE_LINE = re.compile(r"^(?P<path>.+?):(?P<line>\d+): (?P<msg>.+?) \((?P<conf>\d+)% confidence")
 _MYPY_LINE = re.compile(r"^(?P<path>.+?):(?P<line>\d+):(?:\d+:)? error: (?P<msg>.*)$")
+_MYPY_CODE = re.compile(r"\[(?P<code>[a-z0-9-]+)\]\s*$")
 
 
 class ToolError(RuntimeError):
@@ -152,19 +156,69 @@ def vulture(ctx: RunContext) -> list[Finding]:
 # mypy: settings in [tool.mypy]
 # ---------------------------------------------------------------------------
 
+def type_targets(targets: tuple[str, ...], type_roots: tuple[str, ...]) -> list[str] | None:
+    """What mypy checks for these run targets: only what [tool.mypy] files covers.
+
+    Handing it tests/ would type-check files the whole-repo run never does,
+    and every count there would read as a regression against a baseline of
+    nothing. [] means no targets, so mypy reads its configured files; None
+    means the targets hold nothing mypy checks.
+    """
+    if not targets:
+        return []
+    picked = [t for t in targets if under(t, type_roots)]
+    picked += [r for r in type_roots if r not in picked and any(under(r, [t]) for t in targets)]
+    return picked or None
+
+
 def mypy(ctx: RunContext) -> list[Finding]:
     cfg = ctx.cfg
+    targets = type_targets(ctx.targets, cfg.type_roots)
+    if targets is None:
+        return []
     # The cache lives outside the repo: the run stays read-only, and a warm run takes seconds.
     cache = Path(tempfile.gettempdir()) / f"code-quality-mypy-{cfg.root.name}"
     proc = run_module("mypy", [
         "--no-error-summary", "--show-error-codes", "--no-pretty", "--no-color-output",
-        "--cache-dir", str(cache), *ctx.targets,
+        "--cache-dir", str(cache), *targets,
     ], cfg.root, ctx.timeout("types", 600))
     if proc.returncode not in (0, 1):
         raise ToolError(f"mypy failed: {(proc.stderr or proc.stdout).strip()[:300]}")
-    findings = []
-    for line in proc.stdout.splitlines():
-        match = _MYPY_LINE.match(line.strip())
-        if match:
-            findings.append(Finding("QT001", rel_to_root(cfg.root, match["path"]), int(match["line"]), match["msg"]))
+    return mypy_findings(proc.stdout, cfg, ctx.sources)
+
+
+def mypy_findings(stdout: str, cfg: Config, sources: SourceCache) -> list[Finding]:
+    """mypy's errors as findings, less the ones that say nothing about the code being wrong.
+
+    - A code in [types] ignore_codes (by default var-annotated: mypy asking for
+      an annotation it could not infer, not a defect).
+    - The same code again on the same line: one defect, which mypy repeats for
+      each member of a union or each parameter a `**` spread could fill.
+    - arg-type or call-overload on a call that spreads a `**dict`: mypy checks
+      the dict's declared value type against every parameter, so a
+      `dict[str, object]` of options fails whatever keys it really holds.
+    """
+    findings: list[Finding] = []
+    seen: set[tuple[str, int, str]] = set()
+    for raw in stdout.splitlines():
+        match = _MYPY_LINE.match(raw.strip())
+        if not match:
+            continue
+        path, line, msg = rel_to_root(cfg.root, match["path"]), int(match["line"]), match["msg"]
+        found = _MYPY_CODE.search(msg)
+        code = found["code"] if found else ""
+        if code in cfg.type_ignore_codes or (path, line, code) in seen:
+            continue
+        if code in ("arg-type", "call-overload") and "dict[" in msg and _spreads_dict(sources.tree(path), line):
+            continue
+        seen.add((path, line, code))
+        findings.append(Finding("QT001", path, line, msg))
     return findings
+
+
+def _spreads_dict(tree: ast.Module | None, line: int) -> bool:
+    """Whether a call starting on this line passes `**something`."""
+    if tree is None:
+        return False
+    return any(isinstance(node, ast.Call) and node.lineno == line and any(k.arg is None for k in node.keywords)
+               for node in ast.walk(tree))
