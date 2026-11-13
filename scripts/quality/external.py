@@ -217,8 +217,17 @@ def mypy_findings(stdout: str, cfg: Config, sources: SourceCache) -> list[Findin
 
 
 def _spreads_dict(tree: ast.Module | None, line: int) -> bool:
-    """Whether a call starting on this line passes `**something`."""
+    """Whether a call passes `**something` that mypy would report on this line.
+
+    mypy puts call-overload on the line the call starts, and arg-type on the
+    line of the `**` argument itself, which in a call over several lines is
+    not the first.
+    """
     if tree is None:
         return False
-    return any(isinstance(node, ast.Call) and node.lineno == line and any(k.arg is None for k in node.keywords)
-               for node in ast.walk(tree))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            spreads = [k for k in node.keywords if k.arg is None]
+            if spreads and (node.lineno == line or any(k.value.lineno == line for k in spreads)):
+                return True
+    return False

@@ -42,6 +42,10 @@ def opts() -> dict[str, object]:
 def run(cmd: list[str], flag: dict[str, int]) -> None:
     subprocess.run(cmd, check=False, **opts())
     subprocess.run(cmd, check=flag)
+    subprocess.run(
+        cmd,
+        **opts(),
+    )
 '''
 
 
@@ -56,6 +60,8 @@ def test_mypy_output_keeps_defects_and_drops_what_is_not_one(tmp_path: Path) -> 
         '"dict[str, object]"  [call-overload]',  # the ** spread of a dict[str, object]
         'src/m.py:6: error: No overload variant of "run" matches argument types "list[str]", '
         '"dict[str, int]"  [call-overload]',  # no spread: a real mismatch
+        'src/m.py:9: error: Argument 2 to "run" has incompatible type "**dict[str, object]"; expected "bool"  '
+        '[arg-type]',  # reported on the spread's own line, not the call's first
         'src/m.py:3: error: Need type annotation for "x"  [var-annotated]',
         'src/m.py:2: error: Incompatible return value type (got "int", expected "str")  [return-value]',
         "src/m.py:2: note: see https://mypy.readthedocs.io",
