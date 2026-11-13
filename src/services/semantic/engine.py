@@ -250,7 +250,7 @@ class SemanticEngine:
         target_dim = _check_dim(dim if dim is not None else self.get_dimension())
         prefix = task_prefix(task_type)
         single = isinstance(texts, str)
-        text_list = [texts] if single else list(texts)
+        text_list: list[str] = [texts] if isinstance(texts, str) else list(texts)
         if not text_list:
             return np.empty((0, target_dim), dtype=np.float32)
         if not capacity.can_afford(MIN_MEMORY_GB):
@@ -437,13 +437,15 @@ class SemanticEngine:
     ) -> list[tuple[str, float]] | tuple[str, float] | None:
         """Softmax over a head at width `dim`; `task_name` defaults to the using_task() one."""
         task_name = task_name or getattr(self._local, "task", self._active_task)
+        if not task_name:
+            return None  # no head named and none active: get_task_weights finds nothing
         target_dim = dim if dim is not None else self.get_dimension()
         weights = self.get_task_weights(task_name, dim=target_dim)
         if weights is None:
             return None
         w_d, b, classes = weights
         single = isinstance(texts, str)
-        text_list = [texts] if single else texts
+        text_list: list[str] = [texts] if isinstance(texts, str) else texts
         if not text_list:
             return None if single else []
         vecs = self.encode(text_list, dim=target_dim, task_type=TASK_CLASSIFICATION, normalize=True)

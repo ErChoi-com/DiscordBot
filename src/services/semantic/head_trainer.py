@@ -20,7 +20,7 @@ import time
 from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Sequence
+from typing import TYPE_CHECKING, Any, Sequence
 
 import numpy as np
 
@@ -54,11 +54,17 @@ def _text_hash(text: str) -> str:
     return hashlib.sha256(text.strip().encode("utf-8")).hexdigest()[:16]
 
 
-_BaseHead = nn.Module if (HAS_TORCH and nn is not None) else object
+if TYPE_CHECKING:
+    _BaseHead = nn.Module
+else:
+    _BaseHead = nn.Module if (HAS_TORCH and nn is not None) else object
 
 
 class MatryoshkaLinearHead(_BaseHead):
     """Linear classifier head jointly sliced across Matryoshka dimensions."""
+
+    weight: Any  # a Parameter, or None where torch is missing
+    bias: Any
 
     def __init__(self, master_dim: int, num_classes: int) -> None:
         if HAS_TORCH and nn is not None:
@@ -174,7 +180,7 @@ class SemanticHeadManager:
                     continue
                 name = d.name
                 meta_file = d / "head_meta.json"
-                meta: dict[str, Any] = {}
+                meta = {}
                 if meta_file.is_file():
                     try:
                         meta = json.loads(meta_file.read_text(encoding="utf-8"))
@@ -651,7 +657,7 @@ class SemanticHeadManager:
                     return (step + 1) / warm_steps
                 return 0.5 * (1 + math.cos(math.pi * (step - warm_steps) / max(1, total_steps - warm_steps)))
 
-            scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, _lr_factor)
+            scheduler: torch.optim.lr_scheduler.LRScheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, _lr_factor)
         else:
             scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(1, epochs))
         protect_ids = torch.tensor([label2id[c] for c in protect_labels if c in label2id], dtype=torch.long)
@@ -660,7 +666,7 @@ class SemanticHeadManager:
 
         # Training loop across all Matryoshka dimensions
         best_val_f1 = -1.0
-        best_results: dict[str, Any] = {}
+        best_results: dict[int, dict[str, Any]] = {}
         # The weights saved are the epoch the metrics describe. Saving the last
         # epoch while reporting the best one shipped a head whose reported F1
         # nobody had measured.
@@ -689,7 +695,7 @@ class SemanticHeadManager:
                         if focal_gamma:
                             pt = torch.softmax(logits_d, dim=-1).gather(1, batch_y.unsqueeze(1)).squeeze(1)
                             ce = (1.0 - pt.clamp(1e-6, 1.0)) ** focal_gamma * ce
-                        if penalise:
+                        if protected is not None:
                             dropped = torch.isin(logits_d.argmax(dim=-1), drop_ids)
                             ce = torch.where(protected & dropped, ce * asym_penalty, ce)
                         ce = ce.mean()
@@ -851,7 +857,7 @@ class SemanticHeadManager:
         """Runs neural prediction using the trained head and returns probabilities."""
         engine = get_semantic_engine()
         single = isinstance(texts, str)
-        text_list = [texts] if single else list(texts)
+        text_list: list[str] = [texts] if isinstance(texts, str) else list(texts)
 
         # Check if head is registered in engine; if not, attempt to load it
         if not engine.has_task_weights(head_name):
