@@ -424,7 +424,7 @@ def _audit_cover_paragraphs(
             if not isinstance(verdict, dict) or not verdict.get("fabricated"):
                 continue
             try:
-                vid = int(verdict.get("id"))
+                vid = int(verdict.get("id", ""))
             except (TypeError, ValueError):
                 continue
             if 0 <= vid < len(paragraphs):

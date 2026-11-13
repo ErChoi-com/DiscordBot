@@ -109,7 +109,7 @@ def load_context_head(path: Path) -> ContextHead:
     thresholds = data.get("thresholds") or {}
     if not {"BOILERPLATE", "COMPANY_CONTEXT"} <= set(thresholds):
         raise ValueError(f"thresholds missing: {thresholds}")
-    members = []
+    members: list[nn.Module] = []
     for state in data.get("states") or []:
         model = make_mlp()
         model.load_state_dict(state)

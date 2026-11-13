@@ -221,7 +221,7 @@ def _nomic_boilerplate_mask(
                 return _mask(head.predict(torch.as_tensor(vecs)))
         if engine.has_task_weights("posting"):
             predictions = engine.predict_task(stripped, "posting", dim=NOMIC_DIM)
-            if predictions and len(predictions) == len(pieces):
+            if isinstance(predictions, list) and predictions and len(predictions) == len(pieces):
                 return _mask(predictions)
         # Resilient anchor-based fallback via Nomic classification embeddings
         anchors = engine._get_bp_anchors_for_dim(NOMIC_DIM)

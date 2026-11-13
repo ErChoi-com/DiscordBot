@@ -150,11 +150,12 @@ def parse_document(document: str) -> ParsedDocument | None:
             probe = cats + 1
             while probe < end and not _ITEM_LINE.match(lines[probe]) and not _CATS_LINE.match(lines[probe]):
                 probe += 1
-            if probe >= end or _CATS_LINE.match(lines[probe]) or probe - 1 <= cats:
+            item = _ITEM_LINE.match(lines[probe]) if probe < end else None
+            if item is None or _CATS_LINE.match(lines[probe]) or probe - 1 <= cats:
                 line = probe  # an entry with no items: nothing a refit moves
                 continue
             opener = probe - 1
-            command = _ITEM_LINE.match(lines[probe]).group(1)
+            command = item.group(1)
             items: list[tuple[int, str]] = []
             braced = lines[probe][2 + len(command):].startswith("{")
             while probe < end:
@@ -965,7 +966,7 @@ def _walk(builder: _Builder, text: str, font: str) -> None:
                         pass  # accent: the accented letter follows
                 else:
                     match = re.match(r"[A-Za-z]+", text[index + 1 :])
-                    name = match.group(0)
+                    name = match.group(0) if match is not None else nxt  # a non-ASCII letter: one char
                     index = _skip_spaces(text, index + 1 + len(name))
                     if name in _FONT_ARG and index < len(text) and text[index] == "{":
                         content, index = _read_group(text, index)
@@ -1131,17 +1132,18 @@ def _break_paragraph(elements: list[Any], m: ConventionMetrics) -> tuple[int, in
         return min(finals, key=lambda v: v[0]) if finals else None
 
     def fewest(threshold: int) -> int | None:
-        most = [None] * len(breaks)
+        most: list[int | None] = [None] * len(breaks)
         most[0] = 0
         for b in range(1, len(breaks)):
             last = b == len(breaks) - 1
             for a in range(b):
-                if most[a] is None:
+                before, now = most[a], most[b]
+                if before is None:
                     continue
                 if line(a, b, last, threshold) is None:
                     continue
-                if most[b] is None or most[a] + 1 < most[b]:
-                    most[b] = most[a] + 1
+                if now is None or before + 1 < now:
+                    most[b] = before + 1
         return most[-1]
 
     chosen = None

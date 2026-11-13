@@ -212,7 +212,7 @@ class JDTerm(str):
 
     # str's own __getnewargs__ hands pickle only the text, which __new__ refuses;
     # resume_trials pickles the render inputs (JD tool list included) per build.
-    def __getnewargs__(self) -> tuple[str, str, float]:
+    def __getnewargs__(self) -> tuple[str, str, float]:  # type: ignore[override]  # str's takes the text alone
         return str(self), self.kind, self.confidence
 
 
@@ -336,8 +336,11 @@ def _posting_terms_uncached(head: TermHead, text: str) -> tuple[PostingTerm, ...
             # under the engine's inference lock, so this does too. Two
             # concurrent builds in the trial harness lost the tagger on 15 of
             # 30 postings without it.
+            model = engine._model
+            if model is None:
+                return None
             with engine._inference_lock:
-                found = tag_pieces(head, engine._model.tokenizer, missing, encoded[1],
+                found = tag_pieces(head, model.tokenizer, missing, encoded[1],
                                    task_prefix(TASK_CLASSIFICATION))
             known.update(zip(missing, found))
             with _MEMO_LOCK:

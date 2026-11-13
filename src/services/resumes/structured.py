@@ -33,6 +33,7 @@ import re
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+from typing import Any
 
 from services.resumes.posting_classifier import (
     SKILL_TERM_MARGIN,
@@ -1838,7 +1839,7 @@ _LOCATION_TAG = re.compile(r"^([A-Z]{2})-([A-Z][a-z][A-Za-z.'-]*)$")
 
 def _is_location_tag(core: str) -> bool:
     match = _LOCATION_TAG.match(core)
-    return bool(match) and match.group(1) in _PROVINCE_STATE_CODES
+    return match is not None and match.group(1) in _PROVINCE_STATE_CODES
 
 
 def names_a_skill(term: str) -> bool:
@@ -4568,7 +4569,7 @@ def apply_domain_fit_verdicts(
         if not isinstance(verdict, dict) or not verdict.get("mismatch"):
             continue
         try:
-            entry_id = id_map.get(int(verdict.get("id")))
+            entry_id = id_map.get(int(verdict.get("id", "")))
         except (TypeError, ValueError):
             entry_id = None
         if entry_id is None or entry_id in gated:
@@ -4798,7 +4799,7 @@ def apply_grounding_verdicts(
         if not isinstance(verdict, dict) or not verdict.get("fabricated"):
             continue
         try:
-            key = id_map.get(int(verdict.get("id")))
+            key = id_map.get(int(verdict.get("id", "")))
         except (TypeError, ValueError):
             key = None
         if key is None:
@@ -5662,7 +5663,7 @@ def _label_takes_category(label_text: str, category: str) -> bool:
 def _is_generic_skill_line(line: str) -> bool:
     """Only a generic line takes uncategorised leftovers."""
     label = re.match(r"^\s*\\textbf\{([^}]*)\}", line)
-    return bool(label) and label.group(1).lower().startswith(("tools", "technolog", "other", "additional"))
+    return label is not None and label.group(1).lower().startswith(("tools", "technolog", "other", "additional"))
 
 
 def _inject_jd_tools_into_skills(
@@ -6918,13 +6919,16 @@ def trim_formulaic_outcome_tails(
     reasons: list[str] = []
     openers = [key for key in ordered_keys if tailored.get(key) and _SCENE_OPENER.match(resolved[key])]
     for key in openers[allowed:]:
-        rest = resolved[key][_SCENE_OPENER.match(resolved[key]).end():].lstrip()
+        opener = _SCENE_OPENER.match(resolved[key])
+        if opener is None:
+            continue
+        rest = resolved[key][opener.end():].lstrip()
         resolved[key] = rest[:1].upper() + rest[1:]
         reasons.append(f"{key[0]}[{key[1]}]: dropped a repeated scene-setting opener")
     hits = [key for key in ordered_keys if tailored.get(key) and _OUTCOME_TAIL.search(resolved[key])]
     for key in hits[allowed:]:
         match = _OUTCOME_TAIL.search(resolved[key])
-        if match.group(1) in NUMBER_PATTERN.findall(grounding.get(key[0], "")):
+        if match is None or match.group(1) in NUMBER_PATTERN.findall(grounding.get(key[0], "")):
             continue
         cut = resolved[key][:match.start()].rstrip() + "."
         if canonicals is not None and key in canonicals and _rewrite_too_thin(cut, canonicals[key]):
@@ -8383,7 +8387,7 @@ def render_structured_resume(
             return sorted(
                 entries,
                 key=lambda e: (
-                    tuple(-v for pair in spans[e.entry_id] for v in pair),
+                    tuple(-v for pair in spans[e.entry_id] or () for v in pair),
                     _entry_sort_key(e),
                 ),
             )
