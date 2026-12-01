@@ -1,0 +1,82 @@
+{
+  "updated": "2026-12-01T22:22:09Z",
+  "sources": [
+    "https://index.commoncrawl.org",
+    "http://web.archive.org/cdx"
+  ],
+  "generator": "scripts/harvest_ats.py",
+  "files": {
+    "applicantpro.json": {
+      "sha256": "d7b28ecc4b92d7c197b429b3630affbf6487d6af9ef5fb1b0787a3ef2a414940",
+      "count": 1677
+    },
+    "ashby.json": {
+      "sha256": "5e0ea11e1f2322c6c8020aebe6aeb4d5210a51512033324c9f7ec059def77d49",
+      "count": 5968
+    },
+    "bamboohr.json": {
+      "sha256": "d83e50cbc66b7ae0eaef05cc23f04bed94ef010d86860778ea606d8de2c8ddb7",
+      "count": 21987
+    },
+    "breezy.json": {
+      "sha256": "199e25b4598dc7c581211497028ce3d54ad84a3fbdd36cbb313bc524a5887f76",
+      "count": 3972
+    },
+    "greenhouse.json": {
+      "sha256": "58a40222538e8a16f32228c34393ed0e426855ea330084a90182da132e877748",
+      "count": 14235
+    },
+    "icims.json": {
+      "sha256": "680383bc147d9b80e9a36263c30253aeb0c797749b369dbe9926a3ab677d8533",
+      "count": 8952
+    },
+    "jazzhr.json": {
+      "sha256": "f4eb08628c817d8788c035908dffdef3836497d9c0289d682662e9953d92dc66",
+      "count": 2703
+    },
+    "jobvite.json": {
+      "sha256": "e75ed288e950d96f4ff27fb1161b7201601557314d5bde6ce1000951429dfe6c",
+      "count": 1128
+    },
+    "lever.json": {
+      "sha256": "7fb1516832d850b982f5b6496591c351689f15f29cb9fb2d173d1cefe6fcd06b",
+      "count": 7825
+    },
+    "oracle.json": {
+      "sha256": "05199d9c6623cf4c04f5949a556f24cbb12b9b723d724211de5d626e8cbd93c0",
+      "count": 2797
+    },
+    "paylocity.json": {
+      "sha256": "4f90cf8dfcabee87dd33ad74e37100b54584ae015169158da5fc8e8f8ecbda58",
+      "count": 17001
+    },
+    "personio.json": {
+      "sha256": "a44d47c5a5ec41254b31ff27aa4bf165a6b44ba2c5f3d0541432a049d00c59f3",
+      "count": 3337
+    },
+    "recruitee.json": {
+      "sha256": "47c515d9ba64cb8fdb54647318e51a5c7c685f7d646a1ff78f39f2d6b3d9ddfd",
+      "count": 2977
+    },
+    "rippling.json": {
+      "sha256": "5bebbfdcdbafa9cf51724d7b29d20b6ac8703e6761ec9e0b28f0c403f3eb03e8",
+      "count": 2206
+    },
+    "smartrecruiters.json": {
+      "sha256": "2f8aac55741e3ec6a14b69364b42a02703f6d8342933e3a5978573ac107bf3ac",
+      "count": 1503
+    },
+    "teamtailor.json": {
+      "sha256": "bd6f531807310d6d9707d70152f326637cf6e893e7d4ceefe3998c7628a7cae9",
+      "count": 2966
+    },
+    "workable.json": {
+      "sha256": "279112926875b9095defc0901fd65942545f7a58be5356d0110119fca1cdb332",
+      "count": 8039
+    },
+    "workday.json": {
+      "sha256": "64e6e81819bc4db2e7c380c6e7ca5f641061275081285c4b314fd50501d02365",
+      "count": 9628
+    }
+  }
+}
