@@ -171,8 +171,10 @@ data/geonames_raw/
 
 # Large archives / dataset dumps
 *.zip
-# Job archive zips are ignored by default. The bot force-adds them using
-# `git add -f` (merge_data.commit_archives), gated on JBA_ARCHIVE_GIT_COMMIT.
+# Job archive zips (data/jba/jobs/*/*.zip) stay out of git: a month's zip runs
+# past 1 GB, over GitHub's 100 MB file limit. They are published as GitHub
+# releases instead. Keep JBA_ARCHIVE_GIT_COMMIT off: merge_data.commit_archives
+# force-adds them with `git add -f`.
 *.7z
 *.tar
 *.tar.gz
