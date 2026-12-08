@@ -408,7 +408,7 @@ def _geo_table_loaded() -> bool:
 # matching, and these would be asserting against that fallback instead.
 needs_geo_table = pytest.mark.skipif(
     not _geo_table_loaded(),
-    reason="needs the geo table (data/geo.db, gitignored; sync_geonames.py builds it)",
+    reason="needs the geo table (data/geo.db, gitignored; scripts/sync_geonames.py builds it)",
 )
 
 

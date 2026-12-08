@@ -32,7 +32,7 @@ import sys
 import time
 from pathlib import Path
 
-BASE_DIR = Path(__file__).resolve().parent
+BASE_DIR = Path(__file__).resolve().parents[1]
 REPO_DIR = BASE_DIR / "data" / "ats_companies"
 
 FILES = [
@@ -69,7 +69,8 @@ def _bootstrap() -> bool:
               "adopting it as one")
         for args in (("init", "-q"), ("remote", "add", "origin", REMOTE_URL)):
             result = subprocess.run(["git", *args], cwd=REPO_DIR,
-                                    capture_output=True, text=True)
+                                    capture_output=True, text=True,
+                                    encoding="utf-8", errors="replace")
             if result.returncode != 0:
                 print(f"[ats-sync] git {args[0]} failed: {result.stderr.strip()}",
                       file=sys.stderr)
@@ -80,7 +81,7 @@ def _bootstrap() -> bool:
     result = subprocess.run(
         ["git", "clone", "--depth=1", "--filter=blob:none", "--no-checkout",
          REMOTE_URL, str(REPO_DIR)],
-        capture_output=True, text=True,
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
     )
     if result.returncode != 0:
         print(f"[ats-sync] Clone failed: {result.stderr.strip()}", file=sys.stderr)
@@ -421,7 +422,7 @@ def main() -> int:
     print("[ats-sync] Fetching remote (sparse, depth=1)...")
     fetch = subprocess.run(
         ["git", "fetch", "--depth=1", "--filter=blob:none", "origin", "main"],
-        cwd=REPO_DIR, capture_output=True, text=True,
+        cwd=REPO_DIR, capture_output=True, text=True, encoding="utf-8", errors="replace",
     )
     if fetch.returncode != 0:
         print(f"[ats-sync] Fetch failed: {fetch.stderr.strip()}", file=sys.stderr)

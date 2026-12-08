@@ -4,7 +4,7 @@ data/geo.db is gitignored, so a fresh clone does not have it. Without it every
 ATS location lookup fails -- sqlite3.connect() happily creates an empty
 database, so there is no missing-file error to catch.
 
-Inputs (in data/geonames_raw/, pulled by sync_geonames.py -- gitignored,
+Inputs (in data/geonames_raw/, pulled by scripts/sync_geonames.py -- gitignored,
 because they are republished weekly):
     cities500.txt          every populated place of 500+ people, 19 columns
     admin1CodesASCII.txt   provinces/states: "CC.A1 <tab> name <tab> asciiname <tab> geonameid"
@@ -672,7 +672,7 @@ def schema_version(path: Path) -> str | None:
 def check(path: Path) -> bool:
     """Verify a database has the tables the lookups need, and is non-empty."""
     if not path.exists():
-        print(f"[geo-db] {path} does not exist. Run: python sync_geonames.py")
+        print(f"[geo-db] {path} does not exist. Run: python scripts/sync_geonames.py")
         return False
     conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
     try:
@@ -718,7 +718,7 @@ def main() -> int:
             # pointing only at the missing file sends people looking for a
             # tracked copy that no longer exists.
             print(f"[geo-db] Missing source file: {path}", file=sys.stderr)
-            print("[geo-db] Fetch the sources and rebuild with: python sync_geonames.py",
+            print("[geo-db] Fetch the sources and rebuild with: python scripts/sync_geonames.py",
                   file=sys.stderr)
             return 1
 

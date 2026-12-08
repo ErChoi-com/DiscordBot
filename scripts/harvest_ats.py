@@ -1,7 +1,7 @@
 """Harvest ATS company slugs from the Common Crawl URL index.
 
 The company lists under ``data/ats_companies`` come from
-``Feashliaa/job-board-aggregator`` (see ``sync_ats_companies.py``).  That repo
+``Feashliaa/job-board-aggregator`` (see ``scripts/sync_ats_companies.py``).  That repo
 builds them with a Common Crawl harvester it does not publish -- its README
 describes the pipeline in one paragraph and ships none of the code.  So the
 lists only grow when that maintainer decides to regenerate them, and a company

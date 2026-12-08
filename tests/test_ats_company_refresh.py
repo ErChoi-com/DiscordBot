@@ -59,7 +59,8 @@ def calls(monkeypatch, tmp_path):
 
     monkeypatch.setattr(ats_service, "reload_company_lists", _counted_reload)
     monkeypatch.setattr(ats_service, "load_company_lists", lambda: {"lever": ["a"]})
-    (tmp_path / "sync_ats_companies.py").write_text("", encoding="utf-8")
+    (tmp_path / "scripts").mkdir()
+    (tmp_path / "scripts" / "sync_ats_companies.py").write_text("", encoding="utf-8")
     return seen
 
 
@@ -105,7 +106,8 @@ def test_a_raising_refresh_does_not_take_the_scrape_down(monkeypatch, tmp_path):
         raise RuntimeError("network gone")
 
     monkeypatch.setattr(WatcherManager, "_tracked_to_thread", _boom)
-    (tmp_path / "sync_ats_companies.py").write_text("", encoding="utf-8")
+    (tmp_path / "scripts").mkdir()
+    (tmp_path / "scripts" / "sync_ats_companies.py").write_text("", encoding="utf-8")
     asyncio.run(_manager(tmp_path)._refresh_company_lists())   # must not raise
 
 

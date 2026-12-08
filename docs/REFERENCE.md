@@ -117,7 +117,7 @@ That pulls `discord.py`, `requests`, `curl_cffi`, `pysocks`, `playwright`,
 The job boards (LinkedIn, Indeed, Google, Bayt, Naukri, BDJobs) come from
 `vendor/JobSpy`, a clone of upstream python-jobspy
 (github.com/speedyapply/JobSpy), and not from pip. It is gitignored, like
-`data/ats_companies`. `run.py` and `run.bat` run `sync_jobspy.py` before every
+`data/ats_companies`. `run.py` and `run.bat` run `scripts/sync_jobspy.py` before every
 start: it clones the repo when it is missing, fast-forwards it to upstream's
 `main` otherwise, and goes back to the previous commit if the new one does not
 import. When an update changes the dependencies upstream's `pyproject.toml`
@@ -128,7 +128,7 @@ bot from starting.
 
 JobSpy runs as a subprocess in its own interpreter, so its pandas and numpy
 never meet the semantic extras. When `JOBSPY_PYTHON_EXE` is unset,
-`sync_jobspy.py` builds `.venv-jobspy` (from `py -3.11` on Windows) and installs
+`scripts/sync_jobspy.py` builds `.venv-jobspy` (from `py -3.11` on Windows) and installs
 `requirements-jobspy.txt` into it. To build it by hand:
 
 ```bash
@@ -226,7 +226,7 @@ Python:
 - **Single-instance check.** It scans WMI for an existing `src\app.py` process
   and skips the start; if the running instance is more than 24 h old it does a
   graceful stop, waits 5 s, then force-kills survivors and restarts.
-- **ATS list sync.** Runs `sync_ats_companies.py` first (sparse, depth-1 git
+- **ATS list sync.** Runs `scripts/sync_ats_companies.py` first (sparse, depth-1 git
   fetch of the company-slug lists in `data/ats_companies`).
 - **Log rotation.** Rotates `logs/bot_console.log` to `.log.1` past 5 MB, so the
   daily restarts cannot grow it without bound.
@@ -307,8 +307,8 @@ python -m pip install -r requirements.txt
 
 # Neither of these is in git. Without them the bot starts but silently does
 # nothing useful: no companies to scrape, and no city/region matching.
-python sync_ats_companies.py                   # clones the company-slug lists
-python sync_geonames.py                        # pulls the GeoNames export, builds data/geo.db (~101 MB)
+python scripts/sync_ats_companies.py                   # clones the company-slug lists
+python scripts/sync_geonames.py                        # pulls the GeoNames export, builds data/geo.db (~101 MB)
 
 # Secrets. config.py exits if discordtoken is missing, so create this first.
 install -m 600 -o botuser -g botuser /dev/null /opt/discordbot/.env
@@ -360,12 +360,12 @@ Optional env overrides, honoured on both OSes:
 **Two things git does not carry**, both of which fail quietly rather than
 loudly if you skip them:
 
-- `data/ats_companies/` — gitignored (it has its own history). `sync_ats_companies.py`
+- `data/ats_companies/` — gitignored (it has its own history). `scripts/sync_ats_companies.py`
   clones it on first run. Without it `load_company_lists()` returns nothing and
   ATS scraping finds zero jobs, which looks identical to "nothing matched".
 - `data/geo.db` — ~101 MB, gitignored, built by `scripts/build_geo_db.py` from
   the GeoNames sources in `data/geonames_raw/`. Those are gitignored too, so on
-  a fresh clone run `sync_geonames.py`, which fetches them and rebuilds in one
+  a fresh clone run `scripts/sync_geonames.py`, which fetches them and rebuilds in one
   step; `build_geo_db.py` alone has nothing to read. Without it city and
   region matching is disabled (the bot logs this and falls back to country-only
   matching rather than failing).
@@ -930,7 +930,7 @@ Recruitee, TeamTailor, ApplicantPro, Rippling, SmartRecruiters, Jobvite) exist
 only in the local harvest and have no upstream company list.
 
 - **Company slug lists** live in `data/ats_companies/*.json`, one file per
-  platform, synced by `sync_ats_companies.py` from a separate git repo using a
+  platform, synced by `scripts/sync_ats_companies.py` from a separate git repo using a
   sparse, blob-filtered, depth-1 fetch.
 - **Dead-slug caching.** A slug that 404s or 410s is written to
   `data/dead_slugs/<platform>.json` with a timestamp and skipped on future runs;
@@ -1235,11 +1235,11 @@ keeps a FIFO of listing files under `dedup_listings/`:
 
 | Path | Contents |
 | --- | --- |
-| `data/ats_companies/` | Per-platform company slug lists, git-synced by `sync_ats_companies.py`. |
+| `data/ats_companies/` | Per-platform company slug lists, git-synced by `scripts/sync_ats_companies.py`. |
 | `data/dead_slugs/` | Slugs that returned 404/410, with expiry timestamps. |
 | `data/geo.db` | SQLite geo database used by the JBA geo layer and Glassdoor location resolution. Gitignored; built by `scripts/build_geo_db.py`. |
 | `data/geo_lookup.json.gz` | Compressed city/subdivision/country lookup for ATS location matching. |
-| `data/geonames_raw/` | GeoNames export the geo DB is built from. Gitignored; pulled by `sync_geonames.py`. |
+| `data/geonames_raw/` | GeoNames export the geo DB is built from. Gitignored; pulled by `scripts/sync_geonames.py`. |
 | `data/locations.json` | Location enrichment map for the JBA scraper. |
 | `data/jba/jobs/` | `jobs.db` (current week) plus weekly and monthly zip archives. |
 | `data/ats_discovery_state.json` | ATS discovery progress. |
@@ -1393,7 +1393,7 @@ run.py                      cross-platform launcher (Windows/Linux)
 src/services/platform_support.py  all OS-specific decisions live here
 src/services/capacity.py    hardware-aware pool scaling
 src/services/jba/archive_index.py  archive dedup index (4-month window)
-scripts/build_geo_db.py     rebuilds data/geo.db from data/geonames_raw/ (sources come from sync_geonames.py)
+scripts/build_geo_db.py     rebuilds data/geo.db from data/geonames_raw/ (sources come from scripts/sync_geonames.py)
 scripts/compute_metrics.py  operating metrics from the job archives
 run.bat                     supervised Windows launcher (legacy)
 deploy/discordbot.service   systemd unit for Linux deployment
@@ -1402,8 +1402,8 @@ docker-compose.yml          container deployment; see deploy/DOCKER.md
 deploy/docker-entrypoint.sh container preflight (lock clear, token check)
 deploy/docker_smoke.py      proves the container can launch Chromium and compile a PDF
 .github/workflows/docker-image.yml  builds the image and runs the smoke test in CI
-sync_ats_companies.py       sparse git sync of ATS company lists
-sync_geonames.py            pulls the GeoNames export and rebuilds data/geo.db
+scripts/sync_ats_companies.py       sparse git sync of ATS company lists
+scripts/sync_geonames.py            pulls the GeoNames export and rebuilds data/geo.db
 scripts/setup_reddit_browser.py     one-time Reddit login into the bot's Chrome profile
 scripts/verify_reddit.py            diagnostic for the Reddit bypass ladder
 scripts/e2e_pipeline.py            end-to-end scrape -> resume -> PDF outside Discord

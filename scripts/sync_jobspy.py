@@ -2,7 +2,7 @@
 
 vendor/JobSpy is a git clone of github.com/speedyapply/JobSpy, gitignored like
 data/ats_companies because it carries its own history. run.py and run.bat run
-this before every start, beside sync_ats_companies.py:
+this before every start, beside scripts/sync_ats_companies.py:
 
 - No clone yet: clone upstream's main.
 - A clone: fetch main and fast-forward to it. Only a fast-forward. A commit
@@ -36,7 +36,7 @@ import time
 import tomllib
 from pathlib import Path
 
-BASE_DIR = Path(__file__).resolve().parent
+BASE_DIR = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(BASE_DIR / "src"))
 
 from services import jobspy_vendor, platform_support  # noqa: E402  (needs the path insert above)

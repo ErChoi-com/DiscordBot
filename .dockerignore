@@ -33,7 +33,7 @@ src/services/resumes/resumes_cache/
 # A nested git checkout with its own history, re-synced by run.py on every
 # start. Copying it in just ships a stale snapshot.
 data/ats_companies/
-# The same for upstream JobSpy (sync_jobspy.py). The image's JobSpy
+# The same for upstream JobSpy (scripts/sync_jobspy.py). The image's JobSpy
 # interpreter is /opt/jobspy, built below from requirements-jobspy.txt.
 vendor/JobSpy/
 .venv-jobspy/

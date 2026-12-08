@@ -113,12 +113,12 @@ def test_jobspy_imports_are_all_declared():
     interpreter from requirements-jobspy.txt alone, so an import upstream gains
     has to land there too, or every JobSpy board fails in the container.
 
-    The clone is gitignored and made by sync_jobspy.py at startup, so a fresh
+    The clone is gitignored and made by scripts/sync_jobspy.py at startup, so a fresh
     checkout has none. On the host the sync installs what upstream declares,
     so this matters for the image, which installs nothing at runtime: there the
     sync rolls back an update that does not import."""
     if not JOBSPY.is_dir():
-        pytest.skip("vendor/JobSpy is not cloned (sync_jobspy.py makes it)")
+        pytest.skip("vendor/JobSpy is not cloned (scripts/sync_jobspy.py makes it)")
     declared = _declared_distributions(JOBSPY_REQUIREMENTS)
     assert declared, "no requirements parsed -- the parser, not the deps, is broken"
     imports = _third_party_imports(JOBSPY, local={"jobspy"})

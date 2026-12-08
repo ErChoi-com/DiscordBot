@@ -220,7 +220,7 @@ someone remembers.
 # 5. Hard constraints — read before touching anything
 
 - **NEVER `git add`** these; they carry local-only work: `src/services/ats_service.py`,
-  `src/services/job_service.py`, `sync_ats_companies.py`, `.gitignore`,
+  `src/services/job_service.py`, `scripts/sync_ats_companies.py`, `.gitignore`,
   `tests/test_dead_slug_ttl.py`. Edit freely; stage explicitly by path and run
   `git diff --cached --name-only` before every commit.
 - **No Claude co-author trailer** on commits in this repo.
@@ -327,7 +327,7 @@ So: keep a subagent alive whose whole job is knowing what this bot does for its 
 > scraper or validator script — several make live requests to real employers.
 >
 > **Context:** `src/services/ats_service.py`, `src/services/job_service.py`,
-> `sync_ats_companies.py`, `.gitignore` and `tests/test_dead_slug_ttl.py` carry large
+> `scripts/sync_ats_companies.py`, `.gitignore` and `tests/test_dead_slug_ttl.py` carry large
 > uncommitted local changes and are never committed — read the working-tree versions, that
 > is what runs. A clean checkout of HEAD fails 8 tests plus a collection error in
 > `test_job_match.py` for that reason; expected, not a bug to report. 18 ATS platforms are

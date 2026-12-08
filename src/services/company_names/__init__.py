@@ -25,7 +25,7 @@ __all__ = [
 ]
 
 DEFAULT_PATH = Path(__file__).resolve().parents[3] / "data" / "company_names.json"
-# Where sync_ats_companies.py puts the names the harvest workflow read.
+# Where scripts/sync_ats_companies.py puts the names the harvest workflow read.
 DEFAULT_PUBLISHED = DEFAULT_PATH.parent / "ats_harvest_ci"
 
 _default: CompanyNames | None = None

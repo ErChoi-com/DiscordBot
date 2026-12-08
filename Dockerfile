@@ -97,7 +97,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 # job_service runs it as a subprocess through the interpreter that
 # jobspy_python_executable() resolves, and JOBSPY_PYTHON_EXE is the first
 # override it checks. The venv holds only dependencies: JobSpy's own source is
-# vendor/JobSpy, which run.py clones or fast-forwards through sync_jobspy.py on
+# vendor/JobSpy, which run.py clones or fast-forwards through scripts/sync_jobspy.py on
 # every start (as it does data/ats_companies), and every generated program puts
 # that directory on sys.path itself. Nothing under src/ imports pandas or numpy
 # directly, so the main environment does not need either.
@@ -155,7 +155,7 @@ USER bot
 # It deliberately looks for src/app.py -- the bot itself -- not run.py, so a
 # supervisor that hangs without ever launching the bot reads as unhealthy. That
 # makes the start period the thing that has to be generous: run.py shells out to
-# sync_ats_companies.py and sync_jobspy.py first, and on a fresh checkout those
+# scripts/sync_ats_companies.py and scripts/sync_jobspy.py first, and on a fresh checkout those
 # are network `git clone`s of the company lists and of JobSpy. 90s was not enough for a cold first run, and
 # a container reporting unhealthy while it legitimately starts breaks anything
 # gating on `condition: service_healthy`.

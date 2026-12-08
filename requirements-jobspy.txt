@@ -1,5 +1,5 @@
 # What vendor/JobSpy (upstream python-jobspy, cloned from
-# github.com/speedyapply/JobSpy by sync_jobspy.py) imports. It installs into
+# github.com/speedyapply/JobSpy by scripts/sync_jobspy.py) imports. It installs into
 # the JobSpy interpreter, not the bot's: .venv-jobspy on the host, /opt/jobspy
 # in the image, or whatever JOBSPY_PYTHON_EXE names. The bot runs
 # every board as a subprocess of that interpreter, so its pandas and numpy never
@@ -8,7 +8,7 @@
 # The pins are the versions in upstream's poetry.lock at 1988484 (2026-10-13),
 # transitive ones included, so a new venv resolves to what upstream tested.
 # This file builds a new interpreter; it does not keep one current. On the
-# host, sync_jobspy.py installs what upstream's pyproject.toml declares into
+# host, scripts/sync_jobspy.py installs what upstream's pyproject.toml declares into
 # .venv-jobspy whenever an update changes it. The image does not install at
 # runtime, so there an update that gains a dependency is rolled back until the
 # dependency is added here and the image is rebuilt.

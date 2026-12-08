@@ -24,7 +24,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 def _load_sync():
-    spec = importlib.util.spec_from_file_location("sync_geonames", REPO_ROOT / "sync_geonames.py")
+    spec = importlib.util.spec_from_file_location("sync_geonames", REPO_ROOT / "scripts" / "sync_geonames.py")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module

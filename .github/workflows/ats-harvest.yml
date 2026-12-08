@@ -1,7 +1,7 @@
 name: ATS company harvest
 
 # Weekly discovery and validation of ATS company boards, published to the
-# `ats-harvest` orphan branch that sync_ats_companies.py pulls.
+# `ats-harvest` orphan branch that scripts/sync_ats_companies.py pulls.
 #
 # Two jobs:
 #

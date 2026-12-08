@@ -124,12 +124,12 @@ companies to scrape, and no city/region matching. The entrypoint warns about
 each on every start.
 
 `data/ats_companies` repairs itself: `run.py` shells out to
-`sync_ats_companies.py` on every start, which clones it when absent. You only
+`scripts/sync_ats_companies.py` on every start, which clones it when absent. You only
 need this to seed it before the first `up`, or to see the clone fail loudly
 rather than buried in the startup log:
 
 ```bash
-docker compose run --rm bot python sync_ats_companies.py
+docker compose run --rm bot python scripts/sync_ats_companies.py
 ```
 
 `data/geo.db` does not repair itself — nothing rebuilds it automatically, and
@@ -450,7 +450,7 @@ installs missing packages on demand, so everything "passes" there regardless.
 
 The job boards come from `vendor/JobSpy`, a clone of upstream python-jobspy
 (github.com/speedyapply/JobSpy). Like `data/ats_companies`, it is gitignored
-and never copied into the image: `run.py` runs `sync_jobspy.py` on every start,
+and never copied into the image: `run.py` runs `scripts/sync_jobspy.py` on every start,
 which clones it when it is missing and fast-forwards it to upstream's `main`
 otherwise. After an update it imports jobspy in the JobSpy interpreter, and
 goes back to the previous commit if the new one does not import.

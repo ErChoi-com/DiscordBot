@@ -248,7 +248,7 @@ def main() -> int:
 
     python_exe = _interpreter()
 
-    if not args.skip_ats_sync and (sync := ROOT / "sync_ats_companies.py").exists():
+    if not args.skip_ats_sync and (sync := ROOT / "scripts" / "sync_ats_companies.py").exists():
         _log("syncing ATS company lists...")
         rc = subprocess.run(
             [python_exe, str(sync)], cwd=ROOT, stdin=subprocess.DEVNULL,
@@ -259,7 +259,7 @@ def main() -> int:
             # Non-fatal: the bot runs with whatever lists are already on disk.
             _log(f"ATS sync exited {rc}; continuing with existing lists")
 
-    if not args.skip_jobspy_sync and (sync := ROOT / "sync_jobspy.py").exists():
+    if not args.skip_jobspy_sync and (sync := ROOT / "scripts" / "sync_jobspy.py").exists():
         _log("syncing vendor/JobSpy...")
         rc = subprocess.run(
             [python_exe, str(sync)], cwd=ROOT, stdin=subprocess.DEVNULL,

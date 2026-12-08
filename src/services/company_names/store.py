@@ -8,7 +8,7 @@ the row already carries.
 Three ways in. A board whose feed names the employer has it recorded as its
 rows pass through (record). The harvest workflow reads every harvested
 company's name each week and publishes the raws (_names_<platform>.json, which
-sync_ats_companies.py copies into the published directory); flush takes in
+scripts/sync_ats_companies.py copies into the published directory); flush takes in
 whatever changed there, a published raw replacing the stored one. And a tenant
 neither covers is read once after its fan-out (resolve_pending), through a
 resolver for that platform; an empty answer is kept and asked again after

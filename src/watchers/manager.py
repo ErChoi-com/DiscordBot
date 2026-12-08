@@ -47,7 +47,7 @@ def _sync_geonames() -> bool:
     """
     if os.environ.get("GEONAMES_AUTO_SYNC", "1").strip().lower() in {"0", "false", "no"}:
         return False
-    script = Path(__file__).resolve().parents[2] / "sync_geonames.py"
+    script = Path(__file__).resolve().parents[2] / "scripts" / "sync_geonames.py"
     if not script.exists():
         return False
     try:
@@ -1474,7 +1474,7 @@ class WatcherManager:
         disk, so a refresh that cannot reach GitHub leaves the fleet exactly as
         it was -- which is the behaviour there was before this existed.
         """
-        script = Path(self.config.base_dir) / "sync_ats_companies.py"
+        script = Path(self.config.base_dir) / "scripts" / "sync_ats_companies.py"
         if not script.exists():
             return
         try:

@@ -11,7 +11,7 @@ that prompt refers to.
 > first — it has the current state, the standing constraints, and the open work.
 >
 > Standing constraints, which override convenience:
-> - **Never commit** `src/services/ats_service.py`, `sync_ats_companies.py`,
+> - **Never commit** `src/services/ats_service.py`, `scripts/sync_ats_companies.py`,
 >   `.gitignore`, `tests/test_dead_slug_ttl.py`, or `src/services/job_service.py`.
 >   They carry my uncommitted work. Edit them freely; just stage files explicitly
 >   by path and check the staged list before every commit. `git add tests/` once

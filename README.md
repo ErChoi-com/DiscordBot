@@ -40,8 +40,8 @@ posting in one reply.
 git clone https://github.com/ErChoi-com/DiscordBot.git && cd DiscordBot
 pip install -r requirements.txt
 
-python sync_ats_companies.py      # ATS company lists (not in git)
-python sync_geonames.py           # builds data/geo.db for city/region matching
+python scripts/sync_ats_companies.py      # ATS company lists (not in git)
+python scripts/sync_geonames.py           # builds data/geo.db for city/region matching
 
 echo "discordtoken=YOUR_TOKEN" > .env
 python run.py                     # --forcerun replaces a running instance
@@ -133,7 +133,7 @@ Discord ─► CommandRouter ─► PriorityWorkScheduler ─┬─ WatcherManag
 | Commands do nothing | Enable the Message Content Intent |
 | Channel stopped posting | Run `.jobtest` to see which stage drops everything, then `.health` |
 | Everything gets filtered out | Lower the channel's semantic threshold in `.job` |
-| ATS finds zero jobs | Run `python sync_ats_companies.py` |
+| ATS finds zero jobs | Run `python scripts/sync_ats_companies.py` |
 | "Another runtime owner is active" | Run `python run.py --forcerun` |
 | Resume won't compile | Run `.resumecheck`, then read `.resume_cache/compile_logs/<profile>.log` |
 | Reddit returns nothing | Run `python scripts/verify_reddit.py` |

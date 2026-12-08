@@ -1,16 +1,16 @@
 """Where the bot's JobSpy lives, and the lines every JobSpy program starts with.
 
 The job boards come from vendor/JobSpy, a clone of upstream python-jobspy
-(github.com/speedyapply/JobSpy). sync_jobspy.py clones it when it is missing
+(github.com/speedyapply/JobSpy). scripts/sync_jobspy.py clones it when it is missing
 and fast-forwards it to upstream's main on every launch, the way
-sync_ats_companies.py keeps data/ats_companies current. It is gitignored for
+scripts/sync_ats_companies.py keeps data/ats_companies current. It is gitignored for
 the same reason: it carries its own history.
 
 It runs only in the JobSpy interpreter, never in the bot's own: .venv-jobspy
-on a host (sync_jobspy.py creates it), /opt/jobspy in the image, or whatever
+on a host (scripts/sync_jobspy.py creates it), /opt/jobspy in the image, or whatever
 JOBSPY_PYTHON_EXE names. Its dependencies are pinned in requirements-jobspy.txt.
 
-Light on purpose: sync_jobspy.py imports this before the bot starts, so it
+Light on purpose: scripts/sync_jobspy.py imports this before the bot starts, so it
 must not pull in job_service.
 """
 from __future__ import annotations

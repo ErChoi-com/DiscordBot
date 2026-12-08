@@ -4,7 +4,7 @@ Repo: `C:\Users\ernes\.vscode\discordbot\rebuilt_app` (Discord job bot). None of
 
 **Mandate from the user: audit this and fix everything — replace and rework any of it if necessary.** This is not a read-only review. If something below is wrong, incomplete, or a worse design than an alternative, change it. Don't just flag and stop; flag only the things that need the user's judgment call (a genuine product tradeoff, or anything destructive/risky enough to need sign-off before acting) and fix everything else outright. Read each change below against the actual current file content first — don't trust this document's descriptions over the real code — verify it does what it claims, run the relevant tests, and try to break it before deciding it's fine.
 
-## 1. `sync_ats_companies.py` — ats-sync clone fix
+## 1. `scripts/sync_ats_companies.py` — ats-sync clone fix
 
 `_bootstrap()` failed with `git clone: destination path already exists` when `data/ats_companies` existed as a plain (non-git) directory. Fix: if the directory exists but has no `.git`, `shutil.rmtree` it before cloning.
 

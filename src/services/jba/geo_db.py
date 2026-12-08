@@ -101,7 +101,7 @@ def load_geo_lookup_from_db(db_path: Path = GEO_DB_PATH) -> tuple[Mapping, dict,
 
     Raises when geo.db has no `places` table -- missing, or built before the
     table existed -- so the caller degrades and retries rather than matching
-    against nothing. sync_geonames.py rebuilds an outdated geo.db.
+    against nothing. scripts/sync_geonames.py rebuilds an outdated geo.db.
     """
     from services.places import shared_index
 

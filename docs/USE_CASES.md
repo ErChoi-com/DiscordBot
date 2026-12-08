@@ -8,7 +8,7 @@ Read this before changing anything under `src/`. The column that matters most is
 
 Scope note: several modules carry large uncommitted working-tree changes
 (`src/services/ats_service.py`, `src/services/job_service.py`,
-`sync_ats_companies.py`, `tests/test_dead_slug_ttl.py`). Everything below
+`scripts/sync_ats_companies.py`, `tests/test_dead_slug_ttl.py`). Everything below
 describes the **working tree**, because that is what the running bot executes.
 
 ---
@@ -160,7 +160,7 @@ first pass — `run.py` has just synced.
 
 | Hook | Where | What it does | Silent-failure consequence | Tests |
 | --- | --- | --- | --- | --- |
-| `_refresh_company_lists` | `manager.py:850-894` | Runs `sync_ats_companies.py`, then `ats_service.reload_company_lists()` | The in-process company cache lives for the life of the process. Without this a long-uptime bot scrapes the fleet it booted with and never sees a newly-harvested employer | `tests/test_ats_company_refresh.py` |
+| `_refresh_company_lists` | `manager.py:850-894` | Runs `scripts/sync_ats_companies.py`, then `ats_service.reload_company_lists()` | The in-process company cache lives for the life of the process. Without this a long-uptime bot scrapes the fleet it booted with and never sees a newly-harvested employer | `tests/test_ats_company_refresh.py` |
 | `_validate_company_slugs` | `manager.py:896-951` | Runs `scripts/validate_ats_slugs.py` under a wall-clock budget; writes dead marks and confirmed-live records | Dead boards keep costing one request each per cycle, forever. Measured live rates run 87% down to 11% for fresh slugs | `tests/test_slug_validation_loop.py`, `test_validate_ats_slugs.py`, `test_validator_outage_guard.py` |
 | `_refresh_geo_index` | `manager.py:1001-1035` | `geo_priority.refresh()` — rebuilds the country index that orders slugs | Ordering silently degrades to no-op (`slugs_for` returns empty), so a cut-off cycle cancels exactly the boards most likely to yield relevant jobs | `tests/test_geo_index_refresh.py`, `test_geo_priority.py` |
 | `_check_platform_yield` | `manager.py:953-999` | Runs `scripts/check_platform_yield.py --days 7`; **reports only, changes nothing** | You lose the only signal that distinguishes "platform has no scraper / is switched off" from "its companies have nothing open". This is how bamboohr and paylocity were found contributing zero against 13 755 and 9 325 live companies | `tests/test_platform_yield_loop.py`, `test_platform_yield.py` |
@@ -316,14 +316,14 @@ Tests: `test_harvest_ats.py`, `test_harvest_sync.py`.
 | Store | Written by | Read by | If lost |
 | --- | --- | --- | --- |
 | `.bot_state.json` | `RuntimeStore.save()` — `src/state/store.py:176-193`, called on every settings/quota/seen change | `RuntimeStore.load()` `:195-236`, at boot (`app.py:457`) | Every channel's job/reddit/scrape settings, quotas, seen-URL sets and pinned-cheatsheet ids. Watchers do not restart; channels go silent |
-| `data/ats_companies/` | `sync_ats_companies.py` (rewrites **wholesale**) | `ats_service.load_company_lists` `:269-332` | Gitignored (carries its own git history). Missing → loud warning, fleet falls back to harvest only |
+| `data/ats_companies/` | `scripts/sync_ats_companies.py` (rewrites **wholesale**) | `ats_service.load_company_lists` `:269-332` | Gitignored (carries its own git history). Missing → loud warning, fleet falls back to harvest only |
 | `data/ats_harvest/` | `scripts/harvest_ats.py` | `load_company_lists` (unioned) | Holds ~14 278 slugs the published set lacks — Wayback finds CI stopped sweeping for |
-| `data/ats_harvest_ci/` | published by the harvest workflow, pulled by `sync_ats_companies.py` | `load_company_lists` (unioned) | Holds ~243 slugs the local set lacks. Neither directory is redundant |
+| `data/ats_harvest_ci/` | published by the harvest workflow, pulled by `scripts/sync_ats_companies.py` | `load_company_lists` (unioned) | Holds ~243 slugs the local set lacks. Neither directory is redundant |
 | `data/dead_slugs/<platform>.json` | `ats_service._mark_dead` / `flush_dead_slugs` `:408-424`; `scripts/validate_ats_slugs.py`; also `jba/scraper.py:748` | `ats_service._is_dead` `:436-453`; `jba/scraper.py:565` | Every dead board is re-requested for a full TTL. This file is what stops ~19 800 wasted requests |
 | `data/ats_checked/<platform>.json` | `scripts/validate_ats_slugs.py` only | `scripts/monitor_ats_scrapability.py:39`, `scripts/check_platform_yield.py:40` | Confirmed-live sampling and yield monitoring stop working. Before the daily hook existed, these files only existed where someone had typed the command by hand |
 | `data/jba/jobs/jobs.db` | `merge_data.log_jobs` `:839`; `description_cache` side table | `job_match`, `geo_priority`, `mcp_server` | Current week of archive plus every cached description. `.bestjobs` degrades to titles-only against older zips |
 | `data/jba/jobs/<month>/<week>.zip` | `merge_data._archive_old_weeks` `:179`, `_consolidate_old_months` `:248` | `archive_index`, `job_match`, `geo_priority`, `scripts/compute_metrics.py` | The whole historical archive `.bestjobs week` ranks over |
-| `data/geo.db` | `scripts/build_geo_db.py`, `sync_geonames.py` | `jba/geo_db.py`, region inference | Region filtering and Glassdoor location lookup degrade |
+| `data/geo.db` | `scripts/build_geo_db.py`, `scripts/sync_geonames.py` | `jba/geo_db.py`, region inference | Region filtering and Glassdoor location lookup degrade |
 | `.reddit_seen_<channel>[_<sub>].json` | reddit watcher; **wiped by `.rclear`** | reddit watcher | Re-posts a burst of already-seen media |
 | `.message_listing_<channel>_<type>.json` + dedup dir | `job_service.record_message_for_dedup` | `is_message_duplicate` | FIFO title-signature dedup layer is lost; duplicates reappear |
 | `data/ats_baseline.json`, `data/ats_discovery_state.json` | `scripts/validate_ats.py`, discovery/rotation state | validation harness, `_ats_rotation_state_path` `manager.py:742` | Rotation cursor resets — a partial cycle restarts from the top instead of resuming |
@@ -379,7 +379,7 @@ asserts this state deliberately.
 All annotated read-only. Tests: `tests/test_mcp_server.py`.
 
 `run.py` boot sequence (`:128-160`): kills any stale bot, then runs
-`sync_ats_companies.py` unless `--skip-ats-sync`, then launches `src/app.py`
+`scripts/sync_ats_companies.py` unless `--skip-ats-sync`, then launches `src/app.py`
 forwarding signals. `install_shutdown_signal_handler` (`app.py:404-433`) turns
 SIGTERM into the graceful-drain path. Tests: `test_shutdown_signal.py`,
 `test_spawn_settle.py`, `test_container_config.py`, `test_port_wiring.py`.

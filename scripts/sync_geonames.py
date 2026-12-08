@@ -1,6 +1,6 @@
 """Pull the GeoNames source files and rebuild data/geo.db from them.
 
-The companion to sync_ats_companies.py: that keeps the ATS company lists
+The companion to scripts/sync_ats_companies.py: that keeps the ATS company lists
 current, this keeps the geo data current. data/geonames_raw/ was otherwise
 frozen at whenever it was last fetched by hand.
 
@@ -26,10 +26,10 @@ the raw files at runtime -- ats_service and job_match both go through geo.db --
 so refreshing the sources without rebuilding would change nothing observable.
 
 Usage:
-    python sync_geonames.py                # pull if changed, rebuild
-    python sync_geonames.py --force        # pull regardless
-    python sync_geonames.py --from-source  # straight from GeoNames
-    python sync_geonames.py --check        # report state, change nothing
+    python scripts/sync_geonames.py                # pull if changed, rebuild
+    python scripts/sync_geonames.py --force        # pull regardless
+    python scripts/sync_geonames.py --from-source  # straight from GeoNames
+    python scripts/sync_geonames.py --check        # report state, change nothing
 """
 from __future__ import annotations
 
@@ -44,7 +44,7 @@ import urllib.request
 import zipfile
 from pathlib import Path
 
-REPO_ROOT = Path(__file__).resolve().parent
+REPO_ROOT = Path(__file__).resolve().parents[1]
 RAW_DIR = REPO_ROOT / "data" / "geonames_raw"
 STAMP = RAW_DIR / ".sync_manifest.json"
 

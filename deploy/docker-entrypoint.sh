@@ -37,7 +37,7 @@ fi
 
 # Gated on the bot, because the point of this check is to fail loudly instead of
 # restart-looping -- which only applies to something that restarts. The one-off
-# commands this image is documented for (sync_ats_companies.py,
+# commands this image is documented for (scripts/sync_ats_companies.py,
 # scripts/build_geo_db.py, deploy/docker_smoke.py) need no Discord token, and
 # they are run *before* the first start, exactly when .env may not exist yet.
 if [ "$IS_BOT" = 1 ]; then
@@ -107,7 +107,7 @@ fi
 
 # Neither is in git and neither is fatal, but without them the bot starts and
 # silently does nothing useful: no companies to scrape, no city/region matching.
-[ -d /app/data/ats_companies ] || echo "[entrypoint] WARNING: data/ats_companies missing -- run: docker compose run --rm bot python sync_ats_companies.py"
-[ -f /app/data/geo.db ] || echo "[entrypoint] WARNING: data/geo.db missing -- run: docker compose run --rm bot python sync_geonames.py --force"
+[ -d /app/data/ats_companies ] || echo "[entrypoint] WARNING: data/ats_companies missing -- run: docker compose run --rm bot python scripts/sync_ats_companies.py"
+[ -f /app/data/geo.db ] || echo "[entrypoint] WARNING: data/geo.db missing -- run: docker compose run --rm bot python scripts/sync_geonames.py --force"
 
 exec "$@"

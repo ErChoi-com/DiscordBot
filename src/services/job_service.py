@@ -29,7 +29,7 @@ if TYPE_CHECKING:
 
 DEFAULT_JOBSPY_EXE = Path(sys.executable)
 # The job boards come from vendor/JobSpy, a clone of upstream python-jobspy that
-# sync_jobspy.py fast-forwards on every launch (services/jobspy_vendor.py says
+# scripts/sync_jobspy.py fast-forwards on every launch (services/jobspy_vendor.py says
 # where it lives). It runs only in the JobSpy interpreter, never in the bot's own.
 JOBSPY_REPO_DIR = jobspy_vendor.REPO_DIR
 JOBSPY_MISSING = jobspy_vendor.MISSING
@@ -1079,7 +1079,7 @@ def jobspy_python_executable(configured_exe: str | None = None) -> Path | None:
     env_override = os.getenv("JOBSPY_PYTHON_EXE")
     if env_override:
         candidates.append(Path(env_override).expanduser())
-    # The venv sync_jobspy.py builds from requirements-jobspy.txt, ahead of
+    # The venv scripts/sync_jobspy.py builds from requirements-jobspy.txt, ahead of
     # every interpreter that merely happens to import it.
     candidates.append(jobspy_vendor.venv_python())
     candidates.append(DEFAULT_JOBSPY_EXE)

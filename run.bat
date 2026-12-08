@@ -86,16 +86,16 @@ if "%CHECK_EXIT%"=="10" (
 
 echo [run.bat] Syncing ATS company lists...
 if defined PYTHON_EXE (
-  "%PYTHON_EXE%" sync_ats_companies.py
+  "%PYTHON_EXE%" scripts\sync_ats_companies.py
 ) else (
-  py -3 sync_ats_companies.py
+  py -3 scripts\sync_ats_companies.py
 )
 
 echo [run.bat] Syncing vendor/JobSpy...
 if defined PYTHON_EXE (
-  "%PYTHON_EXE%" sync_jobspy.py
+  "%PYTHON_EXE%" scripts\sync_jobspy.py
 ) else (
-  py -3 sync_jobspy.py
+  py -3 scripts\sync_jobspy.py
 )
 
 if not defined PYTHON_EXE (

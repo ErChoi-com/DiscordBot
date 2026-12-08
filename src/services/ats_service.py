@@ -449,14 +449,14 @@ _DATA_DIR = Path(__file__).resolve().parent.parent.parent / "data"
 _JBA_DIR = _DATA_DIR / "ats_companies"
 
 # Companies discovered by scripts/harvest_ats.py, unioned on top of the
-# upstream lists. It has to be a separate directory: sync_ats_companies.py
+# upstream lists. It has to be a separate directory: scripts/sync_ats_companies.py
 # rewrites every file in _JBA_DIR wholesale from the upstream repo, so anything
 # harvested into there is erased on the next sync.
 _HARVEST_DIR = _DATA_DIR / "ats_harvest"
 
 # The same harvest as run by .github/workflows/ats-harvest.yml and published to
 # the ats-harvest branch, kept apart from the local one for exactly the reason
-# above: sync_ats_companies.py owns this directory and replaces it wholesale,
+# above: scripts/sync_ats_companies.py owns this directory and replaces it wholesale,
 # so a local sweep written into it would be erased on the next sync.
 #
 # They are not redundant. Measured 2026-09-05, the local files hold 14,278
@@ -602,7 +602,7 @@ def _load_company_lists_uncached() -> dict[str, list[str]]:
                   "companies)." if cache else " ATS scraping will return nothing.")
         print(
             f"[ats] WARNING: no company lists found under {_JBA_DIR}.{detail}"
-            " Run: python sync_ats_companies.py"
+            " Run: python scripts/sync_ats_companies.py"
         )
 
     # After the warning, whose count is of harvested companies: these ship
