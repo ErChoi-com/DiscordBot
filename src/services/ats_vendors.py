@@ -143,7 +143,7 @@ _UKG_SLUG = re.compile(rf"^(recruiting\d*)/([a-z0-9]{{6,}})/({_GUID})$")
 
 
 def _ukg_body(skip: int) -> dict[str, Any]:
-    terms = [{"t": "TermsSearchFilterDto", "fieldName": n, "extra": None, "values": []}
+    terms: list[dict[str, Any]] = [{"t": "TermsSearchFilterDto", "fieldName": n, "extra": None, "values": []}
              for n in (4, 5, 6)]
     return {
         "opportunitySearch": {
@@ -197,15 +197,15 @@ def scrape_ukg(slug: str, keywords: str, location: str, max_jobs: int) -> list[d
         data = A._fetch_board_json(A.UKG, slug, f"{base}/JobBoardView/LoadSearchResults",
                                    expect=dict, body=_ukg_body(skip),
                                    may_mark_dead=page_no == 0)
-        page = (data or {}).get("opportunities") or []
+        page = A._items(A._obj(data).get("opportunities"))
         if not page:
             break
         rows.extend(A._board_rows(A.UKG, slug,
                                   _in_window(page, lambda j: j.get("PostedDate"), cutoff),
                                   keywords, location, wanted, shape, company=tenant.upper()))
         skip += len(page)
-        if (skip >= int(data.get("totalCount") or 0) or len(rows) >= wanted
-                or _is_stale(page[-1].get("PostedDate"), cutoff)):
+        if (skip >= A._count(data.get("totalCount")) or len(rows) >= wanted
+                or _is_stale(A._obj(page[-1]).get("PostedDate"), cutoff)):
             break
     return rows[:wanted]
 
@@ -289,20 +289,20 @@ def scrape_adp(slug: str, keywords: str, location: str, max_jobs: int) -> list[d
             A.ADP, slug,
             f"{_ADP_API}?cid={cid}&lang=en_US&locale=en_US&$top={ADP_PAGE_SIZE}&$skip={skip}",
             expect=dict, may_mark_dead=page_no == 0)
-        page = (data or {}).get("jobRequisitions") or []
+        page = A._items(A._obj(data).get("jobRequisitions"))
         if not page:
             break
         rows.extend(A._board_rows(A.ADP, slug,
                                   _in_window(page, lambda j: j.get("postDate"), cutoff),
                                   keywords, location, wanted, shape, company=cid))
         skip += len(page)
-        total = int(((data.get("meta") or {}).get("totalNumber")) or 0)
+        total = A._count(A._obj(data.get("meta")).get("totalNumber"))
         if skip >= total or len(page) < ADP_PAGE_SIZE or len(rows) >= wanted:
             break
         # Newest first by default (measured; $orderby is ignored), but that is
         # the board's choice, so a stale last row ends the walk only on a page
         # that is itself in that order.
-        if (_is_stale(page[-1].get("postDate"), cutoff)
+        if (_is_stale(A._obj(page[-1]).get("postDate"), cutoff)
                 and _newest_first(page, lambda j: j.get("postDate"))):
             break
     # The API names no employer; the career center's client-features call
@@ -551,7 +551,7 @@ def scrape_amazon(slug: str, keywords: str, location: str, max_jobs: int) -> lis
                     for j in page if isinstance(j, dict))
         stale_pages = 0 if fresh else stale_pages + 1
         offset += len(page)
-        if (offset >= int(data.get("hits") or 0) or len(rows) >= wanted
+        if (offset >= A._count(data.get("hits")) or len(rows) >= wanted
                 or stale_pages >= AMAZON_STALE_PAGES):
             break
     return rows[:wanted]
@@ -624,8 +624,8 @@ def scrape_manatal(slug: str, keywords: str, location: str, max_jobs: int) -> li
             break
         data = A._fetch_board_json(A.MANATAL, slug, url, expect=dict,
                                    may_mark_dead=page_no == 0)
-        jobs.extend((data or {}).get("results") or [])
-        url = str((data or {}).get("next") or "")
+        jobs.extend(A._items(A._obj(data).get("results")))
+        url = str(A._obj(data).get("next") or "")
         if not _manatal_next_ok(url, board) or len(jobs) >= wanted:
             break
     return A._board_rows(
@@ -861,8 +861,9 @@ def _taleo_dating(page: list[dict[str, Any]]) -> tuple[int, str] | None:
         values = [v for v in (_taleo_cell(r, index) for r in page) if v]
         readings: dict[str, list[date]] = {}
         for fmt in _TALEO_DATE_FORMATS:
-            days = [_taleo_parse(v, fmt) for v in values]
-            if (values and all(days) and all(d <= latest for d in days)
+            parsed = [_taleo_parse(v, fmt) for v in values]
+            days = [d for d in parsed if d is not None]
+            if (values and len(days) == len(parsed) and all(d <= latest for d in days)
                     and all(a >= b for a, b in zip(days, days[1:]))):
                 readings[fmt] = days
         if len({tuple(days) for days in readings.values()}) == 1:

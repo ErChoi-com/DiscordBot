@@ -170,6 +170,43 @@ def test_a_worker_is_back_at_normal_before_its_next_task():
         scheduler.shutdown(wait=False) if hasattr(scheduler, "shutdown") else None
 
 
+# ── the ATS fan-out's own threads ────────────────────────────────────────────
+# The scheduler lowers the worker that runs a fan-out, but a new thread starts
+# at normal priority whatever its parent runs at. ~200 normal ATS pool threads
+# then beat every lowered job watcher: on 2026-11-12 seven channels' archive
+# scans (7s each alone) waited 27 minutes for greenhouse and lever to finish.
+
+@windows_only
+def test_ats_fan_out_threads_run_below_normal(monkeypatch):
+    from services import ats_service
+
+    seen: list[int | None] = []
+
+    def _scraper(slug, keywords, location, max_jobs):
+        seen.append(ps.current_thread_priority())
+        return []
+
+    monkeypatch.setitem(ats_service._SCRAPERS, ats_service.GREENHOUSE, _scraper)
+    monkeypatch.setattr(ats_service, "fanout_workers", lambda platform, fleet: 3)
+    monkeypatch.setattr(ats_service, "flush_dead_slugs", lambda: None)
+
+    # Called from this (normal) thread, as a raised worker would.
+    assert ps.current_thread_priority() == ps.THREAD_PRIORITY_NORMAL
+    ats_service.scrape_ats_platform(
+        ats_service.GREENHOUSE, "", "", results_wanted=5, company_slugs=["a", "b", "c"])
+
+    assert seen == [ps.THREAD_PRIORITY_BELOW_NORMAL] * 3
+
+
+@windows_only
+def test_ats_enrichment_threads_run_below_normal():
+    from services import ats_service
+
+    got = ats_service._enrich_map(lambda _key: ps.current_thread_priority(), ["a", "b"], 2, 30)
+
+    assert got == {"a": ps.THREAD_PRIORITY_BELOW_NORMAL, "b": ps.THREAD_PRIORITY_BELOW_NORMAL}
+
+
 def test_the_scrape_subprocess_uses_the_low_priority_shaping(monkeypatch):
     """The call site, not just the helper: a scrape subprocess must go
     through low_priority_popen_args or the whole thing is decorative."""

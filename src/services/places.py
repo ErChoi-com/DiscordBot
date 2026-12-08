@@ -18,6 +18,7 @@ qualifies it -- "London, Ontario".
 """
 from __future__ import annotations
 
+import math
 import re
 import sqlite3
 import threading
@@ -53,7 +54,9 @@ def fold(value: str | None) -> str:
             if base >= _ACCENTED_SCRIPTS_END:
                 out.append(ch)
             continue
-        base = ord(ch)
+        # A mark belongs to the letter before it; after punctuation it has no
+        # letter, and the punctuation becomes a space below, so it goes too.
+        base = ord(ch) if category[0] in "LN" else 0
         if ch in _FOLD_JOIN:
             continue
         out.append(ch if category[0] in "LN" else " ")
@@ -73,6 +76,11 @@ class Place:
     population: int
     #: The city a section of a city (Verdun, Hollywood) is part of; 0 if none.
     parent: int = 0
+    #: Degrees; None for a place geo.db has no point for (countries, regions).
+    lat: float | None = None
+    lng: float | None = None
+    #: One of _MISSING_SECTIONS, not a place geo.db holds.
+    added: bool = False
 
     def within(self, other: Place) -> bool:
         """Whether this place is *other* or lies inside it."""
@@ -184,13 +192,55 @@ class KindNames(Mapping):
         return self._size
 
 
+#: Neighbourhoods postings name that geo.db may have no entry for, by the city
+#: they are part of: (country, admin1, city, names). Without one, "North York,
+#: ON" reads as the whole province and no city search keeps it. The former city
+#: of York is left out: in "Newmarket, York, ON" that word is York Region, and
+#: an entry for it would move the posting to Toronto.
+_MISSING_SECTIONS = (
+    ("CA", "08", "Toronto",
+     ("North York", "Scarborough", "East York", "Downsview", "Don Mills", "Rexdale")),
+    ("CA", "08", "Vaughan", ("Woodbridge", "Maple")),
+)
+
+
+def _add_missing_sections(places: dict[int, Place], primary: dict[int, str],
+                          names: dict[str, list[int]]) -> None:
+    """Add each of _MISSING_SECTIONS that geo.db lacks, as a section of its city.
+
+    It gets the city's point, so a radius around or from it is measured from
+    the city's centre, and no population, so the bare name stays with a larger
+    namesake abroad ("Scarborough" is the one in England). Its id is below every
+    id geo.db uses: the countries already count down from -1.
+    """
+    next_id = min(0, min(places))
+    for country, admin1, city_name, sections in _MISSING_SECTIONS:
+        def here(key: str, country: str = country, admin1: str = admin1) -> list[Place]:
+            return [p for p in (places[i] for i in names.get(key, ()))
+                    if (p.kind, p.country, p.admin1) == ("city", country, admin1)]
+
+        cities = here(fold(city_name))
+        if not cities:
+            continue
+        city = min(cities, key=_by_size)
+        for name in sections:
+            key = fold(name)
+            if here(key):
+                continue
+            next_id -= 1
+            places[next_id] = Place(
+                next_id, "city", name, country, admin1, 0, city.id, city.lat, city.lng, added=True)
+            primary[next_id] = key
+            names.setdefault(key, []).append(next_id)
+
+
 def load_index(db_path: Path) -> PlaceIndex:
     """Read geo.db's `places` table into memory. Raises if it is missing or empty."""
     conn = sqlite3.connect(f"file:{Path(db_path).resolve()}?mode=ro", uri=True, check_same_thread=False)
     try:
         rows = conn.execute(
-            "SELECT id, kind, name, name_norm, alt_names, codes, country, admin1, population, parent "
-            "FROM places"
+            "SELECT id, kind, name, name_norm, alt_names, codes, country, admin1, population, parent, "
+            "lat, lng FROM places"
         ).fetchall()
     finally:
         conn.close()
@@ -201,14 +251,15 @@ def load_index(db_path: Path) -> PlaceIndex:
     primary: dict[int, str] = {}
     names: dict[str, list[int]] = {}
     codes: dict[str, list[int]] = {}
-    for pid, kind, name, name_norm, alt_names, code_box, country, admin1, population, parent in rows:
-        places[pid] = Place(pid, kind, name, country, admin1 or "", int(population or 0), parent or 0)
+    for pid, kind, name, name_norm, alt_names, code_box, country, admin1, population, parent, lat, lng in rows:
+        places[pid] = Place(pid, kind, name, country, admin1 or "", int(population or 0), parent or 0, lat, lng)
         primary[pid] = name_norm
         names.setdefault(name_norm, []).append(pid)
         for alt in alt_names.split("|") if alt_names else ():
             names.setdefault(alt, []).append(pid)
         for code in code_box.split("|") if code_box else ():
             codes.setdefault(code, []).append(pid)
+    _add_missing_sections(places, primary, names)
     return PlaceIndex(
         places,
         {k: tuple(dict.fromkeys(v)) for k, v in names.items()},
@@ -217,7 +268,7 @@ def load_index(db_path: Path) -> PlaceIndex:
     )
 
 
-_shared: dict[Path, PlaceIndex] = {}
+_shared: dict[Path, PlaceIndex] = {}  # quality: allow QD004 (bounded: one per geo.db path)
 _shared_lock = threading.Lock()
 
 
@@ -488,7 +539,8 @@ def name_posting(index: PlaceIndex, text: str) -> list[tuple[Place, str]]:
         if not location:
             continue
         place = location[0]
-        if place.parent and place.parent in index.places:
+        # One geo.db lacks keeps its own name in a listing.
+        if not place.added and place.parent in index.places:
             place = index.places[place.parent]
         written = ""
         if place.kind != "city":
@@ -521,14 +573,51 @@ def place_label(index: PlaceIndex, place: Place, written: str = "") -> str:
     return ", ".join(parts)
 
 
-def covers(wanted: tuple[Place, ...], posted: tuple[Place, ...], *, remote: bool = False) -> bool:
+_EARTH_RADIUS_MILES = 3958.8
+
+
+def _miles_between(a: Place, b: Place) -> float | None:
+    """Great-circle distance, or None when either place has no point."""
+    if a.lat is None or a.lng is None or b.lat is None or b.lng is None:
+        return None
+    lat_a, lat_b = math.radians(a.lat), math.radians(b.lat)
+    half = (math.sin((lat_b - lat_a) / 2) ** 2
+            + math.cos(lat_a) * math.cos(lat_b) * math.sin(math.radians(b.lng - a.lng) / 2) ** 2)
+    return 2 * _EARTH_RADIUS_MILES * math.asin(math.sqrt(half))
+
+
+def near(wanted: tuple[Place, ...], posted: tuple[Place, ...], radius_miles: float) -> bool:
+    """Whether a posted city is within *radius_miles* of a searched city, in
+    the same country, measured centre to centre.
+
+    Only a search for a city has a radius around it. A city that comes with a
+    wider place of its name ("Quebec", "New York") is part of a province or
+    state search, which a radius must not stretch past its border.
+    """
+    anchors = [
+        city for city in wanted
+        if city.kind == "city" and not any(o.kind != "city" and city.inside(o) for o in wanted)
+    ]
+    for city in anchors:
+        for place in posted:
+            if place.kind != "city" or place.country != city.country:
+                continue
+            miles = _miles_between(city, place)
+            if miles is not None and miles <= radius_miles:
+                return True
+    return False
+
+
+def covers(wanted: tuple[Place, ...], posted: tuple[Place, ...], *, remote: bool = False,
+           radius_miles: float = 0) -> bool:
     """Whether a posting at *posted* belongs to a search for *wanted*.
 
     Inside the searched place is a match. So is a posting for a whole country
     the search lies in -- "Canada" for a Toronto search has no locality to
     contradict it -- and a remote posting open across a region the search lies
     in. A posting for a province is not a match for a city in it: it does not
-    say the job is there.
+    say the job is there. With a radius, a city near a searched city is a
+    match too (near).
     """
     for place in posted:
         for target in wanted:
@@ -538,4 +627,4 @@ def covers(wanted: tuple[Place, ...], posted: tuple[Place, ...], *, remote: bool
                 return True
             if remote and target.within(place):
                 return True
-    return False
+    return radius_miles > 0 and near(wanted, posted, radius_miles)

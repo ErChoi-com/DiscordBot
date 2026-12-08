@@ -41,6 +41,8 @@ from transformers import AutoModel, AutoTokenizer
 ROOT = Path(__file__).resolve().parents[1]
 DATA = ROOT / ".resume_lab" / "boilerplate" / "pieces.jsonl"
 OUT = ROOT / ".resume_lab" / "boilerplate" / "posting_encoder"
+# The retired MiniLM encoder and its base model (models/_shelved/README.md).
+SHELF = ROOT / "models" / "_shelved"
 DEFAULT_BASE = "sentence-transformers/all-MiniLM-L6-v2"
 BGE_BASE = "BAAI/bge-small-en-v1.5"
 NOMIC_BASE = "nomic-ai/nomic-embed-text-v1.5"
@@ -383,7 +385,7 @@ def main():
     if args.eval_only and not backbone_arg:
         meta_file = OUT / "meta.json"
         if not meta_file.exists():
-            deployed_meta = ROOT / "models" / "posting_encoder" / "meta.json"
+            deployed_meta = SHELF / "posting_encoder_minilm" / "meta.json"
             if deployed_meta.exists():
                 meta_file = deployed_meta
         if meta_file.exists():
@@ -397,7 +399,7 @@ def main():
     backbone_name = resolve_backbone(backbone_arg or DEFAULT_BASE)
 
     # Check local pre-downloaded base models
-    local_base = ROOT / "models" / "sentence-transformers_all-MiniLM-L6-v2"
+    local_base = SHELF / "sentence-transformers_all-MiniLM-L6-v2"
     base_path = str(local_base) if (backbone_name == DEFAULT_BASE and local_base.is_dir()) else backbone_name
 
     # Device selection: auto-detect CUDA with graceful CPU fallback
@@ -436,7 +438,7 @@ def main():
         # Load weights from target directory or fallback
         model_weights = OUT / "posting_encoder.pt"
         if not model_weights.exists():
-            deployed = ROOT / "models" / "posting_encoder" / "posting_encoder.pt"
+            deployed = SHELF / "posting_encoder_minilm" / "posting_encoder.pt"
             if deployed.exists():
                 model_weights = deployed
         if model_weights.exists():

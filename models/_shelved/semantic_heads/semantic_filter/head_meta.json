@@ -1,0 +1,188 @@
+{
+  "head_name": "semantic_filter",
+  "labels": [
+    "irrelevant",
+    "relevant"
+  ],
+  "classes": [
+    "irrelevant",
+    "relevant"
+  ],
+  "task_type": "classification",
+  "master_dim": 768,
+  "default_dim": 384,
+  "supported_dims": [
+    768,
+    512,
+    384,
+    256,
+    128,
+    64
+  ],
+  "num_classes": 2,
+  "train_samples": 1920,
+  "val_samples": 867,
+  "warm_started": false,
+  "epochs": 25,
+  "best_epoch": 2,
+  "loss": {
+    "focal_gamma": 0.0,
+    "asym_penalty": 1.0,
+    "protect_labels": [],
+    "drop_labels": [],
+    "warmup_frac": 0.0,
+    "input_dropout": 0.0,
+    "grad_clip": 0.0,
+    "select_dim": 768,
+    "lr": 0.003,
+    "weight_decay": 0.0001
+  },
+  "final_loss": 2.9976,
+  "metrics_by_dimension": {
+    "768": {
+      "accuracy": 0.6724,
+      "macro_f1": 0.6542,
+      "per_class": {
+        "irrelevant": {
+          "precision": 0.7563,
+          "recall": 0.7122,
+          "f1": 0.7336,
+          "support": 549
+        },
+        "relevant": {
+          "precision": 0.5486,
+          "recall": 0.6038,
+          "f1": 0.5749,
+          "support": 318
+        }
+      }
+    },
+    "512": {
+      "accuracy": 0.6655,
+      "macro_f1": 0.6436,
+      "per_class": {
+        "irrelevant": {
+          "precision": 0.743,
+          "recall": 0.7213,
+          "f1": 0.732,
+          "support": 549
+        },
+        "relevant": {
+          "precision": 0.5419,
+          "recall": 0.5692,
+          "f1": 0.5552,
+          "support": 318
+        }
+      }
+    },
+    "384": {
+      "accuracy": 0.677,
+      "macro_f1": 0.6587,
+      "per_class": {
+        "irrelevant": {
+          "precision": 0.7592,
+          "recall": 0.7177,
+          "f1": 0.7378,
+          "support": 549
+        },
+        "relevant": {
+          "precision": 0.5546,
+          "recall": 0.6069,
+          "f1": 0.5796,
+          "support": 318
+        }
+      }
+    },
+    "256": {
+      "accuracy": 0.6724,
+      "macro_f1": 0.6568,
+      "per_class": {
+        "irrelevant": {
+          "precision": 0.7634,
+          "recall": 0.6995,
+          "f1": 0.73,
+          "support": 549
+        },
+        "relevant": {
+          "precision": 0.5467,
+          "recall": 0.6258,
+          "f1": 0.5836,
+          "support": 318
+        }
+      }
+    },
+    "128": {
+      "accuracy": 0.6805,
+      "macro_f1": 0.6589,
+      "per_class": {
+        "irrelevant": {
+          "precision": 0.7537,
+          "recall": 0.7359,
+          "f1": 0.7447,
+          "support": 549
+        },
+        "relevant": {
+          "precision": 0.5619,
+          "recall": 0.5849,
+          "f1": 0.5732,
+          "support": 318
+        }
+      }
+    },
+    "64": {
+      "accuracy": 0.6574,
+      "macro_f1": 0.5977,
+      "per_class": {
+        "irrelevant": {
+          "precision": 0.6933,
+          "recall": 0.8233,
+          "f1": 0.7527,
+          "support": 549
+        },
+        "relevant": {
+          "precision": 0.5488,
+          "recall": 0.3711,
+          "f1": 0.4428,
+          "support": 318
+        }
+      }
+    }
+  },
+  "production_384d_metrics": {
+    "accuracy": 0.677,
+    "macro_f1": 0.6587,
+    "per_class": {
+      "irrelevant": {
+        "precision": 0.7592,
+        "recall": 0.7177,
+        "f1": 0.7378,
+        "support": 549
+      },
+      "relevant": {
+        "precision": 0.5546,
+        "recall": 0.6069,
+        "f1": 0.5796,
+        "support": 318
+      }
+    }
+  },
+  "full_768d_metrics": {
+    "accuracy": 0.6724,
+    "macro_f1": 0.6542,
+    "per_class": {
+      "irrelevant": {
+        "precision": 0.7563,
+        "recall": 0.7122,
+        "f1": 0.7336,
+        "support": 549
+      },
+      "relevant": {
+        "precision": 0.5486,
+        "recall": 0.6038,
+        "f1": 0.5749,
+        "support": 318
+      }
+    }
+  },
+  "trained_at": "2026-11-09T03:11:55.649113+00:00"
+}

@@ -178,10 +178,10 @@ def extract_term(title: str) -> tuple[str, str] | None:
 
 # Seniority classification runs on the nomic engine's trained Matryoshka head
 # (models/seniority_encoder/master_matryoshka_weights.pt, fit on this
-# engine's own embeddings). models/seniority_encoder/seniority_encoder.pt is
-# NOT read: it is a fine-tuned BAAI/bge-small-en-v1.5 whose meta.json claims
-# nomic, and loading it only ever raised a size mismatch that a bare except
-# turned into a silent fallback.
+# engine's own embeddings). seniority_encoder.pt, now shelved in
+# models/_shelved/seniority_encoder_bge/, is NOT read: it is a fine-tuned
+# BAAI/bge-small-en-v1.5 whose meta.json claims nomic, and loading it only
+# ever raised a size mismatch that a bare except turned into a silent fallback.
 SENIORITY_BACKBONE = "nomic-ai/nomic-embed-text-v1.5"
 
 

@@ -3,9 +3,9 @@
 > **Status: the original design note.** It describes the first, Gemini-only
 > version of `$resume`. The current pipeline is documented in
 > [docs/REFERENCE.md, "Resume system"](../../docs/REFERENCE.md#resume-system).
-> That pipeline uses structured JSON tailoring in `structured.py`, renders the
+> That pipeline uses structured JSON tailoring in `structured/`, renders the
 > LaTeX deterministically, and predicts page fill in `layout.py`. Its provider
-> chain is `gemini → nvidia → openrouter → deepseek-web → groq`
+> chain is `deepseek → gemini → nvidia → openrouter → groq`
 > (`LLM_PROVIDER_SWITCH_ORDER`). Wherever this note says "Gemini", read "the
 > first provider in that chain that answers". The explicit context cache is
 > still Gemini-only.

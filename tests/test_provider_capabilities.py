@@ -38,3 +38,10 @@ def test_no_model_falls_back_to_provider_default() -> None:
 
 def test_unknown_provider_returns_none() -> None:
     assert resolve_provider_capabilities("nonexistent", "some/model") is None
+
+
+def test_deepseek_pro_gets_room_to_think_and_flash_keeps_the_slot_default() -> None:
+    # One v4-pro writer call ran past the 180s slot default in the 2026-11-18 trial.
+    pro = resolve_provider_capabilities("deepseek", "deepseek-v4-pro")
+    assert pro is not None and pro.request_timeout_seconds >= 300
+    assert resolve_provider_capabilities("deepseek", "deepseek-flash") == PROVIDER_CAPABILITIES["deepseek"]

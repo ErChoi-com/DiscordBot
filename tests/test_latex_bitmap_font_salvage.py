@@ -17,11 +17,15 @@ Both were found by pushing synthetic adversarial documents through the real
 from __future__ import annotations
 
 import shutil
+import sys
 from pathlib import Path
 
 import pytest
 
 from services.resumes import resume as resume_service
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from quality import properties as P  # noqa: E402
 from services.resumes.ats_check import audit_pdf_ats
 from services.resumes.resume import compile_latex_to_pdf
 
@@ -87,15 +91,49 @@ def test_lmodern_is_inserted_above_the_t1_fontenc_line() -> None:
     assert updated.replace("\\usepackage{lmodern}\n", "") == document
 
 
-def test_lmodern_injection_is_idempotent() -> None:
-    once, first = resume_service._ensure_type1_fallback_font(
-        BITMAP_TRAP_PREAMBLE + RESUME_BODY
-    )
-    twice, second = resume_service._ensure_type1_fallback_font(once)
+_T1_LIVE = [r"\usepackage[T1]{fontenc}", r"\usepackage[OT1,T1]{fontenc}", r"\usepackage [T1] {fontenc}"]
+_LM_LIVE = [r"\usepackage{lmodern}", r"\usepackage[]{lmodern}"]
+_OTHER = [r"\usepackage{sourcesanspro}", r"\usepackage[utf8]{inputenc}", r"\usepackage{enumitem}",
+          r"\raggedright", r"% \usepackage[T1]{fontenc}", r"% \usepackage{lmodern}", r"\usepackage[OT1]{fontenc}"]
 
-    assert first and not second
-    assert twice == once
-    assert once.count("\\usepackage{lmodern}") == 1
+
+def _preambles(rng) -> tuple[str, bool, bool]:
+    """A preamble from live and commented-out lines in any order, and whether
+    it has a live T1 line and a live lmodern line."""
+    lines = rng.sample(_OTHER, rng.randint(0, len(_OTHER)))
+    t1, lm = rng.random() < 0.7, rng.random() < 0.3
+    if t1:
+        lines.append(rng.choice(_T1_LIVE))
+    if lm:
+        lines.append(rng.choice(_LM_LIVE))
+    rng.shuffle(lines)
+    doc = "\\documentclass{article}\n" + "\n".join(lines) + "\n" + RESUME_BODY
+    return doc, t1, lm
+
+
+def _inject(doc: str) -> str:
+    return resume_service._ensure_type1_fallback_font(doc)[0]
+
+
+def _live_lmodern(doc: str) -> int:
+    return sum(1 for line in doc.splitlines() if "{lmodern}" in line and not line.lstrip().startswith("%"))
+
+
+def test_lmodern_injection_is_idempotent() -> None:
+    P.idempotent(_inject, lambda rng: _preambles(rng)[0])
+
+
+def test_a_t1_document_ends_with_exactly_one_live_lmodern_and_others_are_untouched() -> None:
+    def want(case: tuple[str, bool, bool]) -> int:
+        _, t1, lm = case
+        return 1 if (t1 or lm) else 0
+
+    P.bounded(lambda case: _live_lmodern(_inject(case[0])), _preambles, lo=want, hi=want)
+
+
+def test_a_fix_is_reported_exactly_when_the_document_changed() -> None:
+    P.matches_reference(lambda doc: bool(resume_service._ensure_type1_fallback_font(doc)[1]),
+                        lambda doc: _inject(doc) != doc, lambda rng: _preambles(rng)[0])
 
 
 def test_documents_without_t1_fontenc_are_left_alone() -> None:

@@ -162,6 +162,54 @@ def test_run_bat_launch_lines_still_have_literal_windows_paths():
         assert r"logs\bot_console.log" in line, line
 
 
+# -- run.bat: the background launch lines really start something ---------------
+
+
+def _launch_set_lines() -> list[str]:
+    return [l.strip() for l in _run_bat_text().splitlines() if 'set "BOT_LAUNCH_CMD=' in l]
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="run.bat only runs on Windows")
+@pytest.mark.parametrize("index", [0, 1], ids=["PYTHON_EXE", "py-launcher"])
+def test_background_launch_line_starts_python_and_logs(tmp_path, index):
+    """An unescaped `>>` once made cmd redirect the `set` itself, leaving a cut-off
+    command that started nothing. Run the real `set` line and launch its value.
+    """
+    if index == 1 and shutil.which("py") is None:
+        pytest.skip("py launcher not available")
+
+    # Renamed so run.bat's process checks never take the stub for the real bot.
+    set_line = _launch_set_lines()[index].replace("app.py", "launchstub.py")
+    (tmp_path / "src").mkdir()
+    (tmp_path / "logs").mkdir()
+    (tmp_path / "src" / "launchstub.py").write_text(
+        "import sys\nprint('stub out')\nprint('stub err', file=sys.stderr)\n", encoding="utf-8"
+    )
+    launcher = tmp_path / "launch.bat"
+    launcher.write_text(
+        "@echo off\n"
+        'cd /d "%~dp0"\n'
+        f"{set_line}\n"
+        f'wscript //B //Nologo "{REPO_ROOT / "run_hidden.vbs"}" --nowait-env BOT_LAUNCH_CMD\n',
+        encoding="utf-8",
+        newline="\r\n",
+    )
+    # The venv's python.exe is a launcher stub; use the real interpreter.
+    env = {**os.environ, "PYTHON_EXE": sys._base_executable}
+
+    proc = subprocess.run(["cmd", "/c", str(launcher)], env=env, capture_output=True, timeout=30)
+    assert proc.returncode == 0, proc.stderr.decode(errors="replace")
+
+    log = tmp_path / "logs" / "bot_console.log"
+    deadline = time.time() + 15
+    text = ""
+    while time.time() < deadline and not ("stub out" in text and "stub err" in text):
+        time.sleep(0.2)
+        text = log.read_text(encoding="utf-8", errors="replace") if log.exists() else ""
+
+    assert "stub out" in text and "stub err" in text, f"launch line logged: {text!r}"
+
+
 # -- run_hidden.vbs: both documented modes -------------------------------------
 
 

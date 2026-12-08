@@ -71,17 +71,24 @@ def test_resolve_resume_context_falls_back_to_txt_attachment() -> None:
     assert job.posting_url == "https://acme.example.com/careers/123"
 
 
-def test_resolve_resume_context_ignores_non_text_attachments() -> None:
+def test_resolve_resume_context_ignores_non_text_attachments(tmp_path) -> None:
+    # A bot post carrying only a PDF with no recorded revision: a resume
+    # posted before replies could revise it. No job is read from the PDF,
+    # and the reply says where to send the request instead.
     router = object.__new__(CommandRouter)
+    router.config = SimpleNamespace(resume_cache_dir=tmp_path)
     referenced = _make_referenced(
         content="",
         attachments=[_FakeAttachment("resume.pdf", b"%PDF-1.4 binary junk")],
     )
     message = _make_message(referenced)
+    sent = _SentMessages()
+    message.channel.send = sent.send
 
     job = asyncio.run(router.resolve_resume_context(message))
 
     assert job is None
+    assert "Reply to its job post" in sent[0][0][0]
 
 
 def test_resolve_resume_context_skips_attachment_read_errors() -> None:

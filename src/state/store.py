@@ -12,7 +12,7 @@ from services.semantic.thresholds import (
     DEFAULT_ATS_SEMANTIC_THRESHOLD,
     DEFAULT_SEMANTIC_THRESHOLD,
     SEMANTIC_SCALE,
-    migrate_channel_thresholds,
+    migrate_to_current_scale,
 )
 
 MODE_DESCRIPTIONS = {
@@ -136,15 +136,22 @@ def _merge_section(ours: dict, base: dict, theirs: dict, nested: bool) -> dict:
 
 
 def _merge_seen(ours: dict, base: dict, theirs: dict) -> dict:
-    """Seen links merge as sets: keep our adds, take theirs, honour what they removed."""
+    """Seen links merge as sets: keep our adds, take theirs, honour what they removed.
+
+    The lists are oldest first and the watcher trims from the front, so the
+    merge keeps that order: ours as it was, then what only they added.
+    """
     merged: dict[str, list[str]] = {}
     for key in ours.keys() | theirs.keys():
-        mine = set(ours.get(key, ()))
+        mine = list(dict.fromkeys(ours.get(key, ())))
         before = set(base.get(key, ()))
-        after = set(theirs.get(key, ()))
-        links = (mine | (after - before)) - (before - after)
+        after = list(dict.fromkeys(theirs.get(key, ())))
+        removed = before - set(after)
+        links = [link for link in mine if link not in removed]
+        kept = set(links)
+        links += [link for link in after if link not in before and link not in kept]
         if links or key in theirs:
-            merged[key] = list(links)
+            merged[key] = links
     return merged
 
 
@@ -165,12 +172,18 @@ def merge_state_payloads(ours: dict, base: dict, theirs: dict) -> dict:
     return merged
 
 
-def _file_signature(path: Path) -> tuple[int, int] | None:
+def _file_signature(path: Path) -> tuple[int, int, int] | None:
+    """What tells one write of the state file from the next.
+
+    mtime and size alone miss a same-size write in the same clock tick, and
+    the other writer's next save then reverts it. Every save replaces the
+    file through a rename, so the file id changes with each one.
+    """
     try:
         st = path.stat()
     except OSError:
         return None
-    return (st.st_mtime_ns, st.st_size)
+    return (st.st_mtime_ns, st.st_size, st.st_ino)
 
 
 def write_text_atomic(path: Path, text: str) -> None:
@@ -214,11 +227,15 @@ class RuntimeStore:
         # What the file held when this store last synced with it (the merge
         # base), and the file signature at that moment.
         self._base: dict[str, Any] = {}
-        self._disk_signature: tuple[int, int] | None = None
+        self._disk_signature: tuple[int, int, int] | None = None
+        # The threshold scale the file was on when last read (load).
+        self.disk_scale: str | None = SEMANTIC_SCALE
         self.channel_modes: dict[int, str] = {}
         self.channel_scrape_settings: dict[int, dict[str, Any]] = {}
         self.channel_job_settings: dict[int, dict[str, Any]] = {}
         self.channel_reddit_settings: dict[int, dict[str, Any]] = {}
+        # Links a channel was sent, oldest first: a dict used as an ordered
+        # set, so the watcher's cap drops the oldest. A set would drop any.
         self.channel_job_seen: dict[int, dict[str, None]] = {}
         self.channel_cheatsheet_ids: dict[str, int] = {}
         # Guild-scoped rather than channel-scoped: a member's share of the
@@ -327,7 +344,7 @@ class RuntimeStore:
             return None
         return payload if isinstance(payload, dict) else None
 
-    def _outside_edit(self) -> tuple[dict[str, Any], tuple[int, int] | None] | None:
+    def _outside_edit(self) -> tuple[dict[str, Any], tuple[int, int, int] | None] | None:
         """The file's contents, when something other than this store wrote it since the last sync."""
         signature = _file_signature(self.state_path)
         if signature is None or signature == self._disk_signature:
@@ -369,7 +386,13 @@ class RuntimeStore:
             self._base = json.loads(text)
             self._disk_signature = _file_signature(self.state_path)
 
-    def load(self) -> None:
+    def load(self, *, persist_migration: bool = True) -> None:
+        """Read the state file. A threshold-scale migration is applied in
+        memory and, when `persist_migration`, written back at once.
+
+        Readers outside the bot pass persist_migration=False: the bot that is
+        running may still be on the older code, and a file on a scale it does
+        not know is one it would misread."""
         with self._lock:
             if not self.state_path.exists():
                 return
@@ -388,7 +411,7 @@ class RuntimeStore:
             needs_scale_migration = self._apply_payload(payload)
             self._base = payload
             self._disk_signature = signature
-            if needs_scale_migration:
+            if needs_scale_migration and persist_migration:
                 self.save()
 
     def _apply_payload(self, payload: dict[str, Any]) -> bool:
@@ -409,14 +432,16 @@ class RuntimeStore:
                 continue
         self.channel_scrape_settings = {int(k): dict(v) for k, v in payload.get("channel_scrape_settings", {}).items()}
         self.channel_job_settings = {int(k): dict(v) for k, v in payload.get("channel_job_settings", {}).items()}
-        # Thresholds written before the nomic switch are MiniLM cosines. Move
-        # them once, onto the equal-keep nomic value, and record the scale
-        # so a later load leaves them alone.
-        needs_scale_migration = payload.get("semantic_scale") != SEMANTIC_SCALE
+        # Thresholds are stored on whichever scale was current when they were
+        # set (services.semantic.thresholds). Bring them to the current one
+        # once and record the scale, so a later load leaves them alone.
+        stored_scale = payload.get("semantic_scale")
+        self.disk_scale = stored_scale
+        needs_scale_migration = stored_scale != SEMANTIC_SCALE
         if needs_scale_migration:
             for channel_id, settings in self.channel_job_settings.items():
-                for key, (old, new) in migrate_channel_thresholds(settings).items():
-                    print(f"[state] channel {channel_id} {key}: {old} (MiniLM) -> {new} (nomic)")
+                for line in migrate_to_current_scale(settings, stored_scale):
+                    print(f"[state] channel {channel_id} {line}")
         reddit_raw = payload.get("channel_reddit_settings", {})
         migrated_reddit: dict[int, dict[str, Any]] = {}
         for k, v in reddit_raw.items():
@@ -429,7 +454,7 @@ class RuntimeStore:
             migrated_reddit[int(k)] = d
         self.channel_reddit_settings = migrated_reddit
         incoming_seen = {
-            int(k): {str(item) for item in values}
+            int(k): dict.fromkeys(str(item) for item in values)
             for k, values in payload.get("channel_job_seen", {}).items()
         }
         for channel_id, current in self.channel_job_seen.items():

@@ -14,12 +14,13 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
+from services import ats_dead_slugs
 from services import ats_service
 
 
 @pytest.fixture(autouse=True)
 def _isolated_dead_slugs(tmp_path, monkeypatch):
-    monkeypatch.setattr(ats_service, "_DEAD_SLUG_DIR", tmp_path / "dead")
+    monkeypatch.setattr(ats_service._dead_book, "folder", tmp_path / "dead")
     ats_service.clear_dead_slugs()
     yield
     ats_service.clear_dead_slugs()
@@ -197,8 +198,8 @@ def _age_past_recheck(platform: str, slug: str) -> None:
     suppressed and the test asserting the wrong thing.
     """
     from datetime import date, timedelta
-    days = ats_service._recheck_days_for(slug) + 1
-    ats_service._dead_slug_dates[platform][slug] = (
+    days = ats_dead_slugs.recheck_days_for(slug) + 1
+    ats_service._dead_book.dates[platform][slug] = (
         date.today() - timedelta(days=days)
     ).isoformat()
 
@@ -238,10 +239,10 @@ def test_successful_fetch_clears_a_stale_dead_mark(monkeypatch):
     rows = ats_service._scrape_greenhouse("acme", "engineer", "Canada", 10)
 
     assert rows, "fixture did not produce a matching job"
-    assert "acme" not in ats_service._dead_slug_dates[ats_service.GREENHOUSE], (
+    assert "acme" not in ats_service._dead_book.dates[ats_service.GREENHOUSE], (
         "a 200 response left the stale dead mark in place"
     )
-    assert "other-co" in ats_service._dead_slug_dates[ats_service.GREENHOUSE], (
+    assert "other-co" in ats_service._dead_book.dates[ats_service.GREENHOUSE], (
         "reviving one slug must not clear the whole platform"
     )
 
@@ -250,19 +251,19 @@ def test_concurrent_cold_load_and_mark_does_not_lose_deaths(monkeypatch):
     """Two threads cold-loading the same platform both parsed the file and the
     second assignment discarded the first thread's marks."""
     ats_service.clear_dead_slugs()
-    real_load = ats_service._load_dead_slugs_locked
+    real_load = ats_service._dead_book._load_locked
 
     def slow_load(platform):
         time.sleep(0.01)   # widen the read-then-assign window
         return real_load(platform)
 
-    monkeypatch.setattr(ats_service, "_load_dead_slugs_locked", slow_load)
+    monkeypatch.setattr(ats_service._dead_book, "_load_locked", slow_load)
 
     slugs = [f"co-{i}" for i in range(12)]
     with ThreadPoolExecutor(max_workers=12) as pool:
         list(pool.map(lambda s: ats_service._mark_dead(ats_service.LEVER, s), slugs))
 
-    recorded = set(ats_service._dead_slug_dates[ats_service.LEVER])
+    recorded = set(ats_service._dead_book.dates[ats_service.LEVER])
     assert recorded == set(slugs), f"lost marks: {set(slugs) - recorded}"
 
 
@@ -270,7 +271,7 @@ def test_flush_keeps_marks_recorded_while_it_was_saving(monkeypatch):
     """The dirty set used to be cleared *after* the save loop, so a mark made
     mid-flush was wiped without ever being written."""
     ats_service._mark_dead(ats_service.GREENHOUSE, "gone-co")
-    real_save = ats_service._save_dead_slugs
+    real_save = ats_service._dead_book._save
     fired = {"n": 0}
 
     def save_and_race(platform):
@@ -279,18 +280,18 @@ def test_flush_keeps_marks_recorded_while_it_was_saving(monkeypatch):
             fired["n"] = 1
             ats_service._mark_dead(ats_service.ASHBY, "raced-co")
 
-    monkeypatch.setattr(ats_service, "_save_dead_slugs", save_and_race)
+    monkeypatch.setattr(ats_service._dead_book, "_save", save_and_race)
     ats_service.flush_dead_slugs()
-    monkeypatch.setattr(ats_service, "_save_dead_slugs", real_save)
+    monkeypatch.setattr(ats_service._dead_book, "_save", real_save)
 
     assert fired["n"] == 1, "the race never fired"
-    assert ats_service.ASHBY in ats_service._dead_slugs_dirty, (
+    assert ats_service.ASHBY in ats_service._dead_book.dirty, (
         "a mark recorded during the flush was silently dropped"
     )
 
     ats_service.flush_dead_slugs()
     on_disk = json.loads(
-        (ats_service._DEAD_SLUG_DIR / f"{ats_service.ASHBY}.json").read_text(encoding="utf-8")
+        (ats_service._dead_book.folder / f"{ats_service.ASHBY}.json").read_text(encoding="utf-8")
     )
     assert "raced-co" in on_disk
 
@@ -300,7 +301,7 @@ def test_failed_write_leaves_the_previous_file_intact(monkeypatch):
     file, and the next load discards it -- resurrecting every dead slug."""
     ats_service._mark_dead(ats_service.WORKDAY, "gone-co")
     ats_service.flush_dead_slugs()
-    path = ats_service._DEAD_SLUG_DIR / f"{ats_service.WORKDAY}.json"
+    path = ats_service._dead_book.folder / f"{ats_service.WORKDAY}.json"
     before = path.read_text(encoding="utf-8")
 
     ats_service._mark_dead(ats_service.WORKDAY, "second-co")
@@ -318,7 +319,7 @@ def test_failed_write_leaves_the_previous_file_intact(monkeypatch):
 
     assert path.read_text(encoding="utf-8") == before, "the live file was corrupted"
     assert json.loads(path.read_text(encoding="utf-8")).keys() == {"gone-co"}
-    leftovers = list(ats_service._DEAD_SLUG_DIR.glob("*.tmp"))
+    leftovers = list(ats_service._dead_book.folder.glob("*.tmp"))
     assert not leftovers, f"temp files left behind: {leftovers}"
 
 
@@ -408,24 +409,24 @@ def test_recheck_probes_are_spread_across_the_window():
     the window expires on the same day -- ~19,800 companies re-probed in a
     single cycle, then re-dated together so they re-synchronise forever."""
     slugs = [f"co-{i}" for i in range(2000)]
-    ages = {ats_service._recheck_days_for(s) for s in slugs}
+    ages = {ats_dead_slugs.recheck_days_for(s) for s in slugs}
 
     assert len(ages) > 1, "all slugs share one recheck age; the herd is not spread"
-    assert min(ages) >= ats_service.DEAD_SLUG_RECHECK_DAYS
-    assert max(ages) < (ats_service.DEAD_SLUG_RECHECK_DAYS
-                        + ats_service.DEAD_SLUG_RECHECK_SPREAD_DAYS)
+    assert min(ages) >= ats_dead_slugs.DEAD_SLUG_RECHECK_DAYS
+    assert max(ages) < (ats_dead_slugs.DEAD_SLUG_RECHECK_DAYS
+                        + ats_dead_slugs.DEAD_SLUG_RECHECK_SPREAD_DAYS)
 
     peak = max(collections.Counter(
-        ats_service._recheck_days_for(s) for s in slugs).values())
+        ats_dead_slugs.recheck_days_for(s) for s in slugs).values())
     assert peak < len(slugs) * 0.30, f"one day still carries {peak} of {len(slugs)}"
 
 
 def test_recheck_age_is_stable_for_a_slug():
     """Derived from the slug, not stored and not random: an unstable value would
     re-roll the due date on every process start and never let a slug settle."""
-    first = ats_service._recheck_days_for("acme-corp")
-    assert all(ats_service._recheck_days_for("acme-corp") == first for _ in range(5))
-    assert ats_service._recheck_days_for("acme-corp") != ats_service._recheck_days_for("acme-corq") \
+    first = ats_dead_slugs.recheck_days_for("acme-corp")
+    assert all(ats_dead_slugs.recheck_days_for("acme-corp") == first for _ in range(5))
+    assert ats_dead_slugs.recheck_days_for("acme-corp") != ats_dead_slugs.recheck_days_for("acme-corq") \
         or True  # different slugs may collide; only stability is guaranteed
 
 

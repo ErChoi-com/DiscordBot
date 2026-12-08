@@ -324,7 +324,7 @@ def bootstrap_structured_profile(
     if generator is None:
         if settings is None:
             return BootstrapResult(status="error", messages=["no generator and no LLM settings provided"])
-        from .listing import generate_validated_with_providers
+        from .providers import generate_validated_with_providers
 
         def generator(prompt: str) -> tuple[str | None, str | None]:
             return generate_validated_with_providers(prompt, settings, lambda text: text)

@@ -37,6 +37,11 @@ def _isolated_db(tmp_path, monkeypatch):
     monkeypatch.setattr(D, "_DB_PATH", tmp_path / "jobs.db")
     monkeypatch.setattr(D, "_local", type(D._local)())
     yield
+    # The connection a test opened dies with its swapped-in _local otherwise,
+    # unclosed (an error under pytest.ini). Read now: a test may swap _local again.
+    conn = getattr(D._local, "conn", None)
+    if conn is not None:
+        conn.close()
 
 
 def _iso(days_ago: float) -> str:
@@ -166,3 +171,77 @@ def test_an_unopenable_store_degrades_instead_of_raising(monkeypatch):
 
     D.store_many([("https://x.com/1", "body", D.STATUS_OK)])
     assert D.lookup(["https://x.com/1"]) == {}
+
+
+# ── templates ────────────────────────────────────────────────────────────────
+
+import random  # noqa: E402
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from quality import properties as P  # noqa: E402
+
+_STATUSES = [D.STATUS_OK, D.STATUS_OK, D.STATUS_EMPTY, D.STATUS_DEAD, D.STATUS_BLOCKED, D.STATUS_ERROR]
+
+
+def _url(rng: random.Random):
+    n = rng.randint(0, 5)
+    return rng.choice([f"https://x.com/jobs/{n}", f"HTTPS://X.COM/jobs/{n}", f"https://x.com/JOBS/{n}", "", "  "])
+
+
+class _Clocked:
+    def __init__(self, monkeypatch):
+        self.now = datetime(2026, 9, 1, tzinfo=timezone.utc)
+        monkeypatch.setattr(D, "_now", lambda: self.now)
+
+
+class _CacheModel:
+    """A dict of the last outcome stored for each posting, and the rule: a
+    success is good forever, a failure for FAILURE_TTL_DAYS."""
+
+    def __init__(self):
+        self.now = datetime(2026, 9, 1, tzinfo=timezone.utc)
+        self.rows: dict[str, tuple[str, str, datetime]] = {}
+
+    def store(self, url, body, status):
+        key = url.strip().lower()
+        if not key:
+            return False
+        self.rows[key] = (status, body if status == D.STATUS_OK else "", self.now)
+        return True
+
+    def lookup(self, urls):
+        found = {}
+        for url in urls:
+            key = url.strip().lower()
+            if key in self.rows:
+                status, body, at = self.rows[key]
+                fresh = status == D.STATUS_OK or at >= self.now - timedelta(days=D.FAILURE_TTL_DAYS)
+                if fresh:
+                    found[key] = (status, body)
+        return found
+
+
+def _advance(system, hours):
+    system.now += timedelta(hours=hours)
+
+
+def test_the_cache_agrees_with_a_dict_and_the_ttl_rule_through_any_history(monkeypatch):
+    def fresh_cache():
+        conn = getattr(D._local, "conn", None)
+        if conn is not None:
+            conn.close()
+        monkeypatch.setattr(D, "_local", type(D._local)())
+        db = D._DB_PATH
+        for suffix in ("", "-wal", "-shm"):
+            Path(f"{db}{suffix}").unlink(missing_ok=True)
+        return _Clocked(monkeypatch)
+
+    steps = [
+        P.Step("store", lambda rng: (_url(rng), rng.choice(["", "Build things.", "é" * 3]), rng.choice(_STATUSES)),
+               lambda c, url, body, status: D.store(url, body, status), _CacheModel.store),
+        P.Step("lookup", lambda rng: ([_url(rng) for _ in range(rng.randint(0, 4))],),
+               lambda c, urls: D.lookup(urls), _CacheModel.lookup),
+        P.Step("wait", lambda rng: (rng.choice([1, 12, 47, 71, 72, 73, 24 * 3, 24 * 30]),), _advance, _advance,
+               compare=False),
+    ]
+    P.stateful(fresh_cache, _CacheModel, steps, length=(3, 18), seeds=range(150))

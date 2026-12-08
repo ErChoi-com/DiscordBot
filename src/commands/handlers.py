@@ -20,7 +20,6 @@ from services import scheduler_labels
 from services.resumes.configkey import GeminiSettings, load_gemini_settings
 from services.resumes.cache import ResumeExplicitCacheManager, ResumeExplicitCacheStatus
 from services.resumes.cover import generate_cover_letter
-from services.resumes.deepseek_web import MODEL_LABEL as DEEPSEEK_WEB_MODEL_LABEL
 from services.resumes.listing import (
     JobContext,
     condense_latex_if_overflowing,
@@ -29,6 +28,7 @@ from services.resumes.listing import (
     generate_resume_rewrite,
     repair_latex_until_compiles,
 )
+from services.resumes.revisions import Revision, load_revision, save_revision, selection_draft
 from services.resumes.structured import load_structured_profile
 from services.resumes.resume import (
     EXAMPLE_PROFILE_KEY,
@@ -411,12 +411,17 @@ def _extract_llm_directive(content: str) -> tuple[str, str]:
     if not parts:
         return content, ""
     directive = " ".join("; ".join(parts).split())[:MAX_LLM_DIRECTIVE_CHARS]
-    return "".join(kept), directive
+    # A span cut from inside a name ("ricky (x) disappoints") leaves two spaces,
+    # and the name no longer resolves. Only spaces and tabs are collapsed: the
+    # lines after the command are kept as they were.
+    return re.sub(r"[ \t]{2,}", " ", "".join(kept)), directive
 
 
+# No bare "7": a bare number is the result count, and reading 7 as a week made
+# `.best day 7` a week of 10 while `.best 7 day` was a day of 10.
 _BEST_JOBS_WINDOW_ALIASES: dict[str, str] = {
     "day": "day", "today": "day", "d": "day", "24h": "day", "1d": "day",
-    "week": "week", "weekly": "week", "w": "week", "7d": "week", "7": "week",
+    "week": "week", "weekly": "week", "w": "week", "7d": "week",
 }
 
 
@@ -1131,8 +1136,8 @@ class CommandRouter:
             model_label = settings.openrouter_model
         elif used_provider == "nvidia":
             model_label = settings.nvidia_model
-        elif used_provider == "deepseek-web":
-            model_label = DEEPSEEK_WEB_MODEL_LABEL
+        elif used_provider == "deepseek":
+            model_label = settings.deepseek_model
         elif used_provider == "groq":
             model_label = settings.groq_model
         else:
@@ -1153,6 +1158,16 @@ class CommandRouter:
             lines.append(f"Apply URL: {job.apply_url}")
         return lines
 
+    def _revisions_dir(self) -> Path:
+        return self.config.resume_cache_dir / "revisions"
+
+    async def _replied_revision(self, message: discord.Message) -> Revision | None:
+        """The posted build whose PDF `message` replies to, if it was recorded."""
+        referenced = await self.resolve_referenced_message(message)
+        if referenced is None or not bool(getattr(getattr(referenced, "author", None), "bot", False)):
+            return None
+        return load_revision(self._revisions_dir(), getattr(referenced, "id", None))
+
     async def resolve_resume_context(
         self,
         message: discord.Message,
@@ -1168,6 +1183,19 @@ class CommandRouter:
         if not bool(getattr(referenced_author, "bot", False)):
             await message.channel.send(
                 f"Reply to an ErnestBot job listing message with `{command}` or `{slash_command}`."
+            )
+            return None
+
+        bot_pdf = bool(getattr(getattr(referenced, "author", None), "bot", False)) and any(
+            str(getattr(a, "filename", "")).lower().endswith(".pdf") for a in getattr(referenced, "attachments", None) or [])
+        if bot_pdf:
+            revision = load_revision(self._revisions_dir(), getattr(referenced, "id", None))
+            if revision is not None:
+                # A reply to a posted resume PDF: the listing it was built for.
+                return JobContext(revision.title, revision.posting_url, revision.apply_url, revision.source_message)
+            await message.channel.send(
+                "That resume was posted before replies could revise it. Reply to its job post "
+                f"with `{command} (what to change)` instead."
             )
             return None
 
@@ -1322,8 +1350,27 @@ class CommandRouter:
         if stripped_content != raw_content:
             message = _with_content(message, stripped_content)
 
+        revision = await self._replied_revision(message)
+        if revision is not None:
+            if not user_directive:
+                await message.channel.send(
+                    f"Reply to a resume PDF with `{CMD_RESUME} (what to change)`, e.g. "
+                    f"`{CMD_RESUME} (reword it and include more figures)`.",
+                    **quiet_reply_kwargs(message),
+                )
+                return True
+            if not (aggressive or strong_aggressive):
+                # The draft's own mode, unless the reply names one.
+                aggressive, strong_aggressive = revision.aggressive, revision.strong_aggressive
+
         request = await self._prepare_resume_request(message, CMD_RESUME, PRIMARY_RESUME_SLASH_COMMAND)
         if request is None:
+            return True
+        if revision is not None and revision.profile_key != request.profile_key:
+            await message.channel.send(
+                "That PDF was built from another profile; only its own profile can revise it.",
+                **request.reply_send_kwargs,
+            )
             return True
 
         settings = request.settings
@@ -1388,6 +1435,7 @@ class CommandRouter:
             # A reduced share keeps the generation pass and drops the optional
             # audits in order of cost: a cheaper resume, never a broken one.
             allowance=allowance,
+            revise_from=revision.draft if revision is not None else None,
         )
 
         if rewrite_result.status != "ok" or not rewrite_result.rewritten_resume:
@@ -1493,8 +1541,8 @@ class CommandRouter:
                     used_model = settings.openrouter_model
                 elif used_provider == "nvidia":
                     used_model = settings.nvidia_model
-                elif used_provider == "deepseek-web":
-                    used_model = DEEPSEEK_WEB_MODEL_LABEL
+                elif used_provider == "deepseek":
+                    used_model = settings.deepseek_model
                 elif used_provider == "groq":
                     used_model = settings.groq_model
                 else:
@@ -1536,11 +1584,17 @@ class CommandRouter:
                     f"{content} Note: PDF is {compile_result.page_count} pages "
                     f"(target {self.config.resume_max_pages}); auto-condense could not shrink it."
                 )
-            await message.channel.send(
+            sent = await message.channel.send(
                 content=content,
                 file=discord.File(io.BytesIO(compile_result.pdf_bytes), filename=compile_result.pdf_name),
                 **reply_send_kwargs,
             )
+            posted_selection = getattr(rewrite_result, "selection", None)
+            if posted_selection is not None and getattr(sent, "id", None) is not None:
+                save_revision(self._revisions_dir(), sent.id, Revision(
+                    job.title, job.posting_url, job.apply_url, job.source_message, request.profile_key,
+                    aggressive, strong_aggressive, user_directive, selection_draft(posted_selection),
+                ))
         else:
             failure_dump_name = None
             try:
@@ -1861,6 +1915,7 @@ class CommandRouter:
                 role_filters=job_settings["role_filters"],
                 exclusion_terms=job_settings["exclusion_terms"],
                 location=str(job_settings.get("location") or ""),
+                radius_miles=int(job_settings.get("radius_miles") or 0),
                 neural_dim=neural_dim,
                 label=scheduler_labels.BEST_JOBS_RANK,
             )
@@ -2172,9 +2227,7 @@ class CommandRouter:
         def _semantic_filter(candidates: list[dict[str, Any]]) -> list[dict[str, Any]]:
             return [
                 i for i in candidates
-                if job_service.matches_search_parameters_semantic(
-                    i, keywords, location, role_filters, threshold=sem_threshold,
-                )
+                if job_service.matches_search_parameters_semantic(i, keywords, threshold=sem_threshold)
             ]
 
         after_semantic = await self._run_interactive(

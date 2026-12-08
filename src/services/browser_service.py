@@ -7,10 +7,11 @@ import shutil
 import sqlite3
 import threading
 import time
+from collections.abc import Iterable
 from contextlib import closing
 from pathlib import Path
-
 from typing import TYPE_CHECKING
+
 from services import capacity, platform_support
 
 try:
@@ -18,9 +19,9 @@ try:
     _PLAYWRIGHT_AVAILABLE = True
 except ImportError:
     _PLAYWRIGHT_AVAILABLE = False
-
 if TYPE_CHECKING:
     from playwright.sync_api import Playwright
+
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _DEFAULT_PROFILE = str(_REPO_ROOT / "chrome_profile")
 
@@ -441,9 +442,9 @@ def _launch_context(path: str):
     # knows about branded Chrome install locations, so it fails on hosts where
     # only Chromium is present. _do_start has already resolved a real binary
     # through the platform shim, so point Playwright straight at it.
-    return _pw.chromium.launch_persistent_context(
     if _pw is None:
         raise RuntimeError("Playwright is not started")  # _do_start starts it first
+    return _pw.chromium.launch_persistent_context(
         user_data_dir=path,
         executable_path=_find_chrome(),
         headless=True,
@@ -817,6 +818,34 @@ def session_valid() -> bool:
     valid" has a fresh answer without paying for one.
     """
     return _session_valid
+
+
+# What this module's own _log lines say about the browser, for a process that
+# cannot ask is_ready() because the browser runs in another one (the MCP server).
+_LOG_DOWN = ("has been closed", "start failed", "launch failed", "chrome not ready")
+_LOG_SESSION_LOST = ("session invalid", "reddit_session expired")
+
+
+def state_from_log(lines: Iterable[str]) -> tuple[bool | None, bool | None, str]:
+    """(ready, session_valid, timestamp of the line that set ready) from log lines, oldest first.
+
+    The last "Chrome ready" line sets both, and a closed or failed line after it
+    clears ready. None means the lines say nothing either way.
+    """
+    ready: bool | None = None
+    session: bool | None = None
+    since = ""
+    for raw in lines:
+        line = raw.strip()
+        lowered = line.lower()
+        stamp = line.split(" ", 1)[0]
+        if "chrome ready" in lowered:  # "chrome not ready" does not contain it
+            ready, session, since = True, "no reddit session" not in lowered, stamp
+        elif any(marker in lowered for marker in _LOG_DOWN):
+            ready, since = False, stamp
+        elif any(marker in lowered for marker in _LOG_SESSION_LOST):
+            session = False
+    return ready, session, since
 
 
 def ensure_ready() -> bool:

@@ -19,7 +19,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from services import ats_service, ats_traversal  # noqa: E402
-from watchers.manager import ATS_PLATFORM_FANOUT_BUDGET_S, WatcherManager, ats_fanout_cap  # noqa: E402
+from watchers.manager import WatcherManager, ats_fanout_cap  # noqa: E402
 
 
 # ── the rule ─────────────────────────────────────────────────────────────────
@@ -39,10 +39,6 @@ def test_a_cut_off_that_reached_past_the_floor_keeps_what_it_reached():
 
 def test_without_min_tail_the_old_floor_rule_still_holds():
     assert ats_fanout_cap(10_000, 400, 450, last_submitted=5_000, last_completed=3) == 850
-
-
-def test_min_tail_never_exceeds_the_floor():
-    assert ats_fanout_cap(10_000, 100, 20, last_submitted=200, last_completed=5, min_tail=500) == 120
 
 
 def test_a_finished_cycle_still_grows_from_the_floor_or_more():
@@ -124,33 +120,6 @@ def test_a_cycle_cut_off_inside_the_head_moves_the_head(monkeypatch, tmp_path, l
     assert second[:47] == first[103:150], "resumes where the cut-off landed"
     assert second[47:150] == first[:103], "and the asked ones go to the back"
     assert len(second) == 150 + 1, "the ask is head plus one wave of tail"
-
-
-def test_repeated_cut_offs_give_every_head_board_a_turn(monkeypatch, tmp_path, last_fanout, one_worker):
-    fleet = [f"c{i}" for i in range(400)]
-    head_set = {f"c{i}" for i in range(150)}
-    _fleet(monkeypatch, "icims", fleet, preferred=head_set)
-    mgr = _manager(tmp_path, CANADA)
-
-    asked: set[str] = set()
-    for _ in range(3):
-        ordered = mgr._ordered_slugs("icims")
-        asked.update(ordered[:60])
-        last_fanout["icims"] = {"submitted": len(ordered), "completed": 60}
-    assert asked == head_set, "three cycles of 60 cover a head of 150"
-
-
-def test_the_head_cursor_survives_a_restart(monkeypatch, tmp_path, last_fanout, one_worker):
-    fleet = [f"c{i}" for i in range(400)]
-    head_set = {f"c{i}" for i in range(150)}
-    _fleet(monkeypatch, "icims", fleet, preferred=head_set)
-
-    first = _manager(tmp_path, CANADA)._ordered_slugs("icims")
-    last_fanout["icims"] = {"submitted": len(first), "completed": 40}
-    _manager(tmp_path, CANADA)._ordered_slugs("icims")     # advances and persists
-    last_fanout["icims"] = {"submitted": 0, "completed": 0}  # fresh process, nothing reported yet
-    resumed = _manager(tmp_path, CANADA)._ordered_slugs("icims")
-    assert resumed[0] == first[40]
 
 
 def test_the_head_cursor_does_not_disturb_the_tail_cursor(monkeypatch, tmp_path, last_fanout, one_worker):

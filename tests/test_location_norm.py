@@ -202,3 +202,29 @@ class TestPostingTitleIntegration:
             "job_url": "https://ca.linkedin.com/jobs/view/1", "_source_site": "linkedin",
         })
         assert header == "[LinkedIn/Shopify] Data Analyst (Canada - Remote)"
+
+
+# ── templates ────────────────────────────────────────────────────────────────
+
+import random  # noqa: E402
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from quality import properties as P  # noqa: E402
+
+_LOCATION_BITS = ["Toronto", "ON", "Ontario", "Canada", "CA", "Montreal", "Montréal", "QC", "Waterloo",
+                  "Remote", "Hybrid", "US", "United States", "New York", "NY", "London", "UK", "Springfield",
+                  "Store - Ellicott City", "MD", "Bengaluru", "Karnataka", "India", "Vancouver", "BC",
+                  "Anywhere", "Multiple Locations", "Mississauga", "Paris", "France", "Texas"]
+
+
+def _raw_locations(rng: random.Random):
+    def one():
+        return rng.choice([", ", ", ", " - ", " / ", " "]).join(rng.choice(_LOCATION_BITS)
+                                                             for _ in range(rng.randint(1, 3)))
+    return rng.choice([" or ", "; ", " | "]).join(one() for _ in range(rng.randint(1, 2)))
+
+
+def test_a_normalized_location_normalizes_to_itself():
+    """Rows are normalized at scrape time and again when a listing is rendered
+    or re-checked: the second pass must find the place the first one named."""
+    P.idempotent(normalize_location, _raw_locations, seeds=range(150))

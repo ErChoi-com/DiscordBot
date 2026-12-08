@@ -3,6 +3,10 @@
     "jobbot": {
       "command": "python",
       "args": ["scripts/mcp_server.py"]
+    },
+    "netautomate": {
+      "command": "node",
+      "args": ["netautomate/src/server.ts"]
     }
   }
 }

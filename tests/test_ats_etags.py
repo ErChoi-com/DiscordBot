@@ -22,6 +22,9 @@ from pathlib import Path
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+
+from quality import properties as P  # noqa: E402
 
 from services import ats_etags  # noqa: E402
 from services import ats_service as a  # noqa: E402
@@ -112,6 +115,82 @@ def _cycle(origin, platform="greenhouse", slugs=("acme",), commit=True):
 
 
 # ── the store itself ────────────────────────────────────────────────────────
+
+class _TwoPhaseModel:
+    """The store's promise in plain dicts: a validator is recorded (staged),
+    kept only if its board's rows were collected (promoted), written only on
+    commit, and read only by the next fan-out (reset). forget drops it from
+    everywhere but the disk."""
+
+    def __init__(self) -> None:
+        self.disk: dict[str, tuple[str, str]] = {}
+        self.snapshot: dict[str, tuple[str, str]] = {}
+        self.staged: dict[str, tuple[str, str, str]] = {}
+        self.pending: dict[str, tuple[str, str]] = {}
+
+    def record(self, slug, etag, last_mod):
+        self.staged[_board_url(slug)] = (slug, etag, last_mod)
+
+    def promote(self, reached):
+        moved = {url: (e, m) for url, (s, e, m) in self.staged.items() if s in reached}
+        self.pending.update(moved)
+        self.staged = {}
+        return len(moved)
+
+    def headers(self, slug):
+        etag, last_mod = self.snapshot.get(_board_url(slug), ("", ""))
+        return {k: v for k, v in (("If-None-Match", etag), ("If-Modified-Since", last_mod)) if v}
+
+
+def _board_url(slug: str) -> str:
+    return f"https://boards-api.greenhouse.io/v1/boards/{slug}/jobs"
+
+
+_ETAG_SLUGS = ["acme", "globex", "initech", "hooli"]
+
+
+def test_the_validator_store_keeps_the_two_phase_rule(tmp_path, monkeypatch):
+    """Random fan-outs against the model: whatever the order of records,
+    promotions, commits, resets and forgets, the store sends exactly the
+    validators the model says a committed, re-read board has."""
+    paths = iter(range(10**6))
+
+    def make_real():
+        monkeypatch.setattr(ats_etags, "_DB_PATH", tmp_path / f"etags{next(paths)}.db")
+        ats_etags.clear_all()
+        ats_etags.reset("greenhouse")
+        return ats_etags
+
+    def model_commit(m):
+        written = len(m.pending)
+        m.disk.update(m.pending)
+        m.pending = {}
+        return written
+
+    def model_reset(m):
+        m.staged, m.pending, m.snapshot = {}, {}, dict(m.disk)
+
+    def model_forget(m, slug):
+        for held in (m.snapshot, m.staged, m.pending):
+            held.pop(_board_url(slug), None)
+
+    validator = lambda rng: rng.choice(["", 'W/"v1"', 'W/"v2"', '"abc"'])  # noqa: E731
+    steps = [
+        P.Step("record", lambda rng: (rng.choice(_ETAG_SLUGS), validator(rng), rng.choice(["", "Tue, 01 Dec 2026"])),
+               lambda s, slug, e, m: s.record("greenhouse", slug, _board_url(slug), {"ETag": e, "Last-Modified": m}),
+               lambda m, slug, e, lm: m.record(slug, e, lm), compare=False),
+        P.Step("promote", lambda rng: (set(rng.sample(_ETAG_SLUGS, rng.randint(0, 4))),),
+               lambda s, reached: s.promote("greenhouse", reached), lambda m, reached: m.promote(reached)),
+        P.Step("commit", lambda rng: (), lambda s: s.commit("greenhouse"), model_commit),
+        P.Step("reset", lambda rng: (), lambda s: s.reset("greenhouse"), model_reset, compare=False),
+        P.Step("forget", lambda rng: (rng.choice(_ETAG_SLUGS),),
+               lambda s, slug: s.forget("greenhouse", _board_url(slug)), model_forget, compare=False),
+        P.Step("headers", lambda rng: (rng.choice(_ETAG_SLUGS),),
+               lambda s, slug: s.conditional_headers("greenhouse", _board_url(slug)), lambda m, slug: m.headers(slug)),
+    ]
+    P.stateful(make_real, _TwoPhaseModel, steps, seeds=range(120), length=(1, 40))
+
+
 
 def test_validators_are_not_readable_until_committed(monkeypatch):
     """The two-phase rule: a fetch alone must cache nothing.

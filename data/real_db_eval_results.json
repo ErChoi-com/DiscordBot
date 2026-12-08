@@ -1,0 +1,1152 @@
+{
+  "#civil-intern": [
+    {
+      "title": "Civil Litigation Attorneys",
+      "company": "grsm",
+      "location": "Sacramento, CA, US",
+      "cosine": 0.515,
+      "pass_default": false,
+      "pass_calibrated": false,
+      "head_p_relevant": 0.2572,
+      "head_prediction": "irrelevant"
+    },
+    {
+      "title": "Civil Litigation Attorneys",
+      "company": "grsm",
+      "location": "Franklin, TN, US",
+      "cosine": 0.5137,
+      "pass_default": false,
+      "pass_calibrated": false,
+      "head_p_relevant": 0.2605,
+      "head_prediction": "irrelevant"
+    },
+    {
+      "title": "Civil Litigation Attorneys",
+      "company": "grsm",
+      "location": "Jacksonville, FL, US",
+      "cosine": 0.5055,
+      "pass_default": false,
+      "pass_calibrated": false,
+      "head_p_relevant": 0.2489,
+      "head_prediction": "irrelevant"
+    },
+    {
+      "title": "Structural Engineer",
+      "company": "kleinfelder",
+      "location": "West Des Moines, IA, US",
+      "cosine": 0.6282,
+      "pass_default": true,
+      "pass_calibrated": false,
+      "head_p_relevant": 0.2584,
+      "head_prediction": "irrelevant"
+    },
+    {
+      "title": "Civil / Municipal Engineer",
+      "company": "kleinfelder",
+      "location": "Coralville, IA, US",
+      "cosine": 0.6637,
+      "pass_default": true,
+      "pass_calibrated": false,
+      "head_p_relevant": 0.2563,
+      "head_prediction": "irrelevant"
+    },
+    {
+      "title": "Civil Engineer",
+      "company": "kleinfelder",
+      "location": "Sergeant Bluff, IA, US",
+      "cosine": 0.692,
+      "pass_default": true,
+      "pass_calibrated": true,
+      "head_p_relevant": 0.2575,
+      "head_prediction": "irrelevant"
+    },
+    {
+      "title": "Civil Engineer",
+      "company": "kleinfelder",
+      "location": "Bolingbrook, IL, US",
+      "cosine": 0.6813,
+      "pass_default": true,
+      "pass_calibrated": false,
+      "head_p_relevant": 0.258,
+      "head_prediction": "irrelevant"
+    },
+    {
+      "title": "Civil Engineer",
+      "company": "framatome",
+      "location": "Pickering, ON, CA",
+      "cosine": 0.6867,
+      "pass_default": true,
+      "pass_calibrated": true,
+      "head_p_relevant": 0.2527,
+      "head_prediction": "irrelevant"
+    },
+    {
+      "title": "Civil Engineer III",
+      "company": "SIG1007SGEN",
+      "location": "Houston, TX, USA",
+      "cosine": 0.6808,
+      "pass_default": true,
+      "pass_calibrated": false,
+      "head_p_relevant": 0.2797,
+      "head_prediction": "irrelevant"
+    },
+    {
+      "title": "Civil General Foreman",
+      "company": "SIG1007SGEN",
+      "location": "Lake Village, AR, USA",
+      "cosine": 0.6155,
+      "pass_default": true,
+      "pass_calibrated": false,
+      "head_p_relevant": 0.2756,
+      "head_prediction": "irrelevant"
+    },
+    {
+      "title": "Water + Environment Student Intern - Civil (Summer 2027)",
+      "company": "GRE1051GREH",
+      "location": "Atlanta, GA, USA",
+      "cosine": 0.7743,
+      "pass_default": true,
+      "pass_calibrated": true,
+      "head_p_relevant": 0.1639,
+      "head_prediction": "irrelevant"
+    },
+    {
+      "title": "Land Planning Student Intern - Civil (Summer 2027)",
+      "company": "GRE1051GREH",
+      "location": "Nashville, TN, USA",
+      "cosine": 0.7702,
+      "pass_default": true,
+      "pass_calibrated": true,
+      "head_p_relevant": 0.1592,
+      "head_prediction": "irrelevant"
+    },
+    {
+      "title": "Structural Engineer (Buildings) - 10+ Years of Experience",
+      "company": "AYR1000AYRES",
+      "location": "Eau Claire, WI, USA",
+      "cosine": 0.677,
+      "pass_default": true,
+      "pass_calibrated": false,
+      "head_p_relevant": 0.2667,
+      "head_prediction": "irrelevant"
+    },
+    {
+      "title": "Entry-level Civil Engineer",
+      "company": "AYR1000AYRES",
+      "location": "Raleigh, NC, USA",
+      "cosine": 0.6962,
+      "pass_default": true,
+      "pass_calibrated": true,
+      "head_p_relevant": 0.231,
+      "head_prediction": "irrelevant"
+    },
+    {
+      "title": "Civil/Structural Engineer",
+      "company": "EIC1000EICH",
+      "location": "Ferndale, WA, USA",
+      "cosine": 0.715,
+      "pass_default": true,
+      "pass_calibrated": true,
+      "head_p_relevant": 0.2484,
+      "head_prediction": "irrelevant"
+    },
+    {
+      "title": "Senior Structural Engineer",
+      "company": "LIT1004LDAC",
+      "location": "Orlando, FL, USA",
+      "cosine": 0.6469,
+      "pass_default": true,
+      "pass_calibrated": false,
+      "head_p_relevant": 0.2518,
+      "head_prediction": "irrelevant"
+    },
+    {
+      "title": "Civil-Site Assistant Engineer CM",
+      "company": "GAI1001GAII",
+      "location": "Poughkeepsie, NY, USA",
+      "cosine": 0.6892,
+      "pass_default": true,
+      "pass_calibrated": true,
+      "head_p_relevant": 0.2667,
+      "head_prediction": "irrelevant"
+    },
+    {
+      "title": "Senior Engineer - Civils",
+      "company": "careers-johnsiskandson",
+      "location": "Blanchardstown, IE",
+      "cosine": 0.6673,
+      "pass_default": true,
+      "pass_calibrated": false,
+      "head_p_relevant": 0.2746,
+      "head_prediction": "irrelevant"
+    },
+    {
+      "title": "Designer (AutoCAD Civil 3D)",
+      "company": "careers-geosyntec",
+      "location": "Orlando, FL, US",
+      "cosine": 0.6152,
+      "pass_default": true,
+      "pass_calibrated": false,
+      "head_p_relevant": 0.3358,
+      "head_prediction": "irrelevant"
+    },
+    {
+      "title": "Principal Marine Structural Engineer",
+      "company": "careers-geosyntec",
+      "location": "Seattle, WA, US",
+      "cosine": 0.5893,
+      "pass_default": true,
+      "pass_calibrated": false,
+      "head_p_relevant": 0.2961,
+      "head_prediction": "irrelevant"
+    },
+    {
+      "title": "Senior Civil Engineer",
+      "company": "careers-geosyntec",
+      "location": "Blue Bell, PA, US",
+      "cosine": 0.6426,
+      "pass_default": true,
+      "pass_calibrated": false,
+      "head_p_relevant": 0.2934,
+      "head_prediction": "irrelevant"
+    },
+    {
+      "title": "Senior Civil Engineer",
+      "company": "careers-geosyntec",
+      "location": "Pennington, NJ, US",
+      "cosine": 0.6357,
+      "pass_default": true,
+      "pass_calibrated": false,
+      "head_p_relevant": 0.2972,
+      "head_prediction": "irrelevant"
+    },
+    {
+      "title": "Civil or Geotechnical Engineer",
+      "company": "careers-geosyntec",
+      "location": "Columbia, MD, US",
+      "cosine": 0.6686,
+      "pass_default": true,
+      "pass_calibrated": false,
+      "head_p_relevant": 0.286,
+      "head_prediction": "irrelevant"
+    },
+    {
+      "title": "Senior Engineer (Civil Engineering)",
+      "company": "systra",
+      "location": "Lancashire-Manchester, UK",
+      "cosine": 0.6294,
+      "pass_default": true,
+      "pass_calibrated": false,
+      "head_p_relevant": 0.2772,
+      "head_prediction": "irrelevant"
+    },
+    {
+      "title": "RN Cardiac Cath-Structural Heart",
+      "company": "southcoast",
+      "location": "Fall River, MA, US",
+      "cosine": 0.5161,
+      "pass_default": false,
+      "pass_calibrated": false,
+      "head_p_relevant": 0.2544,
+      "head_prediction": "irrelevant"
+    }
+  ],
+  "#qa-engineer": [
+    {
+      "title": "Premium Audit Quality Assurance Analyst",
+      "company": "amtrustgroup",
+      "location": "US",
+      "cosine": 0.5573,
+      "pass_default": true,
+      "pass_calibrated": false,
+      "head_p_relevant": 0.4984,
+      "head_prediction": "irrelevant"
+    },
+    {
+      "title": "Principal NPI Test Engineer",
+      "company": "semtech",
+      "location": "CAN - Burlington, ON",
+      "cosine": 0.5955,
+      "pass_default": true,
+      "pass_calibrated": false,
+      "head_p_relevant": 0.4622,
+      "head_prediction": "irrelevant"
+    },
+    {
+      "title": "Professional, Quality Assurance Engineering",
+      "company": "fiserv",
+      "location": "Chennai, India",
+      "cosine": 0.7301,
+      "pass_default": true,
+      "pass_calibrated": true,
+      "head_p_relevant": 0.4941,
+      "head_prediction": "irrelevant"
+    },
+    {
+      "title": "Quality Assurance Technician 2nd Shift",
+      "company": "QUV1000QUVP",
+      "location": "Sugar Land, TX, USA",
+      "cosine": 0.6869,
+      "pass_default": true,
+      "pass_calibrated": false,
+      "head_p_relevant": 0.4842,
+      "head_prediction": "irrelevant"
+    },
+    {
+      "title": "Quality Assurance Engineer",
+      "company": "HAN1015HFCU",
+      "location": "Littleton, MA, USA",
+      "cosine": 0.7035,
+      "pass_default": true,
+      "pass_calibrated": true,
+      "head_p_relevant": 0.4857,
+      "head_prediction": "irrelevant"
+    },
+    {
+      "title": "Quality Assurance Officer - Sales Operations",
+      "company": "ORA1000OLCC",
+      "location": "Las Vegas, NV, USA",
+      "cosine": 0.6312,
+      "pass_default": true,
+      "pass_calibrated": false,
+      "head_p_relevant": 0.5221,
+      "head_prediction": "relevant"
+    },
+    {
+      "title": "Quality Assurance/Closing Officer-Vacation Ownership Sales",
+      "company": "ORA1000OLCC",
+      "location": "Kissimmee, FL, USA",
+      "cosine": 0.6319,
+      "pass_default": true,
+      "pass_calibrated": false,
+      "head_p_relevant": 0.4887,
+      "head_prediction": "irrelevant"
+    },
+    {
+      "title": "\u200bTest Engineer Senior",
+      "company": "APP1013ARSS",
+      "location": "Jbsa Lackland, TX, USA",
+      "cosine": 0.5985,
+      "pass_default": true,
+      "pass_calibrated": false,
+      "head_p_relevant": 0.4634,
+      "head_prediction": "irrelevant"
+    },
+    {
+      "title": "QA Specialist III",
+      "company": "gilead",
+      "location": "United States - California - El Segundo",
+      "cosine": 0.6516,
+      "pass_default": true,
+      "pass_calibrated": false,
+      "head_p_relevant": 0.4505,
+      "head_prediction": "irrelevant"
+    },
+    {
+      "title": "Electrical QA/QC",
+      "company": "careers-primecontrols",
+      "location": "Mesa, AZ, US",
+      "cosine": 0.6576,
+      "pass_default": true,
+      "pass_calibrated": false,
+      "head_p_relevant": 0.4603,
+      "head_prediction": "irrelevant"
+    },
+    {
+      "title": "Senior QA Specialist",
+      "company": "ptc",
+      "location": "Pune, India",
+      "cosine": 0.7454,
+      "pass_default": true,
+      "pass_calibrated": true,
+      "head_p_relevant": 0.524,
+      "head_prediction": "relevant"
+    },
+    {
+      "title": "Intern, QA IT",
+      "company": "ilitch",
+      "location": "Detroit, MI",
+      "cosine": 0.6569,
+      "pass_default": true,
+      "pass_calibrated": false,
+      "head_p_relevant": 0.2967,
+      "head_prediction": "irrelevant"
+    },
+    {
+      "title": "Technical Lead (QAD)",
+      "company": "valmont",
+      "location": "2 Locations",
+      "cosine": 0.5986,
+      "pass_default": true,
+      "pass_calibrated": false,
+      "head_p_relevant": 0.4542,
+      "head_prediction": "irrelevant"
+    },
+    {
+      "title": "QA Engineering Manager",
+      "company": "guard",
+      "location": "Parsippany, NJ, US",
+      "cosine": 0.7172,
+      "pass_default": true,
+      "pass_calibrated": true,
+      "head_p_relevant": 0.4537,
+      "head_prediction": "irrelevant"
+    },
+    {
+      "title": "Sr. Spclst, Quality Assurance",
+      "company": "msd",
+      "location": "AUT - Vienna - Vienna (Siemensstrasse)",
+      "cosine": 0.5627,
+      "pass_default": true,
+      "pass_calibrated": false,
+      "head_p_relevant": 0.524,
+      "head_prediction": "relevant"
+    },
+    {
+      "title": "Practicante de Quality Assurance \u2013 LATAM",
+      "company": "gehc",
+      "location": "COL01-01-Bogota-Av Cra. 72 No 80-94",
+      "cosine": 0.5887,
+      "pass_default": true,
+      "pass_calibrated": false,
+      "head_p_relevant": 0.4386,
+      "head_prediction": "irrelevant"
+    },
+    {
+      "title": "Agile Test Engineer - Live AI (m/f/n)",
+      "company": "eset",
+      "location": "2 Locations",
+      "cosine": 0.5569,
+      "pass_default": true,
+      "pass_calibrated": false,
+      "head_p_relevant": 0.5085,
+      "head_prediction": "relevant"
+    },
+    {
+      "title": "Senior Software and Firmware QA Engineer",
+      "company": "mksinst",
+      "location": "India Bangalore Whitefield",
+      "cosine": 0.719,
+      "pass_default": true,
+      "pass_calibrated": true,
+      "head_p_relevant": 0.5177,
+      "head_prediction": "relevant"
+    },
+    {
+      "title": "QA Technician, 3rd Shift",
+      "company": "califiafarms",
+      "location": "Bakersfield, CA, US",
+      "cosine": 0.6693,
+      "pass_default": true,
+      "pass_calibrated": false,
+      "head_p_relevant": 0.4827,
+      "head_prediction": "irrelevant"
+    },
+    {
+      "title": "QA Technician, 2nd Shift",
+      "company": "califiafarms",
+      "location": "Bakersfield, CA, US",
+      "cosine": 0.6619,
+      "pass_default": true,
+      "pass_calibrated": false,
+      "head_p_relevant": 0.4705,
+      "head_prediction": "irrelevant"
+    },
+    {
+      "title": "QA Technician, 1st Shift",
+      "company": "califiafarms",
+      "location": "Bakersfield, CA, US",
+      "cosine": 0.6671,
+      "pass_default": true,
+      "pass_calibrated": false,
+      "head_p_relevant": 0.4635,
+      "head_prediction": "irrelevant"
+    },
+    {
+      "title": "Quality Assurance Specialist - fixed term contract",
+      "company": "zentiva",
+      "location": "",
+      "cosine": 0.5886,
+      "pass_default": true,
+      "pass_calibrated": false,
+      "head_p_relevant": 0.4146,
+      "head_prediction": "irrelevant"
+    },
+    {
+      "title": "Cobb - QA Inspector",
+      "company": "tysonfoods",
+      "location": "Tennessee Hatchery - Lafayette, Tennessee",
+      "cosine": 0.6214,
+      "pass_default": true,
+      "pass_calibrated": false,
+      "head_p_relevant": 0.4784,
+      "head_prediction": "irrelevant"
+    },
+    {
+      "title": "SOC Quality Assurance Lead - US Based",
+      "company": "dxctechnology",
+      "location": "USA - DE - ANY CITY",
+      "cosine": 0.6207,
+      "pass_default": true,
+      "pass_calibrated": false,
+      "head_p_relevant": 0.5913,
+      "head_prediction": "relevant"
+    },
+    {
+      "title": "Test Engineer, Senior",
+      "company": "careers-americansystems",
+      "location": "Orlando, FL, US",
+      "cosine": 0.5562,
+      "pass_default": true,
+      "pass_calibrated": false,
+      "head_p_relevant": 0.5009,
+      "head_prediction": "relevant"
+    }
+  ],
+  "#physics-intern": [
+    {
+      "title": "Physics Teacher",
+      "company": "STP1001STPS",
+      "location": "Concord, NH, USA",
+      "cosine": 0.5889,
+      "pass_default": true,
+      "pass_calibrated": false,
+      "head_p_relevant": 0.3528,
+      "head_prediction": "irrelevant"
+    },
+    {
+      "title": "Experienced Optical Assistant",
+      "company": "hakimgroup",
+      "location": "West Sussex-Horsham, UK",
+      "cosine": 0.4994,
+      "pass_default": false,
+      "pass_calibrated": false,
+      "head_p_relevant": 0.3104,
+      "head_prediction": "irrelevant"
+    },
+    {
+      "title": "Optical Assistant",
+      "company": "hakimgroup",
+      "location": "Essex-Epping, UK",
+      "cosine": 0.4994,
+      "pass_default": false,
+      "pass_calibrated": false,
+      "head_p_relevant": 0.3147,
+      "head_prediction": "irrelevant"
+    },
+    {
+      "title": "Research Associate (Computer Science/Computer Engineering/Electrical/Electronic Engineering/Physics)",
+      "company": "ntu",
+      "location": "NTU Main Campus, Singapore",
+      "cosine": 0.567,
+      "pass_default": true,
+      "pass_calibrated": false,
+      "head_p_relevant": 0.3875,
+      "head_prediction": "irrelevant"
+    },
+    {
+      "title": "Principal Electro-Optical Integration & Test Engineer",
+      "company": "globalhr",
+      "location": "US-AZ-TUCSON-9070 ~ 9070 S Rita Rd ~ BLDG 9070",
+      "cosine": 0.5616,
+      "pass_default": true,
+      "pass_calibrated": false,
+      "head_p_relevant": 0.3779,
+      "head_prediction": "irrelevant"
+    },
+    {
+      "title": "Principal Optical Engineer",
+      "company": "globalhr",
+      "location": "US-TX-MCKINNEY-513WB ~ 2501 W University Dr ~ WING B BLDG",
+      "cosine": 0.5657,
+      "pass_default": true,
+      "pass_calibrated": false,
+      "head_p_relevant": 0.3693,
+      "head_prediction": "irrelevant"
+    },
+    {
+      "title": "Supplier Commodity Manager - Optics (Hybrid)",
+      "company": "cisco",
+      "location": "3 Locations",
+      "cosine": 0.4906,
+      "pass_default": false,
+      "pass_calibrated": false,
+      "head_p_relevant": 0.3284,
+      "head_prediction": "irrelevant"
+    },
+    {
+      "title": "Adjunct Instructor of Physics",
+      "company": "0d6a119c-4b29-473d-aa54-b44806014631",
+      "location": "Grand Rapids, MI, US",
+      "cosine": 0.6669,
+      "pass_default": true,
+      "pass_calibrated": false,
+      "head_p_relevant": 0.2625,
+      "head_prediction": "irrelevant"
+    },
+    {
+      "title": "Assistant Professor of Physics",
+      "company": "0d6a119c-4b29-473d-aa54-b44806014631",
+      "location": "Grand Rapids, MI, US",
+      "cosine": 0.6741,
+      "pass_default": true,
+      "pass_calibrated": false,
+      "head_p_relevant": 0.2568,
+      "head_prediction": "irrelevant"
+    },
+    {
+      "title": "Graduate - Upstream - Geophysics - AZ",
+      "company": "bpinternational",
+      "location": "Azerbaijan - Baku",
+      "cosine": 0.5533,
+      "pass_default": true,
+      "pass_calibrated": false,
+      "head_p_relevant": 0.3775,
+      "head_prediction": "irrelevant"
+    },
+    {
+      "title": "Engineer II-IV, Reactor Physics",
+      "company": "xenergy",
+      "location": "Rockville, MD",
+      "cosine": 0.5933,
+      "pass_default": true,
+      "pass_calibrated": false,
+      "head_p_relevant": 0.2826,
+      "head_prediction": "irrelevant"
+    },
+    {
+      "title": "Program Management Intern, Silicon Photonics (Summer 2027)",
+      "company": "globalfoundries",
+      "location": "Malta, New York, United States of America",
+      "cosine": 0.6531,
+      "pass_default": true,
+      "pass_calibrated": false,
+      "head_p_relevant": 0.3065,
+      "head_prediction": "irrelevant"
+    },
+    {
+      "title": "Device Engineering Intern, Silicon Photonics (Summer 2027)",
+      "company": "globalfoundries",
+      "location": "Malta, New York, United States of America",
+      "cosine": 0.6541,
+      "pass_default": true,
+      "pass_calibrated": false,
+      "head_p_relevant": 0.3101,
+      "head_prediction": "irrelevant"
+    },
+    {
+      "title": "Silicon Photonics Process Integration Intern (Summer 2027)",
+      "company": "globalfoundries",
+      "location": "Malta, New York, United States of America",
+      "cosine": 0.6502,
+      "pass_default": true,
+      "pass_calibrated": false,
+      "head_p_relevant": 0.2953,
+      "head_prediction": "irrelevant"
+    },
+    {
+      "title": "SMTS Quantum Etch Engineer",
+      "company": "globalfoundries",
+      "location": "Malta, New York, United States of America",
+      "cosine": 0.5168,
+      "pass_default": false,
+      "pass_calibrated": false,
+      "head_p_relevant": 0.342,
+      "head_prediction": "irrelevant"
+    },
+    {
+      "title": "Silicon Photonics - Reference Design Engineer",
+      "company": "globalfoundries",
+      "location": "BANGALORE, Karnataka, India",
+      "cosine": 0.519,
+      "pass_default": false,
+      "pass_calibrated": false,
+      "head_p_relevant": 0.4245,
+      "head_prediction": "irrelevant"
+    },
+    {
+      "title": "Quantum PDK Design Manual Engineer",
+      "company": "globalfoundries",
+      "location": "Malta, New York, United States of America; Essex Junction, Vermont, United States of America",
+      "cosine": 0.5385,
+      "pass_default": false,
+      "pass_calibrated": false,
+      "head_p_relevant": 0.3549,
+      "head_prediction": "irrelevant"
+    },
+    {
+      "title": "Quantum PDK Design Enablement Engineer",
+      "company": "globalfoundries",
+      "location": "Malta, New York, United States of America; Essex Junction, Vermont, United States of America",
+      "cosine": 0.5495,
+      "pass_default": false,
+      "pass_calibrated": false,
+      "head_p_relevant": 0.352,
+      "head_prediction": "irrelevant"
+    },
+    {
+      "title": "Quantum PDK Design Enablement Engineer",
+      "company": "globalfoundries",
+      "location": "Malta, New York, United States of America; Essex Junction, Vermont, United States of America",
+      "cosine": 0.5495,
+      "pass_default": false,
+      "pass_calibrated": false,
+      "head_p_relevant": 0.352,
+      "head_prediction": "irrelevant"
+    },
+    {
+      "title": "Testsite Engineer, Quantum",
+      "company": "globalfoundries",
+      "location": "Malta, New York, United States of America; Essex Junction, Vermont, United States of America",
+      "cosine": 0.5633,
+      "pass_default": true,
+      "pass_calibrated": false,
+      "head_p_relevant": 0.3484,
+      "head_prediction": "irrelevant"
+    },
+    {
+      "title": "Quantum PDK OPC Engineer",
+      "company": "globalfoundries",
+      "location": "Malta, New York, United States of America; Essex Junction, Vermont, United States of America",
+      "cosine": 0.5448,
+      "pass_default": false,
+      "pass_calibrated": false,
+      "head_p_relevant": 0.3486,
+      "head_prediction": "irrelevant"
+    },
+    {
+      "title": "Senior Member of Technical Staff (SMTS) \u2013 Quantum Materials & Thin Films Engineering",
+      "company": "globalfoundries",
+      "location": "Essex Junction, Vermont, United States of America; Malta, New York, United States of America",
+      "cosine": 0.6101,
+      "pass_default": true,
+      "pass_calibrated": false,
+      "head_p_relevant": 0.3627,
+      "head_prediction": "irrelevant"
+    },
+    {
+      "title": "PMTS Superconducting Quantum Engineer",
+      "company": "globalfoundries",
+      "location": "Essex Junction, Vermont, United States of America",
+      "cosine": 0.571,
+      "pass_default": true,
+      "pass_calibrated": false,
+      "head_p_relevant": 0.3313,
+      "head_prediction": "irrelevant"
+    },
+    {
+      "title": "Physics AI Scientist III",
+      "company": "appliedmaterials",
+      "location": "Santa Clara, CA",
+      "cosine": 0.6087,
+      "pass_default": true,
+      "pass_calibrated": false,
+      "head_p_relevant": 0.4064,
+      "head_prediction": "irrelevant"
+    },
+    {
+      "title": "Full professor in quantum algorithms and quantum software",
+      "company": "fa-eosd-saasfaprod1.fa.ocs.oraclecloud.com",
+      "location": "Odense M, Denmark, DK",
+      "cosine": 0.5059,
+      "pass_default": false,
+      "pass_calibrated": false,
+      "head_p_relevant": 0.3941,
+      "head_prediction": "irrelevant"
+    }
+  ],
+  "#biomed-intern": [
+    {
+      "title": "Biomedical Technician I - Santa Fe Springs, CA",
+      "company": "INF1015INFUS",
+      "location": "Santa Fe Springs, CA, USA",
+      "cosine": 0.6139,
+      "pass_default": true,
+      "pass_calibrated": false,
+      "head_p_relevant": 0.2536,
+      "head_prediction": "irrelevant"
+    },
+    {
+      "title": "Clinical Engineering Supervisor",
+      "company": "agiliti",
+      "location": "Signature Healthcare Brockton Hospital",
+      "cosine": 0.6638,
+      "pass_default": true,
+      "pass_calibrated": false,
+      "head_p_relevant": 0.1845,
+      "head_prediction": "irrelevant"
+    },
+    {
+      "title": "Clinical Engineer - Radiology Anatomic Modeling Unit",
+      "company": "mc",
+      "location": "Rochester, MN, United States",
+      "cosine": 0.6215,
+      "pass_default": true,
+      "pass_calibrated": false,
+      "head_p_relevant": 0.2113,
+      "head_prediction": "irrelevant"
+    },
+    {
+      "title": "Biomedical Equipment Technician",
+      "company": "27ed468a-cd1b-44c2-bdaa-45dde014af03",
+      "location": "Long Beach, CA, US",
+      "cosine": 0.6147,
+      "pass_default": true,
+      "pass_calibrated": false,
+      "head_p_relevant": 0.3063,
+      "head_prediction": "irrelevant"
+    },
+    {
+      "title": "PCT Patent Analyst - Biomedical Engineering",
+      "company": "clarivate",
+      "location": "6 Locations",
+      "cosine": 0.6016,
+      "pass_default": true,
+      "pass_calibrated": false,
+      "head_p_relevant": 0.3467,
+      "head_prediction": "irrelevant"
+    },
+    {
+      "title": "Manager-Scientific Research: Biomedical Systems Core",
+      "company": "stjude",
+      "location": "Memphis, TN",
+      "cosine": 0.6175,
+      "pass_default": true,
+      "pass_calibrated": false,
+      "head_p_relevant": 0.2347,
+      "head_prediction": "irrelevant"
+    },
+    {
+      "title": "Associate Program Officer - Biomedical and Health Sciences Program",
+      "company": "nas",
+      "location": "Keck Center",
+      "cosine": 0.5817,
+      "pass_default": true,
+      "pass_calibrated": false,
+      "head_p_relevant": 0.2882,
+      "head_prediction": "irrelevant"
+    },
+    {
+      "title": "Biomedical Equipment Technician II",
+      "company": "commonspirit",
+      "location": "",
+      "cosine": 0.6053,
+      "pass_default": true,
+      "pass_calibrated": false,
+      "head_p_relevant": 0.2828,
+      "head_prediction": "irrelevant"
+    },
+    {
+      "title": "Program Officer, Medical Devices (12-month LTE)",
+      "company": "gatesfoundation",
+      "location": "New Delhi, India",
+      "cosine": 0.5773,
+      "pass_default": true,
+      "pass_calibrated": false,
+      "head_p_relevant": 0.3328,
+      "head_prediction": "irrelevant"
+    },
+    {
+      "title": "Biomedical Tech Intern",
+      "company": "jeffersonhealth",
+      "location": "2 Locations",
+      "cosine": 0.7116,
+      "pass_default": true,
+      "pass_calibrated": true,
+      "head_p_relevant": 0.188,
+      "head_prediction": "irrelevant"
+    },
+    {
+      "title": "Medical Device Assembler I",
+      "company": "bostonscientific",
+      "location": "Maple Grove, United States |  N/A",
+      "cosine": 0.607,
+      "pass_default": true,
+      "pass_calibrated": false,
+      "head_p_relevant": 0.2647,
+      "head_prediction": "irrelevant"
+    },
+    {
+      "title": "Biomedical Technician",
+      "company": "fa-epvs-saasfaprod1.fa.ocs.oraclecloud.com",
+      "location": "Dubai, United Arab Emirates, AE",
+      "cosine": 0.6173,
+      "pass_default": true,
+      "pass_calibrated": false,
+      "head_p_relevant": 0.2778,
+      "head_prediction": "irrelevant"
+    },
+    {
+      "title": "Auditor, Medical Devices - Full-Time",
+      "company": "hcog.fa.em2.oraclecloud.com",
+      "location": "United States, US",
+      "cosine": 0.4996,
+      "pass_default": false,
+      "pass_calibrated": false,
+      "head_p_relevant": 0.2937,
+      "head_prediction": "irrelevant"
+    },
+    {
+      "title": "Biomedical Engineering Tech II",
+      "company": "aa067",
+      "location": "Irvine, California, United States",
+      "cosine": 0.6755,
+      "pass_default": true,
+      "pass_calibrated": false,
+      "head_p_relevant": 0.2599,
+      "head_prediction": "irrelevant"
+    }
+  ],
+  "#mech-aero-intern": [
+    {
+      "title": "Aerospace Welder - Tech 2",
+      "company": "careers-heli-one",
+      "location": "Richmond, BC, CA",
+      "cosine": 0.5994,
+      "pass_default": true,
+      "pass_calibrated": false,
+      "head_p_relevant": 0.3258,
+      "head_prediction": "irrelevant"
+    },
+    {
+      "title": "Mechanical Design Engineer",
+      "company": "true-talent-solutions-partners",
+      "location": "San Francisco",
+      "cosine": 0.6953,
+      "pass_default": true,
+      "pass_calibrated": true,
+      "head_p_relevant": 0.3562,
+      "head_prediction": "irrelevant"
+    },
+    {
+      "title": "Mechanical Engineer (Ph.D.)",
+      "company": "exponent",
+      "location": "Philadelphia, PA, US",
+      "cosine": 0.6494,
+      "pass_default": true,
+      "pass_calibrated": true,
+      "head_p_relevant": 0.2951,
+      "head_prediction": "irrelevant"
+    },
+    {
+      "title": "Senior Mechanical Designer",
+      "company": "mitel",
+      "location": "Ottawa",
+      "cosine": 0.6853,
+      "pass_default": true,
+      "pass_calibrated": true,
+      "head_p_relevant": 0.3177,
+      "head_prediction": "irrelevant"
+    },
+    {
+      "title": "Mechanical Engineer",
+      "company": "iko",
+      "location": "Chester, SC",
+      "cosine": 0.6513,
+      "pass_default": true,
+      "pass_calibrated": true,
+      "head_p_relevant": 0.2958,
+      "head_prediction": "irrelevant"
+    },
+    {
+      "title": "Mid-Career Mechanical Systems Engineer (Multiple Openings)",
+      "company": "bnh",
+      "location": "Arnold AFB, TN, US",
+      "cosine": 0.6604,
+      "pass_default": true,
+      "pass_calibrated": true,
+      "head_p_relevant": 0.2807,
+      "head_prediction": "irrelevant"
+    },
+    {
+      "title": "Mechanical Engineering Technician - Casting Repair Trainer.",
+      "company": "WIL1006WI",
+      "location": "Ogden, UT, USA",
+      "cosine": 0.6792,
+      "pass_default": true,
+      "pass_calibrated": true,
+      "head_p_relevant": 0.2475,
+      "head_prediction": "irrelevant"
+    },
+    {
+      "title": "Project Engineer - Aerospace/Defense",
+      "company": "WIL1006WI",
+      "location": "Pontiac, MI, USA",
+      "cosine": 0.6601,
+      "pass_default": true,
+      "pass_calibrated": true,
+      "head_p_relevant": 0.2661,
+      "head_prediction": "irrelevant"
+    },
+    {
+      "title": "Aerospace Energetics Engineer",
+      "company": "WIL1006WI",
+      "location": "Pontiac, MI, USA",
+      "cosine": 0.6519,
+      "pass_default": true,
+      "pass_calibrated": true,
+      "head_p_relevant": 0.2697,
+      "head_prediction": "irrelevant"
+    },
+    {
+      "title": "Senior Mechanical Engineer - Industrial Market",
+      "company": "GRE1051GREH",
+      "location": "Buford, GA, USA",
+      "cosine": 0.6243,
+      "pass_default": true,
+      "pass_calibrated": false,
+      "head_p_relevant": 0.3022,
+      "head_prediction": "irrelevant"
+    },
+    {
+      "title": "FACILITIES TECHNICIAN - MECHANICAL/ELECTRICAL",
+      "company": "CAR1060CRTM",
+      "location": "Rosedale, MD, USA",
+      "cosine": 0.5615,
+      "pass_default": true,
+      "pass_calibrated": false,
+      "head_p_relevant": 0.2835,
+      "head_prediction": "irrelevant"
+    },
+    {
+      "title": "Mechanical Engineer",
+      "company": "EIC1000EICH",
+      "location": "Ferndale, WA, USA",
+      "cosine": 0.6629,
+      "pass_default": true,
+      "pass_calibrated": true,
+      "head_p_relevant": 0.2739,
+      "head_prediction": "irrelevant"
+    },
+    {
+      "title": "Data Center Project Manager-Mechanical",
+      "company": "enfra",
+      "location": "West Memphis, AR, US",
+      "cosine": 0.4973,
+      "pass_default": false,
+      "pass_calibrated": false,
+      "head_p_relevant": 0.3545,
+      "head_prediction": "irrelevant"
+    },
+    {
+      "title": "Mechanical Engineer PE II",
+      "company": "enfra",
+      "location": "Westmont, IL, US",
+      "cosine": 0.6232,
+      "pass_default": true,
+      "pass_calibrated": false,
+      "head_p_relevant": 0.2845,
+      "head_prediction": "irrelevant"
+    },
+    {
+      "title": "Mechanical Engineer PE II",
+      "company": "enfra",
+      "location": "Salt Lake City, UT, US",
+      "cosine": 0.6368,
+      "pass_default": true,
+      "pass_calibrated": false,
+      "head_p_relevant": 0.2879,
+      "head_prediction": "irrelevant"
+    },
+    {
+      "title": "Mechanical Engineer - Davis Besse Nuclear Power Plant",
+      "company": "vst",
+      "location": "Oak Harbor, Ohio",
+      "cosine": 0.6379,
+      "pass_default": true,
+      "pass_calibrated": false,
+      "head_p_relevant": 0.2728,
+      "head_prediction": "irrelevant"
+    },
+    {
+      "title": "Mechanical Assistant Project Manager",
+      "company": "careers-emcorgroup",
+      "location": "Raleigh, NC, US",
+      "cosine": 0.5897,
+      "pass_default": true,
+      "pass_calibrated": false,
+      "head_p_relevant": 0.2981,
+      "head_prediction": "irrelevant"
+    },
+    {
+      "title": "Mechanical Engineer - Davis Besse Nuclear Power Plant",
+      "company": "vst",
+      "location": "Oak Harbor, Ohio",
+      "cosine": 0.6379,
+      "pass_default": true,
+      "pass_calibrated": false,
+      "head_p_relevant": 0.2728,
+      "head_prediction": "irrelevant"
+    },
+    {
+      "title": "Industrial Electromechanical Technician",
+      "company": "teasdalelatinfoods",
+      "location": "Louisville, KY",
+      "cosine": 0.5605,
+      "pass_default": true,
+      "pass_calibrated": false,
+      "head_p_relevant": 0.2564,
+      "head_prediction": "irrelevant"
+    },
+    {
+      "title": "Mechanical Engineer Intern - Test Solutions",
+      "company": "globalhr",
+      "location": "US-TX-MCKINNEY-513PW ~ 2501 W University Dr ~ PW BLDG",
+      "cosine": 0.7596,
+      "pass_default": true,
+      "pass_calibrated": true,
+      "head_p_relevant": 0.2903,
+      "head_prediction": "irrelevant"
+    },
+    {
+      "title": "Aerospace Engineer",
+      "company": "careers-americansystems",
+      "location": "Patuxent River, MD, US",
+      "cosine": 0.647,
+      "pass_default": true,
+      "pass_calibrated": true,
+      "head_p_relevant": 0.2978,
+      "head_prediction": "irrelevant"
+    },
+    {
+      "title": "Mechanical/ Piping Engineer",
+      "company": "aurecongroup",
+      "location": "2 Locations",
+      "cosine": 0.6369,
+      "pass_default": true,
+      "pass_calibrated": false,
+      "head_p_relevant": 0.2949,
+      "head_prediction": "irrelevant"
+    },
+    {
+      "title": "Research Assistant (Mechanical Engineering / Robotics / Mechatronics)",
+      "company": "ntu",
+      "location": "NTU Main Campus, Singapore",
+      "cosine": 0.6857,
+      "pass_default": true,
+      "pass_calibrated": true,
+      "head_p_relevant": 0.2816,
+      "head_prediction": "irrelevant"
+    },
+    {
+      "title": "Senior Project Engineer  (Mechanical)",
+      "company": "gea",
+      "location": "Oakdale",
+      "cosine": 0.6162,
+      "pass_default": true,
+      "pass_calibrated": false,
+      "head_p_relevant": 0.2734,
+      "head_prediction": "irrelevant"
+    },
+    {
+      "title": "Adjunct Instructor, Mechanical Production Technology",
+      "company": "jjc",
+      "location": "Main Campus, Joliet, IL",
+      "cosine": 0.6152,
+      "pass_default": true,
+      "pass_calibrated": false,
+      "head_p_relevant": 0.2468,
+      "head_prediction": "irrelevant"
+    }
+  ]
+}

@@ -14,7 +14,9 @@ import time
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
+from quality import properties as P
 from services import job_service
 from state.store import RuntimeStore
 from watchers.manager import WatcherManager
@@ -432,3 +434,98 @@ def test_company_dedupe_exhaustive_stress_matrix():
             f.result()
 
 
+# ── Properties: the rules every company comparison and every dedupe keeps ────
+#
+# The pair lists above are judgments (Square is not Square Enix); these are the
+# rules those judgments sit inside, checked over generated names and rows.
+
+_NAMES = sorted({name for pair in [("Square", "Square Enix"), ("American", "American Airlines"), ("Ford", "Oxford"),
+                                   ("Apple", "Pineapple"), ("Meta", "Metabolics"), ("Hitachi Energy", "Hitachi Rail"),
+                                   ("Google", "Google LLC"), ("The Boeing Company", "Boeing"), ("BlackRock", "Black Rock"),
+                                   ("Amazon", "Amazon.com"), ("PwC", "PwC Canada"), ("Go", "Google"), ("EA", "Clearwater")]
+                 for name in pair} | set(COMPANIES))
+_DECORATIONS = ["", " LLC", " Inc.", ", Inc.", " Corp.", " Corporation", " Ltd", " Co.", " Group", " (Global)",
+                " Canada", " Holdings"]
+
+
+def _company(rng: random.Random) -> str:
+    if rng.random() < 0.3:      # invented names reach rules the real ones do not
+        while True:
+            name = " ".join("".join(rng.choice(string.ascii_lowercase) for _ in range(rng.randint(2, 8)))
+                            for _ in range(rng.randint(1, 3)))
+            if name.split()[0] not in ("an", "the"):     # an article is not a company
+                return name
+    return rng.choice(_NAMES)
+
+
+def _decorated(rng: random.Random, name: str) -> str:
+    """The same employer as a board might print it: any case, stray
+    whitespace, a legal suffix."""
+    cased = rng.choice([str.lower, str.upper, str.title, str])(name)
+    return rng.choice(["", " ", "\t"]) + cased + rng.choice(_DECORATIONS) + rng.choice(["", "  ", "\t"])
+
+
+def test_company_matching_is_symmetric():
+    """Which of two rows came first must not decide whether they are one
+    employer: company_matches(a, b) == company_matches(b, a)."""
+    P.for_all(lambda rng: (_company(rng), _company(rng)),
+              lambda ab: job_service.company_matches(*ab) == job_service.company_matches(ab[1], ab[0]),
+              seeds=range(2000), template="symmetric")
+
+
+def test_a_company_matches_itself_however_a_board_prints_it():
+    P.for_all(lambda rng: (name := _company(rng), _decorated(rng, name)),
+              lambda pair: job_service.company_matches(*pair), seeds=range(2000), template="decorated")
+
+
+def test_normalizing_a_company_name_twice_is_normalizing_it_once():
+    """A suffix removed can expose an article ('LP A Fund'), so a single
+    pass once left work for a second."""
+    def name(rng):
+        words = ["the", "a", "an", "lp", "inc", "group", "co", "fund", "acme", "global", "holdings"]
+        return " ".join(rng.choice(words) for _ in range(rng.randint(1, 5)))
+    P.idempotent(job_service.normalize_company_name, lambda rng: rng.choice([name(rng), _decorated(rng, _company(rng))]),
+                 seeds=range(2000))
+
+
+_FIRMS = {"google": ["Google", "Google LLC", "GOOGLE inc."], "square": ["Square"], "enix": ["Square Enix"],
+          "ford": ["Ford"], "oxford": ["Oxford"], "boeing": ["Boeing", "The Boeing Company"],
+          "hitachi energy": ["Hitachi Energy"], "hitachi rail": ["Hitachi Rail"]}
+
+
+def _sightings(rng: random.Random) -> list[dict]:
+    """Rows as several boards report a few postings: one link per posting per
+    board, the employer under any of its names."""
+    rows = []
+    for _ in range(rng.randint(0, 14)):
+        firm, title = rng.choice(sorted(_FIRMS)), rng.choice(TITLES[:4])
+        location, site, n = rng.choice(LOCATIONS[:3] + [""]), rng.choice(PLATFORMS[:3]), rng.randint(0, 1)
+        rows.append({"title": title, "company": rng.choice(_FIRMS[firm]), "location": location, "site": site,
+                     "job_url": f"https://{site}.com/job/{firm}-{title}-{location}-{n}".replace(" ", "_")})
+    return rows
+
+
+@pytest.mark.parametrize("allow_repeats", [False, True])
+def test_dedupe_keeps_the_same_postings_whatever_order_the_boards_answer_in(allow_repeats):
+    """Boards answer in any order; the number of postings sent must not
+    depend on it."""
+    P.order_independent(lambda rows: len(job_service.dedupe_job_rows([dict(r) for r in rows], allow_repeats)),
+                        _sightings, seeds=range(400))
+
+
+@pytest.mark.parametrize("allow_repeats", [False, True])
+def test_deduping_twice_is_deduping_once(allow_repeats):
+    def dedupe(rows):
+        return [(r["title"], r["company"], r["job_url"]) for r in rows]
+    def once(rows):
+        return job_service.dedupe_job_rows([dict(r) for r in rows], allow_repeats)
+
+    P.idempotent(once, _sightings, eq=lambda a, b: dedupe(a) == dedupe(b), seeds=range(400))
+
+
+def test_dedupe_loses_no_board_a_posting_was_seen_on():
+    """Every board that reported a row is credited on some kept row."""
+    def holds(rows, kept):
+        assert {r["site"] for r in rows} == {s for r in kept for s in r.get("_source_sites", [])}
+    P.postcondition(lambda rows: job_service.dedupe_job_rows([dict(r) for r in rows], False), _sightings, holds,
+                    seeds=range(400))

@@ -23,6 +23,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from services.jba import geo_priority as G  # noqa: E402
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from quality import properties as P  # noqa: E402
+
 
 # ── the CA ambiguity, which is the whole difficulty ──────────────────────────
 
@@ -119,60 +122,12 @@ def test_ranking_moves_preferred_slugs_to_the_front():
     assert got[:2] == ["a", "c"]
 
 
-def test_ranking_never_drops_or_duplicates_a_slug():
-    """The property that makes this safe: a cycle submits exactly the work it
-    would have submitted anyway. If this can lose a slug it is a filter, and a
-    filter is what the design promises not to be.
-    """
-    fleet = [f"c{i}" for i in range(500)]
-    preferred = {f"c{i}" for i in range(0, 500, 7)}
-    got = G.rank(fleet, preferred)
-    assert sorted(got) == sorted(fleet)
-    assert len(got) == len(fleet)
-
-
-def test_relative_order_is_preserved_within_both_groups():
-    got = G.rank(["a", "b", "c", "d", "e"], {"d", "b"})
-    assert got == ["b", "d", "a", "c", "e"]
-
-
-def test_an_empty_preference_set_changes_nothing():
-    fleet = ["a", "b", "c"]
-    assert G.rank(fleet, set()) == fleet
-
-
-def test_every_slug_preferred_changes_nothing_either():
-    fleet = ["a", "b", "c"]
-    assert G.rank(fleet, {"a", "b", "c"}) == fleet
-
 
 def test_ranking_an_empty_fleet_is_not_an_error():
     assert G.rank([], {"a"}) == []
 
 
 # ── cache ────────────────────────────────────────────────────────────────────
-
-def test_a_missing_cache_reads_as_empty(tmp_path):
-    assert G.load_cache(tmp_path / "nope.json")["by_country"] == {}
-
-
-def test_a_corrupt_cache_reads_as_empty_rather_than_raising(tmp_path):
-    p = tmp_path / "geo.json"
-    p.write_text("{ not json", encoding="utf-8")
-    assert G.load_cache(p)["by_country"] == {}
-
-
-def test_a_cache_of_the_wrong_shape_reads_as_empty(tmp_path):
-    p = tmp_path / "geo.json"
-    p.write_text(json.dumps(["a", "b"]), encoding="utf-8")
-    assert G.load_cache(p)["by_country"] == {}
-
-
-def test_the_cache_round_trips_and_is_written_atomically(tmp_path):
-    p = tmp_path / "geo.json"
-    G.save_cache({"by_country": {"CA": ["acme"]}, "sources": {"x.zip": [1, 2.0]}}, p)
-    assert list(tmp_path.glob("*.tmp")) == []
-    assert G.slugs_for("CA", p) == frozenset({"acme"})
 
 
 def test_slugs_for_an_unseen_country_is_empty_not_an_error(tmp_path):
@@ -262,22 +217,6 @@ def test_partition_returns_the_two_groups_rank_concatenates():
     assert back == ["b", "d"]
 
 
-def test_partition_agrees_with_rank_on_every_input():
-    """One definition of "preferred", not two. `rank` is defined in terms of
-    this, and a caller that splits the result itself would drift from it.
-    """
-    fleet = [f"c{i}" for i in range(200)]
-    preferred = {f"c{i}" for i in range(0, 200, 3)}
-    front, back = G.partition(fleet, preferred)
-    assert front + back == G.rank(fleet, preferred)
-
-
-def test_partition_loses_nothing():
-    fleet = [f"c{i}" for i in range(100)]
-    front, back = G.partition(fleet, {"c7"})
-    assert sorted(front + back) == sorted(fleet)
-    assert len(front) + len(back) == len(fleet)
-
 
 def test_nothing_preferred_means_an_empty_front_not_an_empty_back():
     """The caller rotates `back`. Collapsing "no opinion" into an empty back
@@ -293,3 +232,89 @@ def test_a_workday_tenant_lands_in_the_front():
     front, back = G.partition(["ahri|wd3|ahri1", "other|wd1|x"], {"ahri"})
     assert front == ["ahri|wd3|ahri1"]
     assert back == ["other|wd1|x"]
+
+
+# ── templates ────────────────────────────────────────────────────────────────
+
+def _fleets(rng):
+    """A fleet (duplicates allowed, as a merged list can hold) and a preferred set:
+    empty, all of it, or any part, plus slugs the fleet does not have."""
+    pool = [f"c{i}" for i in range(rng.randint(0, 60))]
+    fleet = [rng.choice(pool) for _ in range(rng.randint(0, 80))] if pool else []
+    shape = rng.choice(["none", "all", "some"])
+    preferred = set() if shape == "none" else set(fleet) if shape == "all" else set(rng.sample(pool, len(pool) // 3))
+    return fleet, preferred | {"not-in-the-fleet"}
+
+
+def test_ranking_is_the_fleet_rearranged():
+    """A cycle submits exactly the work it would have anyway: never a filter."""
+    P.nothing_lost(lambda case: G.rank(*case), _fleets, expected=lambda case: case[0])
+
+
+def test_each_group_keeps_the_fleets_order_and_the_preferred_come_first():
+    def groups(case):
+        return G.partition(*case)
+
+    def in_fleet_order(case):
+        fleet, preferred = case
+        return [s for s in fleet if s in preferred], [s for s in fleet if s not in preferred]
+
+    P.matches_reference(groups, in_fleet_order, _fleets)
+
+
+def test_partition_agrees_with_rank_on_every_input():
+    """One definition of "preferred", not two."""
+    P.matches_reference(lambda case: G.rank(*case), lambda case: sum(G.partition(*case), []), _fleets)
+
+
+def _caches(rng):
+    codes = ["CA", "US", "GB", "DE", "IN"]
+    return {
+        "by_country": {c: sorted(rng.sample([f"s{i}" for i in range(30)], rng.randint(0, 6)))
+                       for c in rng.sample(codes, rng.randint(0, len(codes)))},
+        "sources": {f"{i}.zip": [rng.randint(0, 10**9), rng.random() * 10**9] for i in range(rng.randint(0, 3))},
+    }
+
+
+def test_the_cache_round_trips_and_is_written_atomically(tmp_path):
+    paths = iter(range(10**6))
+
+    def save(cache):
+        p = tmp_path / f"geo{next(paths)}.json"
+        G.save_cache(cache, p)
+        assert not list(tmp_path.glob("*.tmp")), "a temporary file was left behind"
+        return p
+
+    P.round_trip(save, G.load_cache, _caches, seeds=range(60))
+
+
+def test_any_cache_file_reads_as_a_cache_and_never_raises(tmp_path):
+    """Missing, corrupt, invalid UTF-8, any JSON value of the wrong shape: the cache
+    is derived data, so a bad one reads as empty instead of stopping the scrape."""
+    paths = iter(range(10**6))
+
+    def junk(rng):
+        kind = rng.choice(["missing", "bytes", "json", "half"])
+        if kind == "missing":
+            return None
+        if kind == "bytes":
+            return rng.randbytes(rng.randint(0, 64))
+        value = rng.choice([[], ["a"], {}, {"by_country": []}, {"by_country": None}, "x", 3, None,
+                            {"by_country": {"CA": ["a"]}}, {"sources": {}}])
+        text = json.dumps(value).encode()
+        return text[: rng.randint(0, len(text))] if kind == "half" else text
+
+    def read(data):
+        p = tmp_path / f"c{next(paths)}.json"
+        if data is not None:
+            p.write_bytes(data)
+        cache = G.load_cache(p)
+        assert isinstance(cache, dict) and isinstance(cache.get("by_country"), dict), cache
+
+    P.never_crashes(read, junk)
+
+
+def test_a_deeply_nested_cache_reads_as_empty(tmp_path):
+    p = tmp_path / "geo.json"
+    p.write_text("[" * 100_000 + "]" * 100_000, encoding="utf-8")
+    assert G.load_cache(p)["by_country"] == {}

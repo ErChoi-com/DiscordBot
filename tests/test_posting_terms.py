@@ -154,6 +154,18 @@ def test_a_span_tagged_on_part_of_a_word_widens_to_the_word(tokenizer):
     assert pt.decode(enc, tags, text) == [("TOOL", "SolidWorks")]
 
 
+def test_a_span_tagged_only_on_a_later_piece_widens_back_to_the_word_start(tokenizer):
+    # The tagger tagged "##alcomm" but not "Qu", and "alcomm" reached a Skills line.
+    text = "Join Qualcomm as an intern."
+    enc = pt.Encoded(tokenizer, text, [], "classification: ", max_len=None)
+    at = text.index("Qualcomm")
+    pieces = [i for i, off in enumerate(enc.offsets) if off and at <= off[0] < at + len("Qualcomm")]
+    assert len(pieces) > 1, "the test needs the tokenizer to split Qualcomm"
+    tags = [0] * len(enc.input_ids)
+    tags[pieces[-1]] = pt.TAGS.index("B-TOOL")
+    assert pt.decode(enc, tags, text) == [("TOOL", "Qualcomm")]
+
+
 def test_separate_terms_stay_separate(tokenizer):
     text = "Use Python and Docker."
     enc = pt.Encoded(tokenizer, text, [], "classification: ", max_len=None)

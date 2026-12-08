@@ -30,6 +30,7 @@ exception. It costs one wakeup a second.
 """
 from __future__ import annotations
 
+import collections
 import threading
 import time
 from typing import Any, Callable
@@ -138,7 +139,9 @@ class GatewayWatch:
         self._locate = locate or _loop_location
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
-        self.silences: list[tuple[float, float]] = []  # (seconds, outstanding at start)
+        # (seconds, outstanding at start), newest last. Bounded: the watch lives
+        # as long as the process, and a list kept every silence for weeks.
+        self.silences: collections.deque[tuple[float, float]] = collections.deque(maxlen=200)
         self._silent_since: float | None = None
         self._silent_outstanding = 0.0
         self._peak_outstanding = 0.0

@@ -55,9 +55,10 @@ def test_interaction_event_log_is_redirected():
     ],
 )
 def test_listing_state_paths_are_redirected(attr: str):
-    from services.resumes import listing
+    from services.resumes import posting_scrape, resume_writer
 
-    _assert_redirected(getattr(listing, attr), f"listing.{attr}")
+    module = posting_scrape if attr == "SCRAPE_TELEMETRY_PATH" else resume_writer
+    _assert_redirected(getattr(module, attr), f"{module.__name__}.{attr}")
 
 
 def test_cover_telemetry_path_is_redirected():

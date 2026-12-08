@@ -180,3 +180,68 @@ def test_the_real_entry_point_still_rejects_an_unrelated_senior_role():
     from services.job_service import matches_role_filters
 
     assert matches_role_filters("Senior Marketing Manager", ["internship"]) is False
+
+
+# ── templates ────────────────────────────────────────────────────────────────
+# The examples above are the incidents; these are the rules they are cases of.
+
+import random  # noqa: E402
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from quality import properties as P  # noqa: E402
+
+_LEVEL_WORDS = ["Senior", "Sr.", "Junior", "Jr", "Intern", "Internship", "Co-op", "Coop", "New Grad", "Staff",
+                "Principal", "Lead", "Entry Level", "Internal", "International", "Program Manager", "Recruiter",
+                "Campus", "Student", "Graduate", "Mid", "Intermediate", "Apprentice", ""]
+_ROLES = ["Software Engineer", "Data Analyst", "Lead Generation Specialist", "Firmware Developer", "Auditor",
+          "Tax Analyst", "QA Tester", "Marketing Manager"]
+_TERMS_IN_TITLES = ["", "", " (Winter 2027)", ", Fall 2026", " - Summer 2026", " (12 Month Term)", " 2027"]
+_NAMES = list(job_level.ROLE_FILTER_LEVELS) + ["nonsense-tier", "", "executive"]
+
+
+def _titles(rng: random.Random):
+    words = " ".join(rng.choice(_LEVEL_WORDS) for _ in range(rng.randint(0, 2)))
+    return (f"{words} {rng.choice(_ROLES)}{rng.choice(_TERMS_IN_TITLES)}".strip(),
+            rng.choice(["", "", "INTERN", "FULL_TIME", "Internship", "contract", "Co-op"]))
+
+
+def _filtered(rng):
+    title, kind = _titles(rng)
+    return title, [rng.choice(_NAMES) for _ in range(rng.randint(0, 4))], kind
+
+
+def _matches(case):
+    title, names, kind = case
+    return job_level.matches_role_filter(title, names, employment_type=kind)
+
+
+def test_a_filter_of_several_names_is_the_union_of_each_name_alone():
+    """OR, not AND; a name the mapping does not know adds nothing and takes
+    nothing away; no names at all allows everything."""
+    def by_the_rule(case):
+        title, names, kind = case
+        return not names or any(job_level.matches_role_filter(title, [n], employment_type=kind) for n in names)
+
+    P.matches_reference(_matches, by_the_rule, _filtered, seeds=range(300))
+
+
+def test_how_a_name_is_typed_does_not_matter():
+    def retyped(case):
+        title, names, kind = case
+        rng = random.Random(title)
+        return title, [rng.choice([n.upper(), f"  {n} ", n.title()]) for n in names], kind
+
+    P.metamorphic(_matches, _filtered, change=retyped, expect=lambda before, after: before == after,
+                  seeds=range(300))
+
+
+def test_the_watchers_matcher_passes_everything_the_level_pass_passes():
+    """job_service's matcher unions the level pass with its keyword pass, so a
+    posting the classifier accepts is never lost on the way to the channel."""
+    from services.job_service import matches_role_filters
+
+    def watcher_agrees(case, level_pass):
+        title, names, kind = case
+        return not level_pass or matches_role_filters(title, names, employment_type=kind)
+
+    P.postcondition(_matches, _filtered, watcher_agrees, seeds=range(300))

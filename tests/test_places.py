@@ -15,6 +15,9 @@ import pytest
 
 from services import places
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from quality import properties as P  # noqa: E402
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -297,9 +300,30 @@ def test_the_ontario_channel_takes_ontario_and_nothing_else(index):
     assert not _matches(index, "Montréal, QC", setting)
 
 
+# ── templates ────────────────────────────────────────────────────────────────
+
+_PIECES = ["Montréal", "MÜNCHEN", "Saint", "Sainte", "St.", "Ft", "Mt", "Fort", "Kraków", "São", "Øresund",
+           "John's", "ʻEwa", "Ærø", "Łódź", "Þórshöfn", "Đà Nẵng", "İzmir", "Москва", "Αθήνα", "বেঙ্গালুরু",
+           "東京", "Winston-Salem", "N.Y.", "ﬁnd", "Ｔｏｋｙｏ", "Œuvre", "a’b", "x`y", "1st"]
+_JUNK = " \t-–—,;:/()&'’.·\u00a0\u200b\u0301"
+
+
+def _place_names(rng):
+    """Real-looking names from many scripts, joined and broken up with the
+    punctuation, spaces and stray combining marks place data comes with."""
+    out = []
+    for _ in range(rng.randint(0, 5)):
+        out.append(rng.choice(_PIECES) if rng.random() < 0.8 else chr(rng.randint(0x20, 0x2FFF)))
+        out.append("".join(rng.choice(_JUNK) for _ in range(rng.randint(0, 3))))
+    return "".join(out)
+
+
 def test_fold_is_the_builders_fold():
     """The index is keyed by the builder's fold and looked up by this one; a
     divergence silently stops every accented name from matching."""
-    for text in ("Montréal", "MÜNCHEN", "Saint-Jérôme", "Kraków", "São Paulo", "Øresund",
-                 "St. John's", "Québec City", "ʻEwa Beach"):
-        assert places.fold(text) == builder.fold(text), text
+    P.matches_reference(places.fold, builder.fold, _place_names, seeds=range(400))
+
+
+def test_folding_a_folded_name_changes_nothing():
+    """A name read back out of geo.db and looked up again must find itself."""
+    P.idempotent(places.fold, _place_names, seeds=range(400))

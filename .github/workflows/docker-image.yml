@@ -91,7 +91,6 @@ jobs:
             src/services/perf_flags.py \
             src/services/places.py \
             src/services/resumes/ats_check.py \
-            src/services/resumes/deepseek_web.py \
             src/services/resumes/posting_context.py \
             src/services/resumes/posting_terms.py \
             src/services/ats_run_log.py \

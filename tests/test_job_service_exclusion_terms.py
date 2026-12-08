@@ -5,6 +5,7 @@ unanchored search, the #daniels-gay channel's "AI" and "ML" terms dropped
 every one of the false-positive cases below.
 """
 import sys
+
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
@@ -83,3 +84,73 @@ def test_terms_with_non_word_edges_and_invalid_regex():
 def test_empty_terms_exclude_nothing():
     assert not _excluded("AI Intern", "Cohere", [])
     assert not _excluded("AI Intern", "Cohere", ["", "  "])
+
+
+# ── templates ────────────────────────────────────────────────────────────────
+# The examples above are real postings and stay: each is an incident. These
+# state the rules those incidents are instances of, over any title and term.
+
+import random  # noqa: E402
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from quality import properties as P  # noqa: E402
+
+_WORDS = ["AI", "ML", "Intern", "Maintenance", "C++", "C#", ".NET", "Co-op", "coop", "Senior", "Staff",
+          "Staffing", "part-time", "Part Time", "(contract)", "Notepad++", "5+ years", "Hitachi", "Rail",
+          "Stagiaire", "matériel", "Engineer", "QA", "Ciena", "Air", "Sr.", "Développeur", "R&D", "Data"]
+# What people type into the exclusion box: words, symbols, regex, and broken regex.
+_TERMS = _WORDS + ["part.?time", "senior|staff", "firmware[)", "(", "\\", "[a-", "a{2,", "*", "+", "?",
+                   "^qa", "x$", "", "  ", "é", "\\bAI\\b", "(?<=x)y", ".*"]
+# Terms whose text is also what they match, so that writing one into a title must exclude it.
+_PLAIN = [w for w in _WORDS if w.strip()]
+
+
+def _postings(rng: random.Random):
+    def name(k):
+        return rng.choice([" ", ", ", " - ", " (", ") ", "/"]).join(rng.choice(_WORDS) for _ in range(k))
+    return {"title": name(rng.randint(0, 6)), "company": name(rng.randint(0, 2))}
+
+
+def _term_lists(rng):
+    return [rng.choice(_TERMS) for _ in range(rng.randint(0, 4))]
+
+
+def test_no_term_anyone_can_type_breaks_the_filter():
+    P.never_crashes(lambda case: job_service.matches_exclusion_terms(*case),
+                    lambda rng: (_postings(rng), _term_lists(rng)))
+
+
+def test_another_term_can_only_exclude_more():
+    def pairs(rng):
+        job, terms = _postings(rng), _term_lists(rng)
+        return (job, terms), (job, terms + _term_lists(rng))
+
+    P.monotonic(lambda case: job_service.matches_exclusion_terms(*case), pairs)
+
+
+def test_case_never_decides_an_exclusion():
+    def shout(case):
+        job, terms = case
+        return {k: v.swapcase() for k, v in job.items()}, [t.swapcase() for t in terms]
+
+    P.metamorphic(lambda case: job_service.matches_exclusion_terms(*case),
+                  lambda rng: (_postings(rng), [rng.choice(_PLAIN) for _ in range(rng.randint(1, 3))]),
+                  change=shout, expect=lambda before, after: before == after)
+
+
+def test_a_term_written_whole_into_the_title_excludes_it():
+    def cases(rng):
+        job, term = _postings(rng), rng.choice(_PLAIN)
+        return job, term
+
+    def written_in(case):
+        job, term = case
+        sep = random.Random(len(job["title"])).choice([" ", ", ", " (", " / ", " - "])
+        return {**job, "title": f"{job['title']}{sep}{term} Intern"}, term
+
+    P.metamorphic(lambda case: job_service.matches_exclusion_terms(case[0], [case[1]]), cases,
+                  change=written_in, expect=lambda before, after: after is True)
+
+
+def test_a_term_with_an_inline_flag_does_not_break_the_filter():
+    assert job_service.matches_exclusion_terms({"title": "AI Intern", "company": "x"}, ["(?i)ai"]) in (True, False)

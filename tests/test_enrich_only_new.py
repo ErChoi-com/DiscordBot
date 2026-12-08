@@ -25,7 +25,7 @@ from services.jba import archive_index  # noqa: E402
 def _fresh_gates(monkeypatch, tmp_path):
     monkeypatch.setattr(a, "_ENRICH_GATES", {})
     monkeypatch.setattr(a, "_ENRICH_GATES_LOCK", threading.Lock())
-    monkeypatch.setattr(a, "_DEAD_SLUG_DIR", tmp_path / "dead")
+    monkeypatch.setattr(a._dead_book, "folder", tmp_path / "dead")
     a.clear_dead_slugs()
 
 

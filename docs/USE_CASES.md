@@ -190,7 +190,7 @@ channels that no longer exist. Tests: `tests/test_watcher_dedup_resilience.py:15
 | Stage | Module | Notes |
 | --- | --- | --- |
 | Profile cache seeding, key resolution, LaTeX compile | `resume.py` | `ensure_profile_cache`, `discord_profile_key`, `compile_latex_to_pdf`; required files `baseinfo.txt`, `instructions.txt`, `template.tex` (`resume.py:21`) |
-| Structured (JSON) profile mode | `structured.py` | Bypasses the Gemini explicit cache entirely (`handlers.py:1288-1296`) |
+| Structured (JSON) profile mode | `structured/` | Bypasses the Gemini explicit cache entirely (`handlers.py:1288-1296`) |
 | Job-context extraction + rewrite + LaTeX repair + condense | `listing.py` | `extract_job_context_from_message`, `generate_resume_rewrite`, `repair_latex_until_compiles` (2 rounds), `condense_latex_if_overflowing` |
 | Cover letter | `cover.py` | `generate_cover_letter` |
 | Gemini explicit context cache | `cache.py` | `ResumeExplicitCacheManager` |

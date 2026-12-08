@@ -13,6 +13,9 @@ import argparse
 import http.client
 import json
 import os
+import random
+import re
+import string
 import sys
 import time
 import urllib.error
@@ -22,6 +25,8 @@ import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / "scripts"))
+
+from quality import properties as P  # noqa: E402
 
 import harvest_ats as hc  # noqa: E402
 
@@ -396,21 +401,8 @@ def test_latest_crawls_rejects_empty_listing():
 # Output file
 # --------------------------------------------------------------------------
 
-def test_write_is_sorted_and_round_trips(tmp_path):
-    path = tmp_path / "greenhouse.json"
-    hc.write_slugs(path, {"zeta", "acme", "beta"})
-    assert json.loads(path.read_text()) == ["acme", "beta", "zeta"]
-    assert hc.load_existing(path) == {"acme", "beta", "zeta"}
-
-
-def test_load_existing_tolerates_missing_and_corrupt(tmp_path):
-    assert hc.load_existing(tmp_path / "nope.json") == set()
-    bad = tmp_path / "bad.json"
-    bad.write_text("{ this is not json")
-    assert hc.load_existing(bad) == set()
-    wrong = tmp_path / "wrong.json"
-    wrong.write_text('{"a": 1}')          # object, not list
-    assert hc.load_existing(wrong) == set()
+# write_slugs / load_existing round trip and corrupt-file tolerance: see the
+# properties at the end of this file.
 
 
 def test_write_leaves_no_temp_file_behind(tmp_path):
@@ -2142,3 +2134,164 @@ def test_prune_cli_passes_dry_run_through(tmp_path, monkeypatch):
 
     assert rc == 0
     assert path.read_text(encoding="utf-8") == before, "CLI dry run wrote the file"
+
+
+# --------------------------------------------------------------------------
+# Properties: rules every extractor keeps, checked over the real captures
+# above (each URL-and-slug parametrize list in this file) and over hostile
+# URLs on every platform's own hosts.
+# --------------------------------------------------------------------------
+
+def _captured() -> list[tuple[str, str | None]]:
+    """Every (url, expected) pair the extraction tests above were given."""
+    pairs = []
+    for fn in list(globals().values()):
+        for mark in getattr(fn, "pytestmark", []):
+            if mark.name == "parametrize" and mark.args[0] == "url,expected":
+                pairs.extend(mark.args[1])
+    return pairs
+
+
+_CAPTURED = _captured()
+_HARVESTED = [url for url, expected in _CAPTURED if expected]
+
+
+def _extract_all(url: str) -> dict[str, str]:
+    """What each platform takes from `url`, platforms that take nothing left out."""
+    return {p.name: slug for p in hc.PLATFORMS if (slug := p.extract(url)) is not None}
+
+
+def _with_host(url: str, change) -> str:
+    scheme, rest = url.split("://", 1)
+    host, sep, path = rest.partition("/")
+    return f"{scheme}://{change(host)}{sep}{path}"
+
+
+_DECORATIONS = {
+    "a tracking query": lambda u: u + ("&" if "?" in u else "?") + "utm_source=x",
+    "a fragment": lambda u: u + "#top",
+    "an upper-case host": lambda u: _with_host(u, str.upper),
+    "plain http": lambda u: u.replace("https://", "http://", 1),
+    "a trailing slash": lambda u: u if u.endswith("/") or "?" in u or "#" in u else u + "/",
+}
+
+
+def test_the_captures_are_all_found():
+    assert len(_HARVESTED) >= 25, "the parametrize lists moved; _captured reads none"
+
+
+@pytest.mark.parametrize("decoration", sorted(_DECORATIONS))
+def test_decorating_a_url_never_changes_what_is_harvested(decoration):
+    """A crawl captures the same board page with and without tracking, http
+    and https, any host case: all of them must harvest the same company."""
+    P.metamorphic(_extract_all, lambda rng: rng.choice(_HARVESTED), change=_DECORATIONS[decoration],
+                  expect=lambda before, after: before == after, seeds=range(len(_HARVESTED) * 3))
+
+
+def _plausible_slug(rng: random.Random) -> str:
+    while True:
+        slug = rng.choice(string.ascii_lowercase) + "".join(
+            rng.choice(string.ascii_lowercase + string.digits + "-") for _ in range(rng.randint(2, 15)))
+        slug = hc._normalise_slug(slug)
+        if "--" not in slug and hc._looks_like_company(slug):
+            return slug
+
+
+# Paylocity's slot holds a GUID, not a name, so a name put there is rightly refused.
+_NAME_SLOTS = [(url, slug) for url, slug in _CAPTURED
+               if slug and re.fullmatch(r"[a-z0-9-]+", slug) and url.lower().count(slug) == 1
+               and not hc.PLATFORM_BY_NAME["paylocity"].extract(url)]
+
+
+def test_any_plausible_name_in_the_slug_slot_is_harvested_as_itself():
+    """The slug slot of a real capture holds any company-shaped name, not just
+    the one captured: put another there and that one comes out, everywhere
+    the original did."""
+    assert len(_NAME_SLOTS) >= 10
+
+    def case(rng):
+        url, slug = rng.choice(_NAME_SLOTS)
+        at = url.lower().index(slug)
+        new = _plausible_slug(rng)
+        return url, slug, url[:at] + new + url[at + len(slug):], new
+
+    def holds(c):
+        url, old, swapped, new = c
+        want = {name: (new if got == old else got) for name, got in _extract_all(url).items()}
+        assert _extract_all(swapped) == want
+    P.for_all(case, holds, seeds=range(400), template="slug_slot")
+
+
+def test_the_case_a_slug_is_written_in_never_matters():
+    """"100Thieves" and "100thieves" are one Greenhouse board, so the slot
+    is read without its case -- not refused for having one."""
+    def upper_slug(case):
+        url, slug = case
+        at = url.lower().index(slug)
+        return url[:at] + slug.upper() + url[at + len(slug):]
+    P.metamorphic(lambda case: _extract_all(case[0]), lambda rng: rng.choice(_NAME_SLOTS),
+                  change=lambda case: (upper_slug(case), case[1]), expect=lambda a, b: a == b,
+                  seeds=range(len(_NAME_SLOTS) * 2))
+
+
+_HOSTS = sorted({query.split("://")[-1].split("/")[0].lstrip("*.")
+                 for p in hc.PLATFORMS for query, _ in p.queries})
+_HOSTILE = "abcXYZ019.-_&+%2f/?#=: \u00fc\u0130\x00\u00df"
+
+
+def _hostile_url(rng: random.Random) -> str:
+    def segment() -> str:
+        return "".join(rng.choice(_HOSTILE) for _ in range(rng.randint(0, 12)))
+    host = rng.choice(_HOSTS)
+    if rng.random() < 0.5:
+        host = segment().replace("/", "") + "." + host
+    scheme = rng.choice(["https://", "http://", "HTTPS://", ""])
+    return scheme + host + "".join("/" + segment() for _ in range(rng.randint(0, 5)))
+
+
+def test_every_extractor_survives_hostile_urls_and_harvests_only_clean_slugs():
+    """Whatever a URL holds -- percent residue, unicode, NULs, empty segments
+    -- an extractor returns None or a slug fit to write: trimmed, lower case,
+    no query, fragment or whitespace, no trailing punctuation."""
+    def holds(url, harvested):
+        for name, slug in harvested.items():
+            assert slug == slug.strip().lower(), (name, slug)
+            assert not any(ch in slug for ch in "?# \x00"), (name, slug)
+            assert not slug.endswith((".", "-", "_")), (name, slug)
+    P.postcondition(_extract_all, _hostile_url, holds, seeds=range(3000))
+
+
+def test_trimming_a_slug_twice_is_trimming_it_once():
+    P.idempotent(hc._normalise_slug, lambda rng: "".join(rng.choice("ab.-_") for _ in range(rng.randint(0, 8))))
+
+
+def test_a_harvest_file_reads_back_as_written(tmp_path):
+    """write_slugs then load_existing gives back the set, and the file is
+    sorted so a committed harvest diffs only by what was added."""
+    path = tmp_path / "platform.json"
+
+    def write_then_read(slugs):
+        hc.write_slugs(path, slugs)
+        assert json.loads(path.read_text(encoding="utf-8")) == sorted(slugs)
+        return hc.load_existing(path)
+
+    P.round_trip(lambda slugs: slugs, write_then_read,
+                 lambda rng: {_plausible_slug(rng) for _ in range(rng.randint(0, 12))} | ({"\u00fcber-co"} if rng.random() < .3 else set()),
+                 seeds=range(60))
+
+
+def test_a_damaged_harvest_file_reads_as_empty_not_as_an_error(tmp_path):
+    """A truncated write, a hand edit or the wrong JSON shape must read as an
+    empty set -- the harvest then re-adds -- never raise and stop the run."""
+    path = tmp_path / "platform.json"
+    good = json.dumps(["acme", "globex", "initech"], indent=1)
+    damage = [lambda t, rng: t[:rng.randint(0, len(t))],                      # truncated
+              lambda t, rng: '{"acme": 1}', lambda t, rng: "42", lambda t, rng: "null",
+              lambda t, rng: "\xff\xfe garbage", lambda t, rng: json.dumps([1, None, ["x"], " "])]
+
+    def load(text):
+        path.write_text(text, encoding="utf-8", errors="surrogateescape")
+        got = hc.load_existing(path)
+        assert isinstance(got, set) and all(isinstance(s, str) and s == s.strip() and s for s in got)
+    P.never_crashes(load, lambda rng: rng.choice(damage)(good, rng), seeds=range(80))
+    assert hc.load_existing(tmp_path / "absent.json") == set()

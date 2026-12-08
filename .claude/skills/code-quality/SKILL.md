@@ -54,6 +54,21 @@ Exit 0 clean, 1 a count rose, 2 a checker could not run (a skipped checker is ne
 - A tool version change (`WARNING ruff X is not the Y the baseline was recorded with`) can move
   counts with no code change; mention it instead of chasing those counts.
 
+## Checking the tests
+
+Advisory, no baseline; details in `docs/CODING_STANDARDS.md`, "Tests".
+
+- `python scripts/code_quality.py coverage`: changed lines (since HEAD) no test ran. Run it
+  after a change; an unrun changed line is untested behaviour, say so or test it.
+- `python scripts/code_quality.py mutate src/x.py --tests tests/test_x.py`: one test run per
+  mutant, so pass the module's own tests and run it in the background, one at a time.
+  Read each survivor: a real gap gets a test of the behaviour, an equivalent mutant
+  (no observable difference) is reported as such. Never write a test only to kill a mutant.
+- Property tests use the templates in `scripts/quality/properties.py` (idempotent,
+  round_trip, bounded, monotonic, nothing_lost, metamorphic, undoes, matches_reference,
+  never_crashes, stateful, ...). Prefer one over a pile of hand-picked examples when a rule
+  should hold for every input; make the generator produce the edge cases.
+
 ## Boundaries
 
 - The checks report; they never edit code. Do not add autofix, `ruff --fix`, git hooks or

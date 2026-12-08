@@ -13,6 +13,7 @@
     "quality:report": "python scripts/code_quality.py --report",
     "quality:types": "python scripts/code_quality.py --only types",
     "quality:fast": "python scripts/code_quality.py --no-types",
+    "handoff": "python scripts/code_quality.py handoff",
     "test:quality": "pytest tests/test_quality_checks.py tests/test_quality_ratchet.py tests/test_quality_external.py tests/test_quality_api.py tests/test_quality_concurrency_flow.py"
   },
   "keywords": [

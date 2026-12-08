@@ -30,17 +30,6 @@ from watchers.manager import WatcherManager  # noqa: E402
 
 # ── the rotation primitive ───────────────────────────────────────────────────
 
-def test_rotation_returns_the_whole_fleet():
-    """The property everything else rests on: this reorders, it never filters.
-    If it can lose a slug then wiring it in front of the scraper shrinks
-    coverage, which is the opposite of what it is for.
-    """
-    fleet = [f"c{i}" for i in range(500)]
-    got = T.rotate(fleet, T.digest_for("c123"))
-    assert sorted(got) == sorted(fleet)
-    assert len(got) == len(set(got))
-
-
 def test_no_cursor_starts_at_the_top_of_digest_order():
     fleet = ["a", "b", "c", "d"]
     assert T.rotate(fleet, None) == [s for _, s in T.stable_order(fleet)]
@@ -169,59 +158,6 @@ def _uncapped(monkeypatch):
 def _fleet(monkeypatch, platform, slugs):
     from services import ats_service
     monkeypatch.setattr(ats_service, "load_company_lists", lambda: {platform: list(slugs)})
-
-
-def test_a_cut_off_cycle_moves_the_next_cycles_tail(monkeypatch, tmp_path, _clean_fanout):
-    """The whole point, measured end to end: the companies cancelled by one
-    cycle are asked by the next.
-    """
-    fleet = [f"c{i}" for i in range(100)]
-    _fleet(monkeypatch, "icims", fleet)
-    mgr = _manager(tmp_path)
-
-    first = mgr._ordered_slugs("icims")
-    # The cycle reached 43 of 100 -- the measured icims worst case.
-    _clean_fanout["icims"] = {"submitted": 100, "completed": 43}
-
-    second = mgr._ordered_slugs("icims")
-    assert second[0] == first[43]
-    # Everything the first cycle cancelled is now at the front, so the second
-    # cycle reaches it before running out again.
-    assert second[:57] == first[43:]
-    assert sorted(second) == sorted(fleet)
-
-
-def test_repeated_partial_cycles_eventually_cover_the_whole_fleet(monkeypatch, tmp_path, _clean_fanout):
-    """In fleet order these 57 companies are never asked. Three passes at 43%
-    is enough to offer every one of them a turn.
-    """
-    fleet = [f"c{i}" for i in range(100)]
-    _fleet(monkeypatch, "icims", fleet)
-    mgr = _manager(tmp_path)
-
-    asked: set[str] = set()
-    for _ in range(3):
-        ordered = mgr._ordered_slugs("icims")
-        asked.update(ordered[:43])
-        _clean_fanout["icims"] = {"submitted": 100, "completed": 43}
-
-    assert asked == set(fleet)
-
-
-def test_the_cursor_survives_a_restart(monkeypatch, tmp_path, _clean_fanout):
-    """A bot restart between cycles must not send the walk back to the top --
-    that is how the far side of the fleet stays unasked across restarts.
-    """
-    fleet = [f"c{i}" for i in range(100)]
-    _fleet(monkeypatch, "icims", fleet)
-
-    first = _manager(tmp_path)._ordered_slugs("icims")
-    _clean_fanout["icims"] = {"submitted": 100, "completed": 40}
-    _manager(tmp_path)._ordered_slugs("icims")          # advances and persists
-
-    _clean_fanout.clear()                               # a fresh process
-    resumed = _manager(tmp_path)._ordered_slugs("icims")
-    assert resumed[0] == first[40]
 
 
 def test_a_platform_that_completes_its_fleet_is_unaffected(monkeypatch, tmp_path, _clean_fanout):

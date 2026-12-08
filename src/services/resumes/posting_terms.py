@@ -105,7 +105,15 @@ def spans(enc: Encoded, tags: list[int], text: str, probs: list[float] | None = 
             prev[0][kind] = prev[0].get(kind, 0.0) + p
             prev[5].append(p)
         else:
-            found.append([{kind: p}, off[0], off[1], enc.word_ids[i], i, [p]])
+            # A span opened on a later piece of a word ("Qu", "##alcomm" with
+            # only the second tagged) starts at the word's first piece, or the
+            # Skills line gets "alcomm" (Qualcomm posting, 2026-11-05).
+            start = off[0]
+            k = i - 1
+            while k >= 0 and enc.offsets[k] and enc.word_ids[i] is not None and enc.word_ids[k] == enc.word_ids[i]:
+                start = enc.offsets[k][0]
+                k -= 1
+            found.append([{kind: p}, start, off[1], enc.word_ids[i], i, [p]])
     out = []
     for kinds, start, end, word, last, ps in found:
         # The type that carried the most probability across the span's tags.

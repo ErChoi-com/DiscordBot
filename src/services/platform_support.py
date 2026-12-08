@@ -302,7 +302,7 @@ def _posix_chrome_processes(
     return procs
 
 
-_physical_memory_cache: list[int] = []
+_physical_memory_cache: list[int] = []  # quality: allow QD004 (bounded: holds one value)
 
 
 def total_physical_memory(system: str | None = None) -> int | None:
@@ -687,7 +687,8 @@ def spawn_detached(
     if log_path is not None:
         try:
             Path(log_path).parent.mkdir(parents=True, exist_ok=True)
-            handle = open(log_path, "a", encoding="utf-8", errors="replace")
+            # Not a with: Popen needs it open, and the finally after Popen closes it.
+            handle = open(log_path, "a", encoding="utf-8", errors="replace")  # noqa: SIM115
         except OSError:
             # An unwritable log must not stop the restart; losing the record is
             # far cheaper than refusing to start the process it describes.
@@ -893,6 +894,20 @@ def set_current_thread_background(background: bool, system: str | None = None) -
         return True
     except Exception:
         return False
+
+
+def background_pool_thread() -> None:
+    """ThreadPoolExecutor initializer: run the pool's threads below normal.
+
+    The scheduler lowers the worker that runs background work, but a thread
+    that work starts begins at normal priority whatever its parent runs at.
+    The ATS fan-out does its real work on such pools, so ~200 normal ATS
+    threads competed with job watchers the scheduler had lowered, and on a
+    busy host the watchers lost every time: after the 2026-11-12 restart all
+    seven channels' archive scans (7s each alone) sat 27 minutes until
+    greenhouse and lever finished, then completed in the same second.
+    """
+    set_current_thread_background(True)
 
 
 def current_thread_priority(system: str | None = None) -> int | None:

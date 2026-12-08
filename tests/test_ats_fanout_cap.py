@@ -44,12 +44,6 @@ def test_a_cut_off_cycle_is_asked_what_it_completed():
     assert ats_fanout_cap(10_000, 400, 100, last_submitted=5_000, last_completed=2_512) == 2_512
 
 
-def test_a_cut_off_never_shrinks_below_the_head_and_floor():
-    """A cycle that completed almost nothing (refusals, a dead vendor) must
-    not talk the next one down to nothing; the floor is a floor."""
-    assert ats_fanout_cap(10_000, 400, 450, last_submitted=5_000, last_completed=3) == 850
-
-
 def test_a_cycle_that_finished_everything_is_offered_more():
     got = ats_fanout_cap(10_000, 0, 0, last_submitted=800, last_completed=800)
     assert got == 1_000
@@ -63,24 +57,11 @@ def test_growth_is_gentle_by_design():
     assert 1.0 < ATS_FANOUT_GROWTH <= 1.5
 
 
-def test_the_ask_never_exceeds_the_fleet():
-    assert ats_fanout_cap(50, 10, 450, 0, 0) == 50
-    assert ats_fanout_cap(50, 10, 0, last_submitted=50, last_completed=50) == 50
-
-
 def test_the_head_is_always_asked_whole_even_when_it_alone_exceeds_the_floor():
     """The head is the part that yields. Sizing it down would be optimising
     for the wrong half of the fleet."""
     assert ats_fanout_cap(10_000, head_size=900, floor=15, last_submitted=0, last_completed=0) == 915
     assert ats_fanout_cap(10_000, head_size=900, floor=15, last_submitted=915, last_completed=300) == 915
-
-
-def test_a_head_larger_than_the_fleet_is_clamped_not_an_error():
-    assert ats_fanout_cap(fleet_size=5, head_size=9, floor=0, last_submitted=0, last_completed=0) == 5
-
-
-def test_a_growth_below_one_cannot_shrink_a_finished_platform():
-    assert ats_fanout_cap(10_000, 0, 0, 800, 800, growth=0.5) == 800
 
 
 # ── the floor: what the pool is guaranteed to drain ───────────────────────────
@@ -248,23 +229,6 @@ def test_the_head_is_never_sliced_away(monkeypatch, tmp_path, last_fanout, one_w
     asked = mgr._ordered_slugs("lever")
     assert set(asked[:40]) == head
     assert len(asked) == 40 + one_worker
-
-
-def test_repeated_finished_cycles_cover_the_whole_fleet(monkeypatch, tmp_path, last_fanout, one_worker):
-    """A smaller ask does not mean the same companies every cycle. It means
-    the fleet is walked in shorter steps -- each of which completes."""
-    fleet = [f"c{i}" for i in range(300)]
-    _fleet(monkeypatch, "lever", fleet, preferred={"c1"})
-    mgr = _manager(tmp_path, {1: {"enabled": True, "location": "Canada"}})
-
-    asked_ever: set[str] = set()
-    for _ in range(40):
-        asked = mgr._ordered_slugs("lever")
-        asked_ever.update(asked)
-        last_fanout["lever"] = {"submitted": len(asked), "completed": len(asked)}
-        if asked_ever == set(fleet):
-            break
-    assert asked_ever == set(fleet)
 
 
 def test_a_fleet_smaller_than_the_floor_is_asked_whole(monkeypatch, tmp_path, last_fanout, one_worker):

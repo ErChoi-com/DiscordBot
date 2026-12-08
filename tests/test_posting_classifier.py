@@ -1,4 +1,10 @@
+import sys
+from pathlib import Path
+
 from services.resumes import posting_classifier
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from quality import properties as P  # noqa: E402
 
 
 def test_classifier_fails_open_without_an_artifact(monkeypatch):
@@ -477,3 +483,29 @@ def test_trained_context_head_separates_boilerplate_and_company_copy(monkeypatch
     text = f"{company} {duty} {eeo}"
     assert posting_classifier.retain_resume_relevant_text(text) == f"{company} {duty}"
     assert posting_classifier.retain_resume_relevant_text(text, drop_company_context=True) == duty
+
+
+# ── templates ────────────────────────────────────────────────────────────────
+
+_DELIMS = " \t\r\n,.;:()[]{}\"'`!?—\\/-"   # the snap's own delimiters
+
+
+def _spans(rng):
+    words = ["Kafka", "FPGA", "STM32", "C++", "Node.js", "CI/CD", "k8s", "PyTorch", "é", "x"]
+    text = "".join(rng.choice(words) + rng.choice([" ", ", ", " (", ") ", "/", "-", ".", "—", ""])
+                   for _ in range(rng.randint(1, 8)))
+    a = rng.randint(0, len(text))
+    return text, a, rng.randint(a, len(text))
+
+
+def test_a_snapped_span_is_whole_words_around_what_was_tagged():
+    """The result is part of the text, starts and ends on a word, and keeps
+    every non-delimiter character the tagger's span covered."""
+    def whole(case, out):
+        text, a, b = case
+        core = text[a:b].strip(_DELIMS)
+        assert out == out.strip(_DELIMS), "starts or ends on a delimiter"
+        assert out in text, "is not part of the text"
+        assert core in out, f"lost {core!r}"
+
+    P.postcondition(lambda case: posting_classifier._snap_to_word_boundary(*case), _spans, whole, seeds=range(400))

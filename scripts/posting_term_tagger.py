@@ -161,12 +161,13 @@ def rules_terms(text: str) -> set[str]:
     """What the live picker returns for this text, the boilerplate cut bypassed."""
     import services.resumes.structured as structured
 
-    real = structured.strip_listing_plumbing
-    structured.strip_listing_plumbing = lambda t, **_: t
+    # _extract_jd_tools looks the cut up in its own submodule.
+    real = structured.jd_tools.strip_listing_plumbing
+    structured.jd_tools.strip_listing_plumbing = lambda t, **_: t
     try:
         return {norm_term(t) for t in structured._extract_jd_tools(text, ())}
     finally:
-        structured.strip_listing_plumbing = real
+        structured.jd_tools.strip_listing_plumbing = real
 
 
 def evaluate(rows: list[dict], idxs: list[int], preds: dict[str, list[tuple[str, str]]], with_rules: bool) -> dict:

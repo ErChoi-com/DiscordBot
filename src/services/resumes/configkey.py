@@ -14,6 +14,12 @@ DEFAULT_GROQ_RESUME_MODEL = "openai/gpt-oss-120b"
 # NVIDIA NIM free tier (build.nvidia.com): ~40 req/min, no daily cap, keys
 # expire after 6 months. kimi-k2.6 and mistral-large are listed but 404.
 DEFAULT_NVIDIA_RESUME_MODEL = "moonshotai/kimi-k3"
+# Paid api.deepseek.com; heads the chain. Override with DEEPSEEK_RESUME_MODEL.
+# Trial 2026-11-18, same 6 builds (ds-flash-1118 vs ds-pro-1118): v4-pro
+# invented claims in 6.7% of bullets vs flash's 15.0% (worse on 5 of 6), and
+# tied on everything else, for $0.047 a build vs $0.008. Gemini 3.1 Pro lists
+# at $2/$12 per M tokens to v4-pro's $1.32/$3.96, and the free key has no Pro quota.
+DEFAULT_DEEPSEEK_RESUME_MODEL = "deepseek-v4-pro"
 
 
 def _read_dotenv_value(*keys: str) -> str | None:
@@ -50,13 +56,14 @@ class GeminiSettings:
     groq_api_key: str | None = None
     openrouter_model: str = DEFAULT_OPENROUTER_RESUME_MODEL
     groq_model: str = DEFAULT_GROQ_RESUME_MODEL
-    # Read through listing._nvidia_api_key when unset (as deepseek_web_token),
+    # Read through listing._nvidia_api_key when unset (as deepseek_api_key),
     # so the test fixture that nulls provider keys covers it.
     nvidia_api_key: str | None = None
     nvidia_model: str = DEFAULT_NVIDIA_RESUME_MODEL
-    # The chat.deepseek.com userToken. Read through listing._deepseek_web_token
+    # The paid api.deepseek.com key. Read through providers._deepseek_api_key
     # when unset, so tests can null it like the other provider keys.
-    deepseek_web_token: str | None = None
+    deepseek_api_key: str | None = None
+    deepseek_model: str = DEFAULT_DEEPSEEK_RESUME_MODEL
 
 
 def _configured_api_key(config: Any | None) -> str | None:
@@ -158,6 +165,14 @@ def _resolve_nvidia_model() -> str:
     )
 
 
+def _resolve_deepseek_model() -> str:
+    return (
+        os.getenv("DEEPSEEK_RESUME_MODEL")
+        or _read_dotenv_value("DEEPSEEK_RESUME_MODEL")
+        or DEFAULT_DEEPSEEK_RESUME_MODEL
+    )
+
+
 def load_gemini_settings(config: Any | None = None) -> GeminiSettings:
     configured_api_key = _configured_api_key(config)
     api_key = configured_api_key if configured_api_key else _fallback_api_key()
@@ -182,4 +197,5 @@ def load_gemini_settings(config: Any | None = None) -> GeminiSettings:
         openrouter_model=_resolve_openrouter_model(),
         groq_model=_resolve_groq_model(),
         nvidia_model=_resolve_nvidia_model(),
+        deepseek_model=_resolve_deepseek_model(),
     )

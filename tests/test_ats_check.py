@@ -134,3 +134,27 @@ def test_expect_text_reports_missing_content() -> None:
     missing = audit_pdf_ats(SEED.read_bytes(), expect_text=["Nonexistent Person"])
     assert missing.status == "unreadable"
     assert any("expected text missing" in finding for finding in missing.findings)
+
+
+def test_startup_warns_when_pypdf_cannot_be_found(monkeypatch):
+    # The live bot ran for weeks without pypdf (user site hidden from the
+    # scheduled task) and every caller degraded silently; startup must say so.
+    import importlib.util
+    import sys
+
+    from services.resumes import ats_check
+
+    real_find_spec = importlib.util.find_spec
+    monkeypatch.delitem(sys.modules, "pypdf", raising=False)
+    monkeypatch.setattr(
+        importlib.util, "find_spec", lambda name, *a: None if name == "pypdf" else real_find_spec(name, *a)
+    )
+    warning = ats_check.pypdf_missing_warning()
+    assert warning is not None
+    assert sys.executable in warning and "-m pip install pypdf" in warning
+
+
+def test_startup_is_quiet_when_pypdf_imports():
+    from services.resumes import ats_check
+
+    assert ats_check.pypdf_missing_warning() is None

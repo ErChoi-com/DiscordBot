@@ -16,6 +16,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
+from ui.apply_endpoint_view import AdvancedMenuView  # noqa: E402
 from ui.views import JobSettingsView, JobAdvancedModal, JobTextModal  # noqa: E402
 
 
@@ -44,6 +45,7 @@ class _Interaction:
         self.edited: dict[str, object] = {}
         self.sent: list[str] = []
         self.modal_sent: discord.ui.Modal | None = None
+        self.view_sent: discord.ui.View | None = None
         self.user = type("U", (), {"id": user_id})()
         self.guild = None
         self.message = type("M", (), {"edit": self._async_edit})()
@@ -52,7 +54,9 @@ class _Interaction:
         class _Resp:
             def is_done(self): return False
             async def edit_message(self, **kw): outer.edited = kw
-            async def send_message(self, msg, **kw): outer.sent.append(msg)
+            async def send_message(self, msg, **kw):
+                outer.sent.append(msg)
+                outer.view_sent = kw.get("view")
             async def send_modal(self, modal): outer.modal_sent = modal
 
         self.response = _Resp()
@@ -127,6 +131,11 @@ def test_advanced_modal_aggregates_exclusions_and_thresholds():
     view = _panel(store)
     inter = _Interaction(user_id=456)
     asyncio.run(view.edit_advanced.callback(inter))
+    # Advanced is a small menu now (thresholds, apply endpoint); its first
+    # button opens the same modal.
+    menu = inter.view_sent
+    assert isinstance(menu, AdvancedMenuView) and inter.modal_sent is None
+    asyncio.run(menu.settings.callback(inter))
     assert inter.modal_sent is not None
     assert isinstance(inter.modal_sent, JobAdvancedModal)
     assert hasattr(inter.modal_sent, "exclusion_terms")

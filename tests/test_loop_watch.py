@@ -65,7 +65,7 @@ def test_a_healthy_loop_reports_nothing():
 
     asyncio.run(_main())
     assert lines == []
-    assert watch.stalls == []
+    assert list(watch.stalls) == []
 
 
 def test_the_stack_is_read_from_another_thread_while_the_loop_runs():

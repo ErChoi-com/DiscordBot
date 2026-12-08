@@ -1,0 +1,97 @@
+name: Reaction heads
+
+# Nightly: one head per channel from the ✅/❌ examples the bot exports to
+# data/feedback/export (scripts/export_reaction_examples.py), trained in
+# parallel, each judged against the channel's keyword query on held-out,
+# duplicate-grouped folds (scripts/train_reaction_heads.py). A reaction taken
+# back is gone from the next export, so it is gone from the next training.
+#
+# Report-only: the heads and metrics are uploaded as workflow artifacts and
+# summarised on the run page. Nothing is published as a release and the bot
+# loads no head yet.
+#
+# The training runs on the exported vectors (the ones the gate scored), so the
+# job needs numpy and scikit-learn only: no torch, no nomic download.
+
+on:
+  schedule:
+    - cron: "37 7 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: reaction-heads
+  cancel-in-progress: false
+
+env:
+  DATA: data/feedback/export
+
+jobs:
+  channels:
+    runs-on: ubuntu-latest
+    outputs:
+      list: ${{ steps.list.outputs.list }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+      - run: pip install numpy scikit-learn scipy
+      - id: list
+        run: |
+          if [ -f "$DATA/labels.jsonl" ]; then
+            echo "list=$(python scripts/train_reaction_heads.py --data "$DATA" --list)" >> "$GITHUB_OUTPUT"
+          else
+            echo "list=[]" >> "$GITHUB_OUTPUT"
+          fi
+
+  train:
+    needs: channels
+    if: needs.channels.outputs.list != '[]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        channel: ${{ fromJSON(needs.channels.outputs.list) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+      - run: pip install numpy scikit-learn scipy
+      - run: python scripts/train_reaction_heads.py --data "$DATA" --channel "${{ matrix.channel }}" --out heads
+      - uses: actions/upload-artifact@v4
+        with:
+          name: head-${{ matrix.channel }}
+          path: heads/${{ matrix.channel }}
+          retention-days: 14
+
+  report:
+    needs: train
+    # One channel's failure must not hide every other channel's result.
+    if: ${{ !cancelled() && needs.train.result != 'skipped' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+      - run: pip install numpy scikit-learn scipy
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: head-*
+          path: heads
+      - name: Collect
+        # download-artifact puts each one under heads/head-<channel>/
+        run: |
+          for d in heads/head-*; do mv "$d" "heads/${d#heads/head-}"; done
+          python scripts/train_reaction_heads.py --report heads
+          cat heads/report.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: reaction-heads-report
+          path: heads/report.md
+          retention-days: 30

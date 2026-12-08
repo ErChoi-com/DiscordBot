@@ -29,6 +29,11 @@ sys.path.insert(0, str(REPO_ROOT / "src"))
 import run as run_module  # noqa: E402
 from services import platform_support  # noqa: E402
 
+# spawn_detached lets go of a child that is still running: outliving the
+# caller is its whole job. Python warns about every such Popen, so only that
+# warning is allowed here; every other leak is still an error (pytest.ini).
+pytestmark = pytest.mark.filterwarnings(r"ignore:subprocess \d+ is still running:ResourceWarning")
+
 # The real interpreter, not a venv's python.exe. That one is a launcher stub
 # that re-spawns the real interpreter, and a stub with no console gives it a
 # console of its own -- which the bot then shares, hiding the very bug these

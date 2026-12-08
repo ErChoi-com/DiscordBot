@@ -11,19 +11,15 @@ from __future__ import annotations
 
 import functools
 import threading
-from pathlib import Path
 from typing import Any
 
 import numpy as np
 
 from services import capacity
 from services.resumes.posting_classifier import retain_resume_relevant_text
-from services.semantic.legacy import legacy_minilm_enabled
+from services.semantic.legacy import SHELF_DIR, legacy_minilm_enabled
 
-ROOT = Path(__file__).resolve().parents[3]
-MODEL_DIR = ROOT / "models" / "sentence-transformers_all-MiniLM-L6-v2"
-if not MODEL_DIR.exists():
-    MODEL_DIR = ROOT / "models" / "posting_encoder"
+MODEL_DIR = SHELF_DIR / "sentence-transformers_all-MiniLM-L6-v2"
 
 _MODEL_LOCK = threading.Lock()
 

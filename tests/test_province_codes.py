@@ -27,38 +27,73 @@ from pathlib import Path
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+
+from quality import properties as P  # noqa: E402
 
 from services.jba import geo_priority as g  # noqa: E402
 
 
 # -- the bug --------------------------------------------------------------
 
-@pytest.mark.parametrize("location", [
-    "Toronto, ON",
-    "Vancouver, BC",
-    "Montreal, QC",
-    "Calgary, AB",
-    "Halifax, NS",
-    "Fredericton, NB",
-    "Winnipeg, MB",
-    "Yellowknife, NT",
-    "Whitehorse, YT",
-])
-def test_a_bare_province_code_resolves_to_canada(location):
-    assert g.country_of(location) == "CA"
+# Cities as channels and boards write them, and every way a code gets typed.
+_CITIES = ["Toronto", "Mississauga", "St John's", "Trois-Rivières", "Springfield", "Saint-Jean-sur-Richelieu"]
 
 
-def test_a_province_code_is_not_returned_as_a_country():
-    """The actual failure: the province came back as the country name."""
-    assert g.country_of("Toronto, ON") != "ON"
+def _place(rng, code: str) -> str:
+    case = rng.choice([str.upper, str.lower, str.title])
+    return f"{rng.choice(_CITIES)}{rng.choice([', ', ',', ' , ', ',  '])}{case(code)}"
 
 
-def test_a_city_scoped_channel_reaches_the_canadian_boards():
-    """What the bug cost. _priority_countries feeds country_of a channel's own
-    location setting, and free text a person types is a city, not a country.
-    """
-    code = g.country_of("Mississauga, ON")
-    assert code == "CA"
+def test_every_bare_province_code_resolves_to_canada():
+    """Every code in the Canada-only table, after any city, in any case and
+    spacing -- not the nine a hand-written list happened to name. Before the
+    fix "Toronto, ON" came back as the country "ON"."""
+    P.for_all(lambda rng: _place(rng, rng.choice(sorted(g._CA_ONLY_SUBDIVISION_CODES))),
+              lambda place: g.country_of(place) == "CA", seeds=range(400), template="province")
+
+
+def test_a_bare_state_code_is_the_us_unless_it_is_also_a_country():
+    """Never Canada; the US unless the code is a country's too ("Berlin, DE"),
+    where a bare code is not evidence enough and the answer is unknown."""
+    def holds(place):
+        code = place.rsplit(",", 1)[1].strip().lower()
+        assert g.country_of(place) == ("" if code in g._AMBIGUOUS_CODES else "US")
+    P.for_all(lambda rng: _place(rng, rng.choice(sorted(g._US_SUBDIVISION_CODES))), holds, seeds=range(400),
+              template="state")
+
+
+def test_naming_the_country_settles_any_province_code():
+    """The colliding codes (NL, PE, SK, NU) are undecidable only when bare."""
+    P.metamorphic(g.country_of, lambda rng: _place(rng, rng.choice(sorted(g._CA_SUBDIVISION_CODES))),
+                  change=lambda place: place + ", Canada", expect=lambda before, after: after == "CA",
+                  seeds=range(400))
+
+
+def test_surrounding_whitespace_never_changes_the_country():
+    codes = sorted(g._CA_SUBDIVISION_CODES | g._US_SUBDIVISION_CODES)
+    P.metamorphic(g.country_of, lambda rng: _place(rng, rng.choice(codes)),
+                  change=lambda place: f"  {place}\t ", expect=lambda a, b: a == b, seeds=range(400))
+
+
+def test_the_index_files_each_board_under_its_locations_country():
+    """build() keys boards with the same country_of a channel looks them up
+    with -- the self-consistency that hid the bug, stated as the rule."""
+    codes = sorted(g._CA_SUBDIVISION_CODES | g._US_SUBDIVISION_CODES) + ["Canada", "UK", "Germany"]
+
+    def rows(rng):
+        return [(rng.choice(["acme", "Beta", " gamma ", ""]), _place(rng, rng.choice(codes)))
+                for _ in range(rng.randint(0, 8))]
+
+    def reference(rows):
+        found: dict[str, set[str]] = {}
+        for company, location in rows:
+            if company.strip() and g.country_of(location):
+                found.setdefault(g.country_of(location), set()).add(company.strip().casefold())
+        return found
+    P.matches_reference(g.build, reference, rows, seeds=range(300))
+    assert "ON" not in g.build([("acme", "Toronto, ON")])
+
 
 
 # -- and the fix does not overreach ---------------------------------------
@@ -84,11 +119,6 @@ def test_the_excluded_codes_are_exactly_the_colliding_ones():
     assert excluded == {"nl", "pe", "sk", "nu"}
 
 
-def test_no_us_state_code_is_treated_as_canadian():
-    for code in g._US_SUBDIVISION_CODES:
-        assert g.country_of(f"Somewhere, {code.upper()}") != "CA", code
-
-
 def test_the_two_subdivision_tables_do_not_overlap():
     """The fix checks both in one branch, which is only safe while no code
     means a province in one country and a state in the other."""
@@ -103,18 +133,8 @@ def test_the_genuinely_ambiguous_code_is_still_refused():
     assert g.country_of("San Francisco, CA") == ""
 
 
-def test_a_colliding_code_still_resolves_when_the_country_is_named():
-    """These are only unresolvable when the bare code is all there is."""
-    assert g.country_of("St John's, NL, Canada") == "CA"
-    assert g.country_of("Charlottetown, PE, Canada") == "CA"
-
-
 def test_a_province_name_still_resolves():
     assert g.country_of("Saskatoon, Saskatchewan") == "CA"
-
-
-def test_us_states_still_resolve():
-    assert g.country_of("Austin, TX") == "US"
 
 
 def test_other_countries_still_resolve():
@@ -126,20 +146,6 @@ def test_an_empty_location_resolves_to_nothing():
 
 
 # -- the index is keyed by the same function ------------------------------
-
-def test_the_index_files_canadian_boards_under_canada(tmp_path):
-    """build() and the channel lookup both go through country_of, which is why
-    the bug was self-consistent: both halves were wrong the same way, so the
-    ordering returned boards and looked correct.
-    """
-    rows = [("acme", "Toronto, ON"), ("beta", "Vancouver, BC"),
-            ("gamma", "Austin, TX")]
-    by_country = g.build(rows)
-
-    assert by_country.get("CA") == {"acme", "beta"}
-    assert "ON" not in by_country
-    assert "BC" not in by_country
-
 
 def test_a_channel_and_the_index_agree_on_the_same_city(tmp_path):
     """The end-to-end shape of the failure: the lookup key and the index key

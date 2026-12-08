@@ -174,7 +174,9 @@ def fold(value: str | None) -> str:
             if base >= _ACCENTED_SCRIPTS_END:
                 out.append(ch)
             continue
-        base = ord(ch)
+        # A mark belongs to the letter before it; after punctuation it has no
+        # letter, and the punctuation becomes a space below, so it goes too.
+        base = ord(ch) if category[0] in "LN" else 0
         if ch in _FOLD_JOIN:
             continue
         out.append(ch if category[0] in "LN" else " ")

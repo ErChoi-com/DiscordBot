@@ -1063,16 +1063,16 @@ def _job_location(job: ArchivedJob) -> str:
 
 
 def _matches_channel_region(
-    job: ArchivedJob, location: str = ""
+    job: ArchivedJob, location: str = "", radius_miles: float = 0
 ) -> bool:
     """The live gate, applied to the archive: the posting must match the
-    channel's ``location`` string via job_service.matches_channel_location.
+    channel's ``location`` and radius via job_service.matches_channel_location.
     If no location is specified, all postings are permitted.
     """
     clean_loc = str(location or "").strip()
     if clean_loc:
         from services.job_service import matches_channel_location
-        return matches_channel_location(_job_location(job), clean_loc)
+        return matches_channel_location(_job_location(job), clean_loc, radius_miles)
     return True
 
 
@@ -1081,6 +1081,7 @@ def _matches_channel_scope(
     role_filters: Iterable[str],
     exclusion_terms: Iterable[str],
     location: str = "",
+    radius_miles: float = 0,
 ) -> bool:
     """Whether ``job`` is something this channel's job-watcher settings would
     actually surface -- otherwise .bestjobs ranks the entire cross-channel
@@ -1094,7 +1095,7 @@ def _matches_channel_scope(
         {"title": job.title, "company": job.company}, list(exclusion_terms)
     ):
         return False
-    return _matches_channel_region(job, location=location)
+    return _matches_channel_region(job, location=location, radius_miles=radius_miles)
 
 
 def _seen_before(
@@ -1835,7 +1836,7 @@ def judge_jobs(
     if not jobs or not signal.document_text:
         return None, "skipped: nothing to judge"
 
-    from services.resumes.listing import generate_validated_with_providers
+    from services.resumes.providers import generate_validated_with_providers
 
     prompt = build_judge_prompt(signal, jobs)
     entry_ids = frozenset(entry.entry_id for entry in signal.entries)
@@ -2188,10 +2189,11 @@ def best_jobs(
     location: str = "",
     use_neural_judge: bool = True,
     neural_dim: int | None = None,
+    radius_miles: float = 0,
 ) -> MatchReport:
     """Top-``limit`` archived jobs for ``profile_key`` over ``window``.
 
-    ``role_filters``/``exclusion_terms``/``location`` scope the
+    ``role_filters``/``exclusion_terms``/``location``/``radius_miles`` scope the
     archive to one channel's job-watcher settings first -- without them this
     ranks the entire cross-channel archive, so a channel searching for one
     thing would see its best matches diluted by postings for whatever every
@@ -2210,7 +2212,7 @@ def best_jobs(
     jobs = [
         job for job in jobs
         if _matches_channel_scope(
-            job, role_filters, exclusion_terms, location=location
+            job, role_filters, exclusion_terms, location=location, radius_miles=radius_miles
         )
     ]
     return rank_jobs(

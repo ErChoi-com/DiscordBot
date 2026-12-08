@@ -13,6 +13,7 @@ import discord
 from services import job_service, scheduler_labels
 from services.priority_scheduler import INTERACTIVE, PriorityWorkScheduler
 from services.resumes.resume import compile_latex_to_pdf
+from ui.apply_endpoint_view import AdvancedMenuView
 from state.store import MODE_DESCRIPTIONS, RuntimeStore
 from watchers.manager import WatcherManager
 from services.semantic.thresholds import (
@@ -30,7 +31,7 @@ RESUME_FILE_MODAL_PARTS = 5
 DISCORD_TEXT_INPUT_LABEL_LIMIT = 45
 
 
-LAST_PANEL_OUTPUTS: dict[tuple[str, int], str] = {}
+LAST_PANEL_OUTPUTS: dict[tuple[str, int], str] = {}  # quality: allow QD004 (bounded: one per panel and channel)
 
 
 def _sanitize_modal_text_input_labels(modal: discord.ui.Modal) -> list[int]:
@@ -960,9 +961,15 @@ class JobSettingsView(discord.ui.View):
 
     @discord.ui.button(label="Advanced", style=discord.ButtonStyle.secondary, row=3)
     async def edit_advanced(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
-        modal = JobAdvancedModal(store=self.store, channel_id=self.channel_id, panel_message=interaction.message, parent_view=self)
-        _sanitize_modal_text_input_labels(modal)
-        await interaction.response.send_modal(modal)
+        panel_message = interaction.message
+
+        async def open_settings(menu_interaction: discord.Interaction) -> None:
+            modal = JobAdvancedModal(store=self.store, channel_id=self.channel_id, panel_message=panel_message, parent_view=self)
+            _sanitize_modal_text_input_labels(modal)
+            await menu_interaction.response.send_modal(modal)
+
+        await interaction.response.send_message(
+            "Advanced", ephemeral=True, view=AdvancedMenuView(open_settings, self.channel_id, self._is_allowed, self.resume_profile_dir.name))
 
     @discord.ui.button(label="Edit text/results", style=discord.ButtonStyle.primary, row=3)
     async def edit_text(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:

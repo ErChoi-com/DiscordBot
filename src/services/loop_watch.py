@@ -83,7 +83,9 @@ class LoopWatch:
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._task: asyncio.Task | None = None
-        self.stalls: list[tuple[float, str]] = []   # (seconds, first frame line), newest last
+        # (seconds, first frame line), newest last. Bounded like late_windows;
+        # a list kept every stall for the life of the process.
+        self.stalls: collections.deque[tuple[float, str]] = collections.deque(maxlen=200)
         # Per report window: location -> late ticks. Bounded: the watch lives as
         # long as the process, and a window is appended every report period.
         self.late_windows: collections.deque[dict[str, int]] = collections.deque(maxlen=120)

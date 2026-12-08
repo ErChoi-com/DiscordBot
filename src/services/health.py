@@ -180,7 +180,7 @@ class WatcherHealthTracker:
     MAX_RECENT_RESTARTS = 8
 
     def __init__(self) -> None:
-        self._job: dict[int, JobWatcherHealth] = {}
+        self._job: dict[int, JobWatcherHealth] = {}  # quality: allow QD004 (bounded: one per watcher channel)
         self._ats: ATSScrapeHealth = ATSScrapeHealth()
         self._browser: BrowserServiceHealth = BrowserServiceHealth()
         self._watchdog: WatchdogHealth = WatchdogHealth()

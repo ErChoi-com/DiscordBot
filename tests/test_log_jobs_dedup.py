@@ -61,7 +61,13 @@ def store(tmp_path, monkeypatch):
     # Rollover is not under test and would move rows out from under it.
     monkeypatch.setattr(merge_data, "_archive_old_weeks", lambda *_: None)
     monkeypatch.setattr(merge_data, "_consolidate_old_months", lambda *_: None)
-    return jobs_dir
+    yield jobs_dir
+    # Restoring _local.conn would drop this test's connection unclosed (an
+    # error under pytest.ini), so it is closed first.
+    conn = getattr(merge_data._local, "conn", None)
+    if conn is not None:
+        conn.close()
+        merge_data._local.conn = None
 
 
 def _archive(jobs_dir: Path, month: str, day: str, records: list[dict]) -> None:

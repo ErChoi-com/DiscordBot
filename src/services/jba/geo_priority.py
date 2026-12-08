@@ -272,7 +272,7 @@ def load_cache(path: Path | None = None) -> dict[str, Any]:
     empty: dict[str, Any] = {"by_country": {}, "sources": {}}
     try:
         data = json.loads(Path(path or _CACHE_PATH).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):  # deep nesting exhausts the parser
         return empty
     if not isinstance(data, dict) or not isinstance(data.get("by_country"), dict):
         return empty

@@ -19,6 +19,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from services.jba import db_release, description_cache, merge_data  # noqa: E402
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from quality import properties as P  # noqa: E402
+
 FAKE_GH = Path(__file__).parent / "fixtures" / "fake_gh.py"
 REPO = "someone/somerepo"
 DAY = "2026-09-22"
@@ -116,18 +119,44 @@ def test_snapshot_is_consistent_under_a_live_writer_and_drops_free_pages(tmp_pat
     assert stats["bytes"] < on_disk * 0.3, (stats["bytes"], on_disk)
 
 
+def _decompress(path):
+    if path.suffix == ".zst":
+        from compression import zstd
+        return zstd.decompress(path.read_bytes())
+    return gzip.decompress(path.read_bytes())
+
+
 def test_compress_round_trips(tmp_path):
+    names = iter(range(10**6))
+
+    def payloads(rng):
+        kind = rng.choice(["repeats", "random", "past_one_chunk"])   # empty: see the xfail below
+        if kind == "repeats":
+            return rng.choice([b"jobs ", b"\x00", b"ab"]) * rng.randint(1, 50_000)
+        size = rng.randint(1, 5_000) if kind == "random" else (1 << 20) + rng.randint(1, 4096)
+        return rng.randbytes(size)
+
+    def compress(data):
+        src = tmp_path / f"blob{next(names)}.db"
+        src.write_bytes(data)
+        out = db_release.compress(src, src)
+        assert out.name in (src.name + ".zst", src.name + ".gz")
+        return out
+
+    P.round_trip(compress, _decompress, payloads, seeds=range(40))
+
+
+def test_an_empty_file_round_trips_too(tmp_path):
+    src = tmp_path / "empty.db"
+    src.write_bytes(b"")
+    assert _decompress(db_release.compress(src, src)) == b""
+
+
+def test_a_database_compresses_well(tmp_path):
     src = tmp_path / "blob.db"
     src.write_bytes(b"jobs " * 200_000)
     out = db_release.compress(src, src)
-    assert out.name in ("blob.db.zst", "blob.db.gz")
     assert out.stat().st_size < src.stat().st_size / 20
-    raw = out.read_bytes()
-    if out.suffix == ".zst":
-        from compression import zstd
-        assert zstd.decompress(raw) == src.read_bytes()
-    else:
-        assert gzip.decompress(raw) == src.read_bytes()
 
 
 # ---------------------------------------------------------------- publish

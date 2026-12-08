@@ -1020,6 +1020,13 @@ def _write_seen_file(state_file: Path, payload: dict[str, Any]) -> None:
     write_text_atomic(state_file, json.dumps(payload, ensure_ascii=True))
 
 
+def channel_seen_files(base_dir: Path, channel_id: int | str) -> list[Path]:
+    """Every seen file a channel's Reddit watcher has: ``.reddit_seen_<channel>.json``
+    (one subreddit) and ``.reddit_seen_<channel>_<subreddit>.json`` (several)."""
+    stem = f".reddit_seen_{channel_id}"
+    return [path for path in (base_dir / f"{stem}.json", *sorted(base_dir.glob(f"{stem}_*.json"))) if path.is_file()]
+
+
 def clear_channel_seen_files(base_dir: Path, channel_id: int | str) -> int:
     """Empty every seen file a channel's Reddit watcher reads. Returns the post IDs cleared.
 
@@ -1028,11 +1035,7 @@ def clear_channel_seen_files(base_dir: Path, channel_id: int | str) -> int:
     per subreddit. The seen URLs go too: they block a repost on their own.
     """
     cleared = 0
-    stem = f".reddit_seen_{channel_id}"
-    paths = [base_dir / f"{stem}.json", *base_dir.glob(f"{stem}_*.json")]
-    for path in paths:
-        if not path.is_file():
-            continue
+    for path in channel_seen_files(base_dir, channel_id):
         seen_ids, _ = load_seen_ids(path)
         cleared += len(seen_ids)
         _write_seen_file(path, {"seen_ids": [], "seen_urls": []})

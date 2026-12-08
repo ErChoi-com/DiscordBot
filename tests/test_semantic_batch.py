@@ -29,14 +29,14 @@ from state.store import RuntimeStore  # noqa: E402
 from watchers.manager import WatcherManager  # noqa: E402
 
 KEYWORDS, LOCATION = "software intern", "Toronto"
-SEARCH = job_service.search_text_for_semantic_match(KEYWORDS, LOCATION, [])
+SEARCH = job_service.semantic_query_text(KEYWORDS)
 
 
 class _FakeModel:
     """Scores by rule, not by weights: the search text and anything that
     starts with "Software" point one way, everything else the other. That
-    makes "best chunk wins" observable -- a title whose *second* chunk starts
-    with Software must pass even though the whole title does not."""
+    makes "best text wins" observable -- a vague title with a Software
+    description passes on the description."""
 
     def __init__(self, hold: float = 0.0) -> None:
         self.calls: list[list[str]] = []
@@ -80,32 +80,48 @@ def _item(title="", description="", link="https://x/1", company="Acme"):
 
 # ── one call, right texts, right verdicts ────────────────────────────────────
 
+def test_the_query_is_the_field_alone():
+    """Location and level words are not in it: the cheap filters settled
+    them, and in the query they made every posting at that level or in that
+    city look alike."""
+    assert SEARCH == "software"
+    assert job_service.semantic_query_text('"civil engineering" intern co-op') == "civil engineering"
+    assert job_service.semantic_query_text('"mixed signal" pcb "electrical engineering" intern') == (
+        "mixed signal, pcb, electrical engineering")
+    # Level words survive only when they are all there is.
+    assert job_service.semantic_query_text("intern") == "intern"
+    assert job_service.semantic_query_text("") == ""
+
+
 def test_a_batch_is_one_model_call_with_the_query_first(model):
     items = [_item("Software Intern", "Software internship at Acme"),
              _item("Bakery cashier", "Cashier wanted"),
-             _item("Data Analyst - Software Engineering Intern")]
-    job_service.semantic_filter_items(items, KEYWORDS, LOCATION, [])
+             _item("Data Analyst")]
+    job_service.semantic_filter_items(items, KEYWORDS)
     assert len(model.calls) == 1, f"expected one encode call, got {len(model.calls)}"
     assert model.calls[0][0] == SEARCH
-    assert len(model.calls[0]) > len(items), "every candidate's texts share the batch"
+    # Title and description per item, the description only where there is one.
+    assert model.calls[0][1:] == ["Software Intern", "Software internship at Acme",
+                                  "Bakery cashier", "Cashier wanted", "Data Analyst"]
 
 
-def test_descriptions_are_judged_and_scores_are_annotated(model):
-    good = _item("Anything", "Software internship at Acme")
-    bad = _item("Software Intern", "Cashier wanted")   # description wins over title
-    kept = job_service.semantic_filter_items([good, bad], KEYWORDS, LOCATION, [])
-    assert kept == [good]
-    assert good["semantic_score"] == pytest.approx(1.0)
-    assert bad["semantic_score"] == pytest.approx(0.0)
+def test_the_best_of_title_and_description_counts_and_is_annotated(model):
+    rescued = _item("Anything", "Software internship at Acme")
+    junk = _item("Bakery cashier", "Cashier wanted")
+    kept = job_service.semantic_filter_items([rescued, junk], KEYWORDS, threshold=0.5)
+    assert kept == [rescued]
+    assert rescued["semantic_score"] == pytest.approx(1.0)
+    assert junk["semantic_score"] == pytest.approx(0.0)
 
 
-def test_a_title_is_judged_on_its_best_chunk_when_there_is_no_description(model):
-    """'Data Analyst - Software Engineering Intern': the whole title scores
-    low, its second chunk scores high, and the chunk is what counts."""
-    item = _item("Data Analyst - Software Engineering Intern")
-    assert job_service.semantic_filter_items([item], KEYWORDS, LOCATION, []) == [item]
-    texts = model.calls[0]
-    assert any(t.startswith("Software Engineering Intern") for t in texts)
+def test_the_title_is_judged_without_the_company_and_location_suffix(model):
+    """shape_job_item appends " (Company, Location)"; every posting from that
+    employer or city shares it, so it is no evidence about the field."""
+    item = _item("Software Intern (Acme, Toronto)")
+    assert job_service.semantic_filter_items([item], KEYWORDS, threshold=0.5) == [item]
+    assert model.calls[0][1:] == ["Software Intern"]
+    # A parenthetical that is not the location stays.
+    assert job_service.semantic_title_text({"title": "Engineer (Co-op)", "location": "Toronto"}) == "Engineer (Co-op)"
 
 
 def test_the_threshold_may_depend_on_the_item(model):
@@ -115,7 +131,7 @@ def test_the_threshold_may_depend_on_the_item(model):
     ats_row = _item("Somewhat related", link="https://x/ats")
     ats_row["sites"] = ["greenhouse"]
     kept = job_service.semantic_filter_items(
-        [site_row, ats_row], KEYWORDS, LOCATION, [],
+        [site_row, ats_row], KEYWORDS,
         threshold=lambda it: 0.9 if it.get("sites") else 0.5,
     )
     assert kept == [site_row]
@@ -124,30 +140,30 @@ def test_the_threshold_may_depend_on_the_item(model):
 
 def test_a_numeric_threshold_and_the_default_both_work(model):
     row = _item("Somewhat related")
-    assert job_service.semantic_filter_items([row], KEYWORDS, LOCATION, [], threshold=0.7) == []
-    assert job_service.semantic_filter_items([row], KEYWORDS, LOCATION, [], threshold=0.5) == [row]
+    assert job_service.semantic_filter_items([row], KEYWORDS, threshold=0.7) == []
+    assert job_service.semantic_filter_items([row], KEYWORDS, threshold=0.5) == [row]
     assert job_service.SEMANTIC_PLUGIN_THRESHOLD < 0.6
-    assert job_service.semantic_filter_items([row], KEYWORDS, LOCATION, []) == [row]
+    assert job_service.semantic_filter_items([row], KEYWORDS) == [row]
 
 
 def test_an_item_with_nothing_to_judge_is_kept_and_not_encoded(model):
     blank = {"link": "https://x/blank"}
     good = _item("Software Intern")
-    kept = job_service.semantic_filter_items([blank, good], KEYWORDS, LOCATION, [])
+    kept = job_service.semantic_filter_items([blank, good], KEYWORDS)
     assert kept == [blank, good]
     assert "semantic_score" not in blank
 
 
 def test_no_search_text_keeps_everything_without_touching_the_model(model):
     items = [_item("Bakery cashier")]
-    assert job_service.semantic_filter_items(items, "", "", []) == items
+    assert job_service.semantic_filter_items(items, "") == items
     assert model.calls == []
 
 
 def test_no_model_keeps_everything(monkeypatch):
     monkeypatch.setattr(job_service, "load_semantic_plugin_model", lambda: None)
     items = [_item("Bakery cashier")]
-    assert job_service.semantic_filter_items(items, KEYWORDS, LOCATION, []) == items
+    assert job_service.semantic_filter_items(items, KEYWORDS) == items
 
 
 def test_a_failing_model_keeps_everything_rather_than_dropping_the_batch(monkeypatch, capsys):
@@ -157,14 +173,14 @@ def test_a_failing_model_keeps_everything_rather_than_dropping_the_batch(monkeyp
 
     monkeypatch.setattr(job_service, "load_semantic_plugin_model", lambda: _Broken())
     items = [_item("Bakery cashier")]
-    assert job_service.semantic_filter_items(items, KEYWORDS, LOCATION, []) == items
+    assert job_service.semantic_filter_items(items, KEYWORDS) == items
     assert "cuda fell over" in capsys.readouterr().out
 
 
 def test_the_input_list_is_not_mutated_by_filtering(model):
     items = [_item("Software Intern"), _item("Bakery cashier")]
     snapshot = list(items)
-    job_service.semantic_filter_items(items, KEYWORDS, LOCATION, [])
+    job_service.semantic_filter_items(items, KEYWORDS)
     assert items == snapshot
 
 
@@ -178,7 +194,7 @@ def test_concurrent_channels_take_turns_at_the_model(monkeypatch):
     items = [_item("Software Intern")]
 
     threads = [threading.Thread(target=job_service.semantic_filter_items,
-                                args=(list(items), KEYWORDS, LOCATION, [])) for _ in range(4)]
+                                args=(list(items), KEYWORDS)) for _ in range(4)]
     for t in threads:
         t.start()
     for t in threads:
@@ -271,7 +287,7 @@ def test_the_watcher_drops_already_sent_links_before_the_model_sees_them(tmp_pat
         "hours_old": 24, "results_wanted": 10, "radius_miles": 25, "role_filters": [],
         "exclusion_terms": [], "semantic_threshold": 0.1, "refresh_seconds": 60,
     }}
-    store.channel_job_seen = {channel_id: {"https://example.invalid/job/old"}}
+    store.channel_job_seen = {channel_id: {"https://example.invalid/job/old": None}}
     channel = _Channel()
     manager = WatcherManager(
         client=_Client(channel),

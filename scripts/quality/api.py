@@ -85,3 +85,74 @@ def report(kind: str = "design", path: str = "", top: int = 15, min_complexity: 
     rows = complexity_rows(cfg, target, min_complexity)
     return {"target": target or ",".join(cfg.design_roots), "min_complexity": min_complexity,
             "functions": len(rows), "rows": rows[:top]}
+
+
+def _targets_and_tests(cfg: Config, path: str, tests: str) -> tuple[list, list]:
+    from quality.testcli import _changed_sources, _tests_for
+
+    root = cfg.root
+    targets = [root / p.strip() for p in path.split(",") if p.strip()] if path else _changed_sources(root)
+    missing = [t for t in targets if not t.is_file()]
+    if missing:
+        raise ValueError("no such file: " + ", ".join(str(t.relative_to(root)) for t in missing))
+    given = [t.strip() for t in tests.split(",") if t.strip()] or None
+    return targets, (_tests_for(root, targets, given) if targets else [])
+
+
+def coverage(path: str = "", tests: str = "", all_lines: bool = False, cfg: Config | None = None) -> dict:
+    """Which changed lines (or every line) of `path` the chosen tests never run.
+
+    `path` and `tests` are comma lists; with no path, every src file changed
+    since HEAD. Runs the tests once, in place, reading only.
+    """
+    from quality import changed_coverage
+
+    cfg = cfg or load_config()
+    targets, chosen = _targets_and_tests(cfg, path, tests)
+    if not targets:
+        return {"note": "no changed Python files under src/; name a file"}
+    if not chosen:
+        return {"note": "no test file imports " + ", ".join(t.name for t in targets) + "; pass tests"}
+    got = changed_coverage.run(cfg.root, targets, chosen, all_lines)
+    return {"tests": got.tests, "passed": got.passed, "seconds": round(got.seconds, 1),
+            "files": [{"target": f.target, "changed_lines": f.changed, "not_run": mutation_ranges(f.untested)}
+                      for f in got.files],
+            **({} if got.passed else {"output": got.output[-1500:]})}
+
+
+def mutate(path: str, tests: str = "", lines: str = "", max_mutants: int = 30, all_lines: bool = False,
+           cfg: Config | None = None) -> dict:
+    """Mutate one file's changed lines (or `lines`, or every line) in a scratch
+    copy and say which mutants the tests let through. Never touches the tree."""
+    from quality import mutation
+    from quality.testcli import _line_set
+
+    cfg = cfg or load_config()
+    if not path.strip() or "," in path:
+        raise ValueError("name exactly one file to mutate")
+    targets, chosen = _targets_and_tests(cfg, path, tests)
+    if not chosen:
+        return {"note": f"no test file imports {targets[0].name}; pass tests"}
+    try:
+        only = _line_set(lines) if lines.strip() else None
+    except Exception as exc:
+        raise ValueError(str(exc)) from None
+    try:
+        got = mutation.run(cfg.root, targets[0], chosen, all_lines=all_lines or only is not None,
+                           max_mutants=max_mutants, only_lines=only)
+    except mutation.BaselineFailed as exc:
+        return {"error": "the chosen tests fail on the unmutated copy", "output": str(exc)[-1500:]}
+    source = targets[0].read_text(encoding="utf-8").splitlines()
+    counts = {k: sum(r.outcome == k for r in got.results) for k in ("killed", "survived", "timeout", "error")}
+    score = got.score()
+    return {"target": got.target, "tests": got.tests, "baseline_seconds": round(got.baseline_seconds, 1),
+            **{k: v for k, v in counts.items() if v}, "score": None if score is None else round(score, 2),
+            "left_out": got.capped,
+            "survivors": [{"at": f"{got.target}:{r.mutant.line}", "change": r.mutant.change,
+                           "code": source[r.mutant.line - 1].strip()[:100]} for r in got.survivors()],
+            "untested_lines": mutation_ranges(got.untested)}
+
+
+def mutation_ranges(lines: list[int]) -> str:
+    from quality.mutation import ranges
+    return ranges(lines)

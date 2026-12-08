@@ -25,6 +25,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from services import platform_support as ps  # noqa: E402
 
+import pytest  # noqa: E402
+
+# spawn_detached lets go of a child that is still running: outliving the
+# caller is its whole job. Python warns about every such Popen, so only that
+# warning is allowed here; every other leak is still an error (pytest.ini).
+pytestmark = pytest.mark.filterwarnings(r"ignore:subprocess \d+ is still running:ResourceWarning")
+
 
 #: Generous on purpose for the tests that assert a *failure*. Measured need:
 #: on this machine, with the bot mid-startup scraping eighteen platforms, a

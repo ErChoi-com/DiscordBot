@@ -17,7 +17,8 @@ Training details:
   - Inverse-frequency class weighting (with smoothing)
   - Stratified train/val split
   - Comprehensive metrics: Accuracy, per-class Precision, Recall, F1, Support
-  - Saves weights, tokenizer, config, and meta.json to models/seniority_encoder
+  - Saves weights, tokenizer, config, and meta.json to models/_shelved/seniority_encoder_bge
+    (not models/seniority_encoder: that meta.json belongs to the live nomic head)
 
 Usage:
   python scripts/train_dual_seniority.py --backbone bge --epochs 5
@@ -42,7 +43,7 @@ from transformers import AutoModel, AutoTokenizer
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_DATA_PATH = ROOT / ".resume_lab" / "seniority" / "titles.jsonl"
-DEFAULT_OUT_DIR = ROOT / "models" / "seniority_encoder"
+DEFAULT_OUT_DIR = ROOT / "models" / "_shelved" / "seniority_encoder_bge"
 
 BACKBONE_MAP = {
     "bge": "BAAI/bge-small-en-v1.5",

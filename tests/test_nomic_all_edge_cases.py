@@ -95,12 +95,12 @@ def test_cache_eviction_storm_and_task_isolation():
 def test_semantic_filter_items_comprehensive_edge_cases():
     """Verify semantic_filter_items survives empty inputs, None values, and adversarial text."""
     # A. Empty items list
-    res_empty = job_service.semantic_filter_items([], "python", "remote", ["software"])
+    res_empty = job_service.semantic_filter_items([], "python")
     assert res_empty == []
 
-    # B. Empty query (no keywords, location, or role filters)
+    # B. Empty query (no keywords)
     dummy_items = [{"title": "Software Engineer", "description": "Python code"}]
-    res_no_query = job_service.semantic_filter_items(dummy_items, "", "", [])
+    res_no_query = job_service.semantic_filter_items(dummy_items, "")
     assert res_no_query == dummy_items
 
     # C. Corrupted items (None fields, empty dicts, missing keys)
@@ -114,8 +114,6 @@ def test_semantic_filter_items_comprehensive_edge_cases():
     filtered_corrupt = job_service.semantic_filter_items(
         corrupted_items,
         keywords="Python Backend",
-        location="Remote",
-        role_filters=["backend"],
         # On the nomic @768 scale these two score ~0.55 and ~0.32; 0.45 sits
         # between them. (0.55 is the calibrated default, tuned on full
         # postings -- a one-line fixture lands on it, not clearly above it.)
@@ -140,8 +138,6 @@ def test_semantic_filter_items_comprehensive_edge_cases():
         res = job_service.semantic_filter_items(
             [{"title": "Software Engineer", "description": "Python developer"}],
             keywords=q,
-            location="Remote",
-            role_filters=[],
             threshold=0.50,
         )
         assert isinstance(res, list)
@@ -158,8 +154,6 @@ def test_semantic_filter_items_comprehensive_edge_cases():
     res_dynamic = job_service.semantic_filter_items(
         batch,
         keywords="Python developer",
-        location="Remote",
-        role_filters=[],
         threshold=dynamic_threshold,
     )
     assert len(res_dynamic) >= 1

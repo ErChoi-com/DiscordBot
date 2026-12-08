@@ -6,7 +6,7 @@ through a channel's gates in the order the live watcher applies them, with
 the same functions, and prints each verdict:
 
   scrape stage (job_service._scrape_filtered_rows_uncached, ATS rows only)
-    platform requested, archive day window, title keywords, location,
+    platform requested, archive day window, location,
     posting age, region
   watcher stage (watchers.manager._run_job_watcher)
     role filter, exclusion terms, already-sent link, semantic threshold,
@@ -92,8 +92,7 @@ def find_rows(needle: str, days: int) -> list[tuple[str, dict[str, Any]]]:
 
 def explain(channel_id: int, settings: dict[str, Any], seen_links: set[str], day: str, row: dict[str, Any]) -> list[tuple[str, bool, str]]:
     steps: list[tuple[str, bool, str]] = []
-    title = str(row.get("title") or "")
-    source = str(row.get("_source_site") or "")
+    source =str(row.get("_source_site") or "")
     is_ats = source in ats_service.ATS_PLATFORMS
     hours_old = int(settings.get("hours_old") or 72)
 
@@ -103,12 +102,15 @@ def explain(channel_id: int, settings: dict[str, Any], seen_links: set[str], day
         span = max(2, -(-hours_old // 24) + 1)
         age_days = (date.today() - date.fromisoformat(day)).days
         steps.append(("archive day window", age_days < span, f"logged {day}, channel reads {span} days"))
-        steps.append(("title keywords", ats_service._matches_keywords(title, settings["keywords"]), repr(settings["keywords"])))
-        steps.append(("location", ats_service._matches_location(str(row.get("location") or ""), settings["location"]),
-                      f"{row.get('location')!r} vs {settings['location']!r}"))
+
+        radius = int(settings.get("radius_miles") or 0)
+        steps.append(("location",
+                      ats_service._matches_location(str(row.get("location") or ""), settings["location"], radius),
+                      f"{row.get('location')!r} vs {settings['location']!r} within {radius} mi"))
         steps.append(("posting age (now)", job_service._posting_age_ok(row, hours_old),
                       f"date_posted={row.get('date_posted')!r}, hours_old={hours_old}"))
-        region_ok = bool(job_service.filter_rows_by_region([dict(row)], location=str(settings.get("location") or "")))
+        region_ok = bool(job_service.filter_rows_by_region(
+            [dict(row)], location=str(settings.get("location") or ""), radius_miles=radius))
         steps.append(("region", region_ok, f"location={settings.get('location')!r}"))
     else:
         steps.append(("board search", True, f"{source or 'unknown'}: the board's search decides; scrape gates not modelled"))
@@ -124,13 +126,12 @@ def explain(channel_id: int, settings: dict[str, Any], seen_links: set[str], day
     sem_th = _float_or(settings.get("semantic_threshold"), DEFAULT_SEMANTIC_THRESHOLD)
     ats_th = _float_or(settings.get("ats_semantic_threshold"), sem_th)
     bar = ats_th if set(ats_service.ATS_PLATFORMS).intersection(item.get("sites") or []) else sem_th
-    # The same test _semantic_candidate_texts makes: a description wins outright.
+    # _semantic_candidate_texts judges the title and, where there is one, the description.
     description = job_service.normalize_description_text(
         item.get("description") or item.get("snippet") or item.get("summary") or item.get("job_description")
     )
-    judged_on = f"description, {len(description)} chars" if description else "title chunks, no description"
-    job_service.semantic_filter_items([item], str(settings.get("keywords") or ""), str(settings.get("location") or ""),
-                                      role_filters, threshold=0.0)
+    judged_on = f"description, {len(description)} chars" if description else "title alone, no description"
+    job_service.semantic_filter_items([item], str(settings.get("keywords") or ""), threshold=0.0)
     score = item.get("semantic_score")
     if score is None:
         steps.append(("semantic threshold", True, "model unavailable or nothing to judge: the watcher lets it through"))
@@ -169,7 +170,7 @@ def main() -> int:
 
     job_service.configure_job_service(load_config())
     store = RuntimeStore(STATE)
-    store.load()
+    store.load(persist_migration=False)
     channels = list(args.channel)
     if args.enabled:
         channels += [cid for cid in store.channel_job_settings if store.get_job_settings(cid)["enabled"] and cid not in channels]

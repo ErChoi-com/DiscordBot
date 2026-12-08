@@ -3,7 +3,9 @@
 Trains a 6-class classifier:
   intern, newgrad, junior, mid, senior, staff
 
-Saves model weights, tokenizer, and metadata to rebuilt_app/models/seniority_encoder.
+Saves model weights, tokenizer, and metadata to models/_shelved/seniority_encoder_bge.
+Retired: the live seniority head is the nomic one in models/seniority_encoder,
+and writing this script's meta.json there would replace that head's meta.
 """
 from __future__ import annotations
 
@@ -21,7 +23,7 @@ from transformers import AutoModel, AutoTokenizer
 
 ROOT = Path(__file__).resolve().parents[1]
 DATA_PATH = ROOT / ".resume_lab" / "seniority" / "titles.jsonl"
-OUT_DIR = ROOT / "models" / "seniority_encoder"
+OUT_DIR = ROOT / "models" / "_shelved" / "seniority_encoder_bge"
 BASE_MODEL = "sentence-transformers/all-MiniLM-L6-v2"
 LOCAL_BASE = ROOT / "models" / "all-MiniLM-L6-v2"
 

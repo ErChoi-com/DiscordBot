@@ -61,7 +61,7 @@ class CompanyNames:
         self._resolvers = dict(DEFAULT_RESOLVERS if resolvers is None else resolvers)
         self._affixes = affixes or PlatformAffixes(AffixLearner(ignore=self._cleaner.fixed_words))
         self._published = Path(published) if published is not None else None
-        self._absorbed: dict[Path, float] = {}
+        self._absorbed: dict[Path, float] = {}  # quality: allow QD004 (bounded: one per published names file)
         self._recheck_days = recheck_days
         self._retry_seconds = retry_seconds
         self._reload_seconds = reload_seconds

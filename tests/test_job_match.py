@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import inspect
 import json
+import random
 import sys
 import threading
 import time
@@ -23,6 +24,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from services import job_match
 from services.jba import description_cache
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from quality import properties as P  # noqa: E402
 
 
 @pytest.fixture(autouse=True)
@@ -689,7 +693,7 @@ def _stub_judge(monkeypatch, scores: dict[str, int] | None, capture: dict | None
         return validate(payload), "gemini-flash"
 
     monkeypatch.setattr(
-        "services.resumes.listing.generate_validated_with_providers", fake
+        "services.resumes.providers.generate_validated_with_providers", fake
     )
 
 
@@ -758,7 +762,7 @@ def test_judge_transport_exception_is_contained(monkeypatch, signal):
     def boom(*args, **kwargs):
         raise RuntimeError("connection reset")
 
-    monkeypatch.setattr("services.resumes.listing.generate_validated_with_providers", boom)
+    monkeypatch.setattr("services.resumes.providers.generate_validated_with_providers", boom)
     report = job_match.rank_jobs(signal, [_job("Embedded Intern")], settings=object(), limit=5)
 
     assert not report.judged
@@ -770,7 +774,7 @@ def test_no_settings_means_no_judge_call(monkeypatch, signal):
     def fail(*args, **kwargs):
         raise AssertionError("must not call a provider without settings")
 
-    monkeypatch.setattr("services.resumes.listing.generate_validated_with_providers", fail)
+    monkeypatch.setattr("services.resumes.providers.generate_validated_with_providers", fail)
     report = job_match.rank_jobs(signal, [_job("Embedded Intern")], settings=None, limit=5)
 
     assert not report.judged
@@ -1687,19 +1691,24 @@ def test_cached_term_words_match_a_fresh_split():
 def test_scoring_a_window_twice_is_stable(signal):
     """Every cache in the prefilter is keyed on profile constants, so a second
     pass over the same postings must reproduce the first exactly."""
-    jobs = [
-        _job("Embedded Firmware Intern (STM32, C)"),
-        _job("Machine Learning Intern (Python)"),
-        _job("Senior Physical Therapist", location="Austin, TX"),
-        _job("Full Stack Developer"),
-    ]
-    first = [job_match.score_job(job, signal) for job in jobs]
-    second = [job_match.score_job(job, signal) for job in jobs]
+    levels = ["", "Senior ", "Junior ", "New Grad ", "Co-op ", "Staff "]
+    roles = ["Embedded Firmware", "Machine Learning", "Physical Therapist", "Full Stack", "Data", "Hardware Test"]
+    kinds = [" Intern", " Developer", " Engineer", "", " Analyst"]
+    tech = ["", " (STM32, C)", " (Python)", " (React, Node)", " (Verilog)"]
+    places = ["Toronto, ON", "Austin, TX", "Remote", "Waterloo, ON", ""]
+    lines = ["Write C for STM32 boards.", "Train PyTorch models.", "Must hold a PT licence.",
+             "Ship React and Node features.", "5+ years required.", ""]
 
-    for before, after in zip(first, second):
-        assert before.total == after.total
-        assert before.components == after.components
-        assert before.entry_fits == after.entry_fits
+    def postings(rng: random.Random) -> job_match.ArchivedJob:
+        title = rng.choice(levels) + rng.choice(roles) + rng.choice(kinds) + rng.choice(tech)
+        return _job(title, location=rng.choice(places),
+                    description=" ".join(rng.sample(lines, rng.randint(0, 3))))
+
+    def score(job: job_match.ArchivedJob) -> tuple[object, ...]:
+        result = job_match.score_job(job, signal)
+        return result.total, result.components, result.entry_fits
+
+    P.deterministic(score, postings, seeds=range(80))
 
 
 # ---------------------------------------------------------------------------
@@ -2338,7 +2347,7 @@ def test_the_judges_plan_is_kept_on_the_score(monkeypatch, signal):
         }]})), "gemini-flash"
 
     monkeypatch.setattr(
-        "services.resumes.listing.generate_validated_with_providers", fake
+        "services.resumes.providers.generate_validated_with_providers", fake
     )
     report = job_match.rank_jobs(
         signal, [_job("Embedded Firmware Intern (STM32)")], settings=object(),

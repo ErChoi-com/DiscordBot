@@ -35,6 +35,30 @@ from typing import Iterable, Literal
 
 AtsStatus = Literal["ok", "degraded", "unreadable", "unknown"]
 
+
+def pypdf_missing_warning() -> str | None:
+    """A startup warning when this interpreter cannot import pypdf, else None.
+
+    Every pypdf caller (this audit, page fill, the layout probes) degrades
+    quietly on its own, so a bot without pypdf builds resumes with no fill
+    and no Type 3 gate and says so only as one log line per build. That ran
+    for weeks (2026-11): pypdf sat in the per-user site-packages, and the
+    scheduled task starts the bot with no APPDATA, which hides that folder.
+    """
+    import importlib.util
+    import sys
+
+    try:
+        if "pypdf" in sys.modules or importlib.util.find_spec("pypdf") is not None:
+            return None
+    except (ImportError, ValueError):
+        pass
+    return (
+        f"[startup] WARNING: pypdf is not importable by {sys.executable}; resume page fill "
+        "and the ATS PDF audit are off. Install it for this interpreter outside the user "
+        f"site: \"{sys.executable}\" -m pip install pypdf"
+    )
+
 # Share of rendered characters drawn with Type 3 (bitmap) fonts.  The seed
 # template scores 0.00 since it gained lmodern; the committed
 # font_pkg_stripped_ok fixture scores 0.0009 on a single stray glyph and must

@@ -1,0 +1,168 @@
+{
+  "val_metrics": {
+    "accuracy": 0.6724336793540946,
+    "macro_f1": 0.6542168945411242,
+    "tp": 192,
+    "fp": 158,
+    "tn": 391,
+    "fn": 126,
+    "relevant_precision": 0.5485714285714286,
+    "relevant_recall": 0.6037735849056604,
+    "irrelevant_precision": 0.7562862669245648,
+    "irrelevant_recall": 0.7122040072859745
+  },
+  "samples_tp": [
+    [
+      "Query: \"data scientist\" \"data analyst\" analytics | Toronto, ON || Job: Data Analyst- Data & Insights at iaemup.fa.ocs.oraclecloud.com (Toronto, ON, Canada, CA). The Data Analyst will support data analysis, reporting, and data operations for Canada\u2019s 9-8-8 Suicide Crisis Helpline. The role will analyze complex datasets, develop dashboards and reports, monitor service performance, and support internal and external data requests. The position will also work with SQL, Python, Tableau, and Microsoft Azure to support data quality, pipelines, reporting infrastructure, and continuous improvement.",
+      0.6910600066184998
+    ],
+    [
+      "Query: \"data scientist\" \"data analyst\" analytics | Toronto, ON || Job: Senior Manager, People Tech & Analytics at docebo (Toronto, Ontario).",
+      0.7404829263687134
+    ],
+    [
+      "Query: \"data scientist\" \"data analyst\" analytics | Toronto, ON || Job: Analytics Lead, Full Stack at jobgether (Canada).",
+      0.7644965648651123
+    ],
+    [
+      "Query: \"data scientist\" \"data analyst\" analytics | Toronto, ON || Job: Manager of Data & Analytics at jobgether (Canada).",
+      0.7529856562614441
+    ]
+  ],
+  "samples_fp": [
+    [
+      "Query: QA Engineer | Toronto, ON || Job: Customer Engineer at collibra (Remote, Canada).",
+      0.5275925993919373
+    ],
+    [
+      "Query: QA Engineer | Toronto, ON || Job: Senior Backend Engineer \u2014 AI Stream at jobgether (Canada).",
+      0.5261475443840027
+    ],
+    [
+      "Query: QA Engineer | Toronto, ON || Job: Senior Software Engineer, Instacart Business at jobgether (Canada).",
+      0.5012205839157104
+    ],
+    [
+      "Query: QA Engineer | Toronto, ON || Job: Senior Security Engineer - Pentester at jobgether (Canada).",
+      0.5236164927482605
+    ]
+  ],
+  "samples_tn": [
+    [
+      "Query: \"computer engineering\" software \"electrical engineering\" intern | Ontario | internship || Job: Paid Social Media Intern at super.com (Canada, Remote). At Super.com http://Super.com, we\u2019re on a mission to help people save more, earn more, and get more out of life. That goes for both our customers and our team. For our employees, Super.com http://Super.com is more than just a workplace - it\u2019s an opportunity to grow, make an impact, and unlock your full potential. We invest in learning, celebrate bold",
+      0.26541978120803833
+    ],
+    [
+      "Query: \"computer engineering\" software \"electrical engineering\" intern | Ontario | internship || Job: Internal Audit - Intern at cibc (Toronto, ON). We\u2019re building a relationship-oriented bank for the modern world. We need talented, passionate professionals who are dedicated to doing what\u2019s right for our clients. At CIBC, we embrace your strengths and your ambitions, so you are empowered at work. Our team members have what they need to make a meaningful impact and are truly valued for who they are and",
+      0.20343753695487976
+    ],
+    [
+      "Query: \"computer engineering\" software \"electrical engineering\" intern | Ontario | internship || Job: Business Analyst Intern (Fall/September 2026, 8 Months) at internshiplist2000 (Oakville, Ontario - Canada; Toronto, Ontario - Canada; Waterloo, Ontario - Canada).",
+      0.2526329457759857
+    ],
+    [
+      "Query: \"computer engineering\" software \"electrical engineering\" intern | Ontario | internship || Job: Solutions Delivery Intern, Verticals (Fall/September 2026, 8 Months) at internshiplist2000 (Oakville, Ontario - Canada).",
+      0.24557119607925415
+    ]
+  ],
+  "samples_fn": [
+    [
+      "Query: \"computer engineering\" software \"electrical engineering\" intern | Ontario | internship || Job: Junior Software Engineer Co-op (Collider) at trulioo-coopandinterns (Vancouver, BC, Remote). Are you ready to embark on a career that truly affects people around the world? Trulioo invites you to be a catalyst for change in the dynamic realm of digital identity verification. As the global front-runner in our industry, we are redefining how businesses grow, innovate and comply online. Picture yourself at the forefront of innovation, contributing to our award-winning",
+      0.3393818438053131
+    ],
+    [
+      "Query: \"computer engineering\" software \"electrical engineering\" intern | Ontario | internship || Job: Co-op/Intern AI Quality, Evaluation & Security at kinaxis (Ottawa, ON, CA). About Kinaxis Are you looking to join an innovative, market-leading company where you can truly elevate your career? At Kinaxis we are serious about culture, we are serious about technology, we are serious about customers, and we are serious about not taking ourselves too seriously. If you are looking to be part of an incredible growth story, then we might",
+      0.26514050364494324
+    ],
+    [
+      "Query: \"computer engineering\" software \"electrical engineering\" intern | Ontario | internship || Job: Junior Software Developer, Winter 2027 (Co-op/Internship) - 4 Months at bmo (Toronto, ON, CAN). Application Deadline: 09/24/2026 Address: 33 Dundas Street West Job Family Group: Technology As a co-op/intern student at BMO, you will have the opportunity to be heard, keep growing and make a difference. You will be part of our campus program to gain the skills and knowledge needed to take on roles similar to the description listed below. Our student experience",
+      0.2066585123538971
+    ],
+    [
+      "Query: \"computer engineering\" software \"electrical engineering\" intern | Ontario | internship || Job: Co-op, Robotics Research \u2013 Physical AI at rockwellautomation (Waterloo, Ontario, Canada).",
+      0.30789920687675476
+    ]
+  ],
+  "adversarial_results": [
+    {
+      "text": "Query: culinary chef kitchen cook || Job: Executive Sous Chef at Marriott Hotel. Lead kitchen staff, design seasonal dinner menus, oversee inventory.",
+      "expected": "relevant",
+      "predicted": "relevant",
+      "p_relevant": 0.67,
+      "p_irrelevant": 0.33,
+      "passed": true
+    },
+    {
+      "text": "Query: registered nurse RN clinical healthcare || Job: Staff Nurse - Emergency Dept at Mount Sinai Hospital. Provide triage, acute emergency nursing care, administer medications.",
+      "expected": "relevant",
+      "predicted": "relevant",
+      "p_relevant": 0.536,
+      "p_irrelevant": 0.464,
+      "passed": true
+    },
+    {
+      "text": "Query: commercial electrician wiring conduit trades || Job: Journeyman Electrician at Linamar. Run conduit, wire industrial electrical panels, troubleshoot PLC motors.",
+      "expected": "relevant",
+      "predicted": "relevant",
+      "p_relevant": 0.522,
+      "p_irrelevant": 0.478,
+      "passed": true
+    },
+    {
+      "text": "Query: high school math teacher education || Job: Secondary Mathematics Teacher at Toronto District School Board. Teach algebra, calculus, and evaluate student performance.",
+      "expected": "relevant",
+      "predicted": "relevant",
+      "p_relevant": 0.523,
+      "p_irrelevant": 0.477,
+      "passed": true
+    },
+    {
+      "text": "Query: \"computer engineering\" hardware embedded intern || Job: Embedded Firmware Engineering Intern at Qualcomm. Write C/C++ drivers for ARM microcontrollers, debug via JTAG.",
+      "expected": "relevant",
+      "predicted": "irrelevant",
+      "p_relevant": 0.435,
+      "p_irrelevant": 0.565,
+      "passed": false
+    },
+    {
+      "text": "Query: \"computer engineering\" software intern || Job: Corporate Strategy & Finance Intern at FinTech Startup. Analyze competitive market decks, prepare investor presentations.",
+      "expected": "irrelevant",
+      "predicted": "irrelevant",
+      "p_relevant": 0.36,
+      "p_irrelevant": 0.64,
+      "passed": true
+    },
+    {
+      "text": "Query: registered nurse RN clinical healthcare || Job: Medical Billing Specialist at Clinic Inc. Process insurance claims, manage billing spreadsheets and medical coding data.",
+      "expected": "irrelevant",
+      "predicted": "relevant",
+      "p_relevant": 0.594,
+      "p_irrelevant": 0.406,
+      "passed": false
+    },
+    {
+      "text": "Query: commercial electrician wiring conduit trades || Job: Retail Sales Associate - Electrical Aisle at Home Depot. Help customers find wire nuts, stock shelves, answer questions.",
+      "expected": "irrelevant",
+      "predicted": "relevant",
+      "p_relevant": 0.627,
+      "p_irrelevant": 0.373,
+      "passed": false
+    },
+    {
+      "text": "Query: culinary chef kitchen cook || Job: Food Delivery Driver at DoorDash. Pick up orders from local restaurants and deliver meals safely to customers in vehicle.",
+      "expected": "irrelevant",
+      "predicted": "relevant",
+      "p_relevant": 0.697,
+      "p_irrelevant": 0.303,
+      "passed": false
+    },
+    {
+      "text": "Query: high school math teacher education || Job: Daycare Assistant at Sunshine Early Learning. Supervise toddler playtime, assist with snack distribution and nap schedule.",
+      "expected": "irrelevant",
+      "predicted": "relevant",
+      "p_relevant": 0.617,
+      "p_irrelevant": 0.383,
+      "passed": false
+    }
+  ]
+}

@@ -58,7 +58,7 @@ def test_rows_arrive_in_chunks_and_none_are_returned(platform):
     urls = sorted(r["job_url"] for c in chunks for r in c)
     assert urls == sorted(f"https://x/c{i}/{j}" for i in range(10) for j in range(3))
     assert platform["dedup"] == len(chunks), "every chunk is deduped against the archive"
-    assert ats_service.LAST_FANOUT[PLATFORM] == {"submitted": 10, "completed": 10}
+    assert ats_service.LAST_FANOUT[PLATFORM].items() >= {"submitted": 10, "completed": 10}.items()  # plus its stamp
 
 
 def test_without_a_sink_the_rows_are_returned_as_before(platform):

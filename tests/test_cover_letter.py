@@ -10,8 +10,12 @@ from pathlib import Path
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+
+from quality import properties as P  # noqa: E402
 
 from services.resumes.configkey import GeminiSettings
+from services.resumes import providers
 from services.resumes.cover import (
     _audit_cover_paragraphs,
     build_cover_inventory,
@@ -27,6 +31,7 @@ from services.resumes.cover import (
     validate_cover_paragraph,
 )
 from services.resumes.listing import JobContext, ScrapedJobPosting
+from services.resumes import posting_scrape, resume_writer
 from services.resumes.structured import StructuredSelection, load_structured_profile
 
 
@@ -37,13 +42,14 @@ def _isolate_state(tmp_path, monkeypatch):
     import services.resumes.cover as cover_module
     import services.resumes.listing as listing_module
 
-    monkeypatch.setattr(listing_module, "STRUCTURED_SELECTION_CACHE_DIR", tmp_path / "sel_cache")
-    monkeypatch.setattr(listing_module, "STRUCTURED_TELEMETRY_PATH", tmp_path / "telemetry.jsonl")
+    monkeypatch.setattr(resume_writer, "STRUCTURED_SELECTION_CACHE_DIR", tmp_path / "sel_cache")
+    monkeypatch.setattr(resume_writer, "STRUCTURED_TELEMETRY_PATH", tmp_path / "telemetry.jsonl")
     monkeypatch.setattr(listing_module, "SCRAPE_TELEMETRY_PATH", tmp_path / "scrape.jsonl")
+    monkeypatch.setattr(posting_scrape, "SCRAPE_TELEMETRY_PATH", tmp_path / "scrape.jsonl")
     monkeypatch.setattr(cover_module, "COVER_TELEMETRY_PATH", tmp_path / "cover.jsonl")
-    monkeypatch.setattr(listing_module, "_openrouter_api_key", lambda: None)
-    monkeypatch.setattr(listing_module, "_groq_api_key", lambda: None)
-    listing_module._PROVIDER_COOLDOWN_UNTIL.clear()
+    monkeypatch.setattr(providers, "_openrouter_api_key", lambda: None)
+    monkeypatch.setattr(providers, "_groq_api_key", lambda: None)
+    providers._PROVIDER_COOLDOWN_UNTIL.clear()
 
 
 PROFILE_DIR = Path(__file__).resolve().parents[1] / "src" / "services" / "resumes" / "resumes_cache" / "xboxsignout._"
@@ -253,12 +259,11 @@ def test_validate_paragraph_rejects_markup() -> None:
 
 
 def test_audit_cover_paragraphs_flags_ungrounded_claim(monkeypatch) -> None:
-    # Provider dispatch is centralized in listing._iter_provider_responses,
+    # Provider dispatch is centralized in providers._iter_provider_responses,
     # so the fake must be installed on the listing module.
-    import services.resumes.listing as listing_module
 
     monkeypatch.setattr(
-        listing_module,
+        providers,
         "_generate_with_gemini",
         lambda *a, **k: json.dumps(
             {"verdicts": [{"id": 0, "fabricated": True, "phrase": "Kubernetes"}]}
@@ -371,7 +376,15 @@ def test_generate_with_fake_gemini_uses_validated_paragraphs(tmp_path) -> None:
     assert "Dear Example Co Hiring Team," in result.latex_document
 
 
-def test_generate_drops_invented_numbers_and_falls_back() -> None:
+def test_generate_drops_invented_numbers_and_falls_back(monkeypatch) -> None:
+    """With invented metrics off for the profile, a paragraph carrying a figure
+    the background never states is refused, as a resume bullet's would be."""
+    import types
+
+    import services.resumes.cover as cover_module
+
+    monkeypatch.setattr(cover_module, "_effective_render_config",
+                        lambda config: types.SimpleNamespace(allow_invented_metrics=False))
     bad_payload = json.dumps(
         {
             "body_paragraphs": [
@@ -395,17 +408,35 @@ def test_generate_drops_invented_numbers_and_falls_back() -> None:
     assert "55" not in (result.latex_document or "")
 
 
+def test_invented_numbers_stand_when_the_profile_allows_them() -> None:
+    """The owner allows invented metrics; the cover letter follows the same
+    setting the resume does rather than banning every figure."""
+    payload = json.dumps(
+        {
+            "body_paragraphs": [
+                "At Example Co I boosted model accuracy by 87% while rebuilding the evaluation harness end to end.",
+                "I also cut infrastructure costs 55% by consolidating the team's batch jobs onto one scheduler.",
+            ]
+        }
+    )
+    result = generate_cover_letter(
+        GEMINI_SETTINGS, JOB, TEMPLATE_PATH, BASEINFO_PATH,
+        scraper=lambda url: _scraped(), client_factory=_gemini_factory(payload),
+    )
+    assert result.summary is not None
+    assert not any("ungrounded number" in reason for reason in result.summary["dropped_paragraphs"])
+
+
 def test_generate_pairs_with_cached_resume_selection() -> None:
-    import services.resumes.listing as listing_module
 
     scraped = _scraped()
     # A cached selection for the same listing proves the cover reused the
     # resume build's decisions rather than re-deriving its own.
     raw = json.dumps({"keywords": ["react"], "ranking": ML_FLAVOURED_RANKING})
-    cache_path = listing_module._selection_cache_path(
+    cache_path = resume_writer._selection_cache_path(
         JOB.posting_url, CATALOG.header_block, scraped.description
     )
-    listing_module._store_cached_selection(cache_path, raw, "gemini")
+    resume_writer._store_cached_selection(cache_path, raw, "gemini")
 
     result = generate_cover_letter(
         KEYLESS_SETTINGS,
@@ -479,6 +510,20 @@ def test_latex_escape_and_plain_roundtrip() -> None:
     assert latex_to_plain("Built \\textbf{Kafka} pipelines with 41\\% gains \\\\") == (
         "Built Kafka pipelines with 41% gains"
     )
+
+
+def test_escaped_text_reads_back_as_itself() -> None:
+    """What a bullet says survives being escaped into LaTeX and flattened back.
+
+    Characters LaTeX spells as commands (~ and ^) are left out: they flatten to
+    a space by design. A brace used to come back as a stray backslash.
+    """
+    alphabet = "abcXYZ019 .,-&%#$_{}"
+
+    def text(rng):
+        return "".join(rng.choice(alphabet) for _ in range(rng.randint(0, 30)))
+
+    P.round_trip(latex_escape, latex_to_plain, text, eq=lambda back, x: back == " ".join(x.split()))
 
 
 def test_render_letter_escapes_company_and_title() -> None:

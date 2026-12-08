@@ -54,7 +54,6 @@ import sqlite3
 import sys
 import tempfile
 import time
-import zipfile
 from collections import Counter
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -94,6 +93,9 @@ BOT_CONSOLE_LOG = ROOT / "logs" / "bot_console.log"
 INTERACTION_ERRORS_LOG = ROOT / ".interaction_errors.log"
 # Where the Reddit watchers keep their .reddit_seen_<channel>*.json files.
 RUNTIME_DIR = ROOT
+# The ATS scrape loop's cursor file in RUNTIME_DIR (watchers.manager._ATS_ROTATION_STATE,
+# not imported: that pulls in discord.py for one string; a test holds them equal).
+ATS_ROTATION_STATE = ".bot_state.ats_rotation.json"
 RESUMES_CACHE_PATH = ROOT / "src" / "services" / "resumes" / "resumes_cache"
 
 mcp = MCPServer(
@@ -429,9 +431,14 @@ _archive_readonly()
 
 @mcp.tool(
     description=(
-        "Search archived job postings from the last `days` days. Supports keyword matching on title, "
-        "company, location, and description. In 'compact' format (default), returns high-density text lines "
-        "with job IDs to save tokens. Use `get_job_details(job_id)` to inspect descriptions."
+        "Search archived postings from the last `days` days with the bot's own code "
+        "(services.archive_search), not a text search: for a typed `query`, the scrapers' word match "
+        "(ats_service._matches_keywords: the field in the title, or named in the description); then "
+        "job_service.dedupe_job_rows, shape_job_item, and the job watcher's channel_prefilter (the "
+        "level the query names, e.g. 'intern', exclusion terms, location) and channel_semantic_filter, "
+        "ranked by its semantic score. channel_id runs that channel's settings; query/location "
+        "override them. The newest 300 survivors reach the model; semantic=false skips it. "
+        "Reports what each stage dropped. Use `get_job_details(job_id)` for a description."
     ),
     annotations=READ_ONLY,
 )
@@ -440,127 +447,76 @@ def search_jobs(
     days: Any = 3,
     company: Any = "",
     location: Any = "",
+    channel_id: Any = None,
     limit: Any = 15,
+    semantic: Any = True,
     format: Any = "compact",
 ) -> dict[str, Any] | str:
-    query_str = _coerce_query_str(query)
-    company_str = _coerce_query_str(company)
-    loc_str = _coerce_query_str(location)
+    from services import archive_search
+
     days_val = _coerce_int(days, 3, 1, MAX_WINDOW_DAYS)
     limit_val = _coerce_int(limit, 15, 1, MAX_RESULTS)
+    run_semantic = str(semantic).strip().lower() not in ("false", "0", "no", "off")
     format_val = _coerce_format(format, "compact")
+    company_str = _coerce_query_str(company)
+    settings: dict[str, Any] = {}
+    if channel_id not in (None, ""):
+        cid, error = _state_channel(channel_id)
+        store = _open_store()
+        if error or cid not in store.channel_job_settings:
+            return {"error": error or f"Channel {cid} has no job watcher configured."}
+        settings = dict(store.get_job_settings(cid))
+    for key, value in (("keywords", query), ("location", location)):
+        if _coerce_query_str(value):
+            settings[key] = _coerce_query_str(value)
+    keywords = str(settings.get("keywords") or "")
+    # The watcher judges the field by the model alone; the word match is the
+    # scrapers', used here only to narrow 127k rows for a query the caller typed.
+    word_match = keywords if _coerce_query_str(query) else ""
 
     start_date = (date.today() - timedelta(days=days_val - 1)).strftime("%Y-%m-%d")
     conn = _connect_jobs_db()
-
-    matches: list[dict[str, Any]] = []
-    total_scanned = 0
-
-    if conn is not None:
-        try:
-            sql = "SELECT id, date_key, data FROM jobs WHERE date_key >= ?"
-            params: list[Any] = [start_date]
-
-            query_tokens = [tok for tok in query_str.lower().split() if tok]
-            for tok in query_tokens:
-                sql += " AND data LIKE ?"
-                params.append(f"%{tok}%")
-
-            if company_str:
-                sql += " AND data LIKE ?"
-                params.append(f"%{company_str.lower()}%")
-
-            sql += " ORDER BY id DESC"
-            cursor = conn.execute(sql, params)
-
-            from services.job_service import matches_channel_location
-
-            seen_identities: set[tuple[str, str]] = set()
-            for row in cursor:
-                total_scanned += 1
-                try:
-                    data = json.loads(row["data"])
-                except Exception:
-                    continue
-
-                title = str(data.get("title") or "").strip()
-                comp = str(data.get("company") or "").strip()
-                loc = str(data.get("location") or "").strip()
-                url = str(data.get("job_url") or data.get("link") or "").strip()
-                site = str(data.get("_source_site") or data.get("site") or "").strip()
-                date_posted = str(data.get("date_posted") or row["date_key"] or "").strip()
-
-                # Location first: deduping first would let an out-of-area copy
-                # of a posting claim its identity and hide the in-area one.
-                if loc_str and not matches_channel_location(loc, loc_str):
-                    continue
-
-                identity = (title.lower(), comp.lower())
-                if identity in seen_identities:
-                    continue
-                seen_identities.add(identity)
-
-                matches.append({
-                    "id": int(row["id"]),
-                    "title": title,
-                    "company": comp,
-                    "location": loc,
-                    "source": site or "unknown",
-                    "date_posted": date_posted,
-                    "url": url,
-                })
-                if len(matches) >= limit_val:
-                    break
-        finally:
-            conn.close()
-    else:
-        from services.job_match import load_window_jobs
-        from services.job_service import matches_channel_location
-
-        jobs, _ = load_window_jobs(days_val)
-        needle = query_str.lower()
-        for idx, job in enumerate(jobs):
-            if needle and needle not in job.match_text():
-                continue
-            if company_str and company_str.lower() not in (job.company or "").lower():
-                continue
-            if loc_str and not matches_channel_location(job.location or "", loc_str):
-                continue
-            matches.append({
-                "id": idx + 1,
-                "title": job.title,
-                "company": job.company,
-                "location": job.location,
-                "source": job.site_label or "unknown",
-                "date_posted": job.date_posted,
-                "url": job.link,
-            })
-            if len(matches) >= limit_val:
-                break
-
-    if format_val == "compact":
-        lines = [
-            f"Found {len(matches)} jobs (window: {days_val}d, start: {start_date}):",
-            "-" * 60,
-        ]
-        for m in matches:
-            loc = f" | Loc: {m['location']}" if m["location"] else ""
-            lines.append(
-                f"[id:{m['id']}] {m['title']} @ {m['company']}{loc} [{m['date_posted']}] ({m['source']})"
-            )
-            if m["url"]:
-                lines.append(f"  URL: {m['url']}")
-        lines.append("-" * 60)
-        lines.append("Tip: Call get_job_details(job_id=...) to inspect description.")
-        return "\n".join(lines)
-
-    return {
-        "query": query_str,
-        "days": days_val,
-        "start_date": start_date,
-        "total_matches": len(matches),
-        "jobs": matches,
+    if conn is None:
+        return {"error": "jobs.db unavailable"}
+    try:
+        rows = ((row["id"], row["data"]) for row in conn.execute(
+            "SELECT id, data FROM jobs WHERE date_key >= ? ORDER BY id DESC", [start_date]))
+        found = archive_search.search_rows(
+            rows, settings, word_query=word_match, company=company_str, semantic=run_semantic)
+    finally:
+        conn.close()
+    matches = [
+        {
+            "id": item["id"], "title": item.get("title"), "company": item.get("company"),
+            "source": item.get("site_label") or item.get("site") or "unknown",
+            "score": item.get("semantic_score"), "url": item.get("link"),
+        }
+        for item in found.jobs[:limit_val]
+    ]
+    payload = {
+        "keywords": keywords, "location": settings.get("location") or "", "days": days_val,
+        "start_date": start_date, "scanned": found.scanned, "hits": found.hits,
+        "hit_cap_reached": found.hits >= archive_search.HIT_CAP, "dropped": dict(found.dropped),
+        "not_scored_over_cap": found.unscored, "passed": len(found.jobs), "jobs": matches,
     }
+    if format_val != "compact":
+        return payload
+
+    stages = ", ".join(f"-{n} {name}" for name, n in found.dropped.items() if n)
+    cap_note = f" (hit cap {archive_search.HIT_CAP}: newest only)" if payload["hit_cap_reached"] else ""
+    gates = "word, role and location" if word_match else "role and location"
+    lines = [
+        f"search_jobs '{keywords}' in '{payload['location'] or 'anywhere'}', {days_val}d from {start_date}: "
+        f"scanned {found.scanned}, {found.hits} past the {gates} filters{cap_note}; {stages or 'nothing dropped'}"
+        + (f"; {found.unscored} more not scored (cap {archive_search.SCORED_CAP})" if found.unscored else "")
+        + f" -> {len(found.jobs)} passed",
+    ]
+    for m in matches:
+        score = f"[{m['score']:.2f}] " if isinstance(m["score"], float) else ""
+        lines.append(f"[id:{m['id']}] {score}{m['title']} ({m['source']})")
+        if m["url"]:
+            lines.append(f"  URL: {m['url']}")
+    return "\n".join(lines)
 
 
 @mcp.tool(
@@ -588,6 +544,9 @@ def get_job_details(
     if conn is None:
         return {"error": "jobs.db not accessible"}
 
+    from services import archive_search
+    from services.jba import description_cache
+
     job_data: dict[str, Any] | None = None
     try:
         if resolved_id is not None:
@@ -595,13 +554,9 @@ def get_job_details(
             if row:
                 job_data = json.loads(row["data"])
         elif url_str:
-            row = conn.execute(
-                "SELECT id, data FROM jobs WHERE data LIKE ? LIMIT 1",
-                (f"%{url_str}%",),
-            ).fetchone()
-            if row:
-                resolved_id = int(row["id"])
-                job_data = json.loads(row["data"])
+            hit = archive_search.find_by_link(conn, url_str)  # the bot's link identity, not a substring
+            if hit:
+                resolved_id, job_data = hit.row_id, hit.record
 
         if job_data is None:
             return {"error": f"Job not found (id={job_id}, url={url_str})"}
@@ -610,12 +565,11 @@ def get_job_details(
         job_url = str(job_data.get("job_url") or job_data.get("link") or url_str).strip()
 
         if not description and job_url:
-            desc_row = conn.execute(
-                "SELECT body, status FROM job_descriptions WHERE url_key = ? LIMIT 1",
-                (job_url,),
-            ).fetchone()
-            if desc_row and desc_row["status"] == "ok":
-                description = str(desc_row["body"] or "")
+            # The ranker's description cache, under its own key (description_cache.url_key).
+            cached = description_cache.lookup([job_url], conn)
+            status, body = cached.get(description_cache.url_key(job_url), ("", ""))
+            if status == description_cache.STATUS_OK:
+                description = body
 
         from services.job_service import compact_job_description
 
@@ -660,9 +614,11 @@ def find_specific_job(
     limit: Any = 3,
     format: str = "compact",
 ) -> Any:
+    from services import archive_search
+
     resolved_id = _coerce_job_id(job_id)
-    clean_q = _coerce_query_str(query).lower()
-    clean_comp = str(company or "").strip().lower()
+    clean_q = _coerce_query_str(query)
+    clean_comp = str(company or "").strip()
     clean_loc = _coerce_query_str(location)
     clean_url = str(url or "").strip()
     target_dt = str(date_or_month or "").strip()
@@ -672,170 +628,33 @@ def find_specific_job(
 
     if not clean_q and not clean_comp and resolved_id is None and not clean_url:
         return {"error": "Must specify at least one search criterion: query, company, job_id, or url."}
-
-    matched_jobs: list[dict[str, Any]] = []
-
-    # 1. Search in active SQLite jobs.db
     conn = _connect_jobs_db()
-    if conn:
-        try:
-            if resolved_id is not None:
-                row = conn.execute("SELECT id, date_key, data FROM jobs WHERE id = ?", (resolved_id,)).fetchone()
-                if row:
-                    try:
-                        d = json.loads(row[2])
-                        matched_jobs.append({
-                            "id": row[0],
-                            "title": d.get("title", ""),
-                            "company": d.get("company", ""),
-                            "location": d.get("location", "Unknown"),
-                            "date_posted": d.get("date_posted") or row[1],
-                            "url": d.get("url") or d.get("link", ""),
-                            "source": d.get("source") or d.get("site", "jobs.db"),
-                            "level": d.get("level", ""),
-                            "description": d.get("description", ""),
-                            "found_in": f"jobs.db (id:{row[0]})",
-                        })
-                    except Exception:
-                        pass
-            elif clean_url:
-                rows = conn.execute("SELECT id, date_key, data FROM jobs WHERE data LIKE ? LIMIT ?", (f"%{clean_url}%", lim)).fetchall()
-                for r in rows:
-                    try:
-                        d = json.loads(r[2])
-                        matched_jobs.append({
-                            "id": r[0],
-                            "title": d.get("title", ""),
-                            "company": d.get("company", ""),
-                            "location": d.get("location", "Unknown"),
-                            "date_posted": d.get("date_posted") or r[1],
-                            "url": d.get("url") or d.get("link", ""),
-                            "source": d.get("source") or d.get("site", "jobs.db"),
-                            "level": d.get("level", ""),
-                            "description": d.get("description", ""),
-                            "found_in": f"jobs.db (id:{r[0]})",
-                        })
-                    except Exception:
-                        pass
-            else:
-                where_clauses = []
-                params = []
-                if target_dt:
-                    where_clauses.append("date_key LIKE ?")
-                    params.append(f"{target_dt}%")
-                if clean_q:
-                    words = [w.strip() for w in clean_q.split() if len(w.strip()) > 1]
-                    if len(words) > 1:
-                        token_clauses = []
-                        for w in words:
-                            token_clauses.append("(LOWER(json_extract(data, '$.title')) LIKE ? OR LOWER(json_extract(data, '$.description')) LIKE ?)")
-                            params.extend([f"%{w}%", f"%{w}%"])
-                        where_clauses.append(f"({' AND '.join(token_clauses)})")
-                    else:
-                        where_clauses.append("(LOWER(json_extract(data, '$.title')) LIKE ? OR LOWER(json_extract(data, '$.description')) LIKE ?)")
-                        params.extend([f"%{clean_q}%", f"%{clean_q}%"])
-                if clean_comp:
-                    where_clauses.append("LOWER(json_extract(data, '$.company')) LIKE ?")
-                    params.append(f"%{clean_comp}%")
-
-                where_sql = f"WHERE {' AND '.join(where_clauses)}" if where_clauses else ""
-                db_limit = max(lim * 50, 500) if clean_loc else lim
-                sql = f"SELECT id, date_key, data FROM jobs {where_sql} ORDER BY id DESC LIMIT ?"
-                params.append(db_limit)
-                for r in conn.execute(sql, params):
-                    try:
-                        d = json.loads(r[2])
-                        if clean_loc:
-                            from services.job_service import matches_channel_location
-                            if not matches_channel_location(d.get("location") or "", clean_loc):
-                                continue
-                        matched_jobs.append({
-                            "id": r[0],
-                            "title": d.get("title", ""),
-                            "company": d.get("company", ""),
-                            "location": d.get("location", "Unknown"),
-                            "date_posted": d.get("date_posted") or r[1],
-                            "url": d.get("url") or d.get("link", ""),
-                            "source": d.get("source") or d.get("site", "jobs.db"),
-                            "level": d.get("level", ""),
-                            "description": d.get("description", ""),
-                            "found_in": f"jobs.db (id:{r[0]})",
-                        })
-                        if len(matched_jobs) >= lim:
-                            break
-                    except Exception:
-                        pass
-        finally:
-            conn.close()
-
-    # 2. Search in historical weekly JSON zips if needed
-    if do_archives and len(matched_jobs) < lim:
-        archives_dir = JBA_DIR / "jobs"
-        if archives_dir.is_dir():
-            month_dirs = sorted([d for d in archives_dir.iterdir() if d.is_dir() and re.match(r"^\d{4}-\d{2}$", d.name)], reverse=True)
-            for mdir in month_dirs:
-                if target_dt and not mdir.name.startswith(target_dt[:7]):
-                    continue
-                zip_files = sorted(mdir.glob("*.zip"), reverse=True)
-                for zf_path in zip_files:
-                    try:
-                        with zipfile.ZipFile(zf_path, "r") as zf:
-                            for name in zf.namelist():
-                                if not name.endswith(".json") or not re.match(r"^\d{4}-\d{2}-\d{2}\.json$", name):
-                                    continue
-                                if target_dt and len(target_dt) == 10 and not name.startswith(target_dt):
-                                    continue
-                                try:
-                                    raw = json.loads(zf.read(name).decode("utf-8"))
-                                    items = raw if isinstance(raw, list) else raw.get("jobs", [])
-                                    for it in items:
-                                        t = str(it.get("title") or "")
-                                        c = str(it.get("company") or "")
-                                        u = str(it.get("url") or it.get("job_url") or it.get("link") or "")
-                                        jid = it.get("id")
-                                        if resolved_id is not None and str(jid or "") != str(resolved_id):
-                                            continue
-                                        if clean_url and clean_url not in u:
-                                            continue
-                                        if clean_q:
-                                            words = [w.strip() for w in clean_q.split() if len(w.strip()) > 1]
-                                            t_low = t.lower()
-                                            d_low = str(it.get("description") or "").lower()
-                                            if words:
-                                                if not all(w in t_low or w in d_low for w in words):
-                                                    continue
-                                            elif clean_q not in t_low and clean_q not in d_low:
-                                                continue
-                                        if clean_comp and clean_comp not in c.lower():
-                                            continue
-                                        if clean_loc:
-                                            from services.job_service import matches_channel_location
-                                            if not matches_channel_location(it.get("location") or "", clean_loc):
-                                                continue
-                                        matched_jobs.append({
-                                            "id": it.get("id"),
-                                            "title": t,
-                                            "company": c,
-                                            "location": it.get("location") or "Unknown",
-                                            "date_posted": it.get("date_posted") or it.get("date") or name.replace(".json", ""),
-                                            "url": u,
-                                            "source": it.get("source") or it.get("site") or "archive",
-                                            "level": it.get("level", ""),
-                                            "description": it.get("description", ""),
-                                            "found_in": f"{zf_path.name}/{name}",
-                                        })
-                                        if len(matched_jobs) >= lim:
-                                            break
-                                except Exception:
-                                    continue
-                                if len(matched_jobs) >= lim:
-                                    break
-                    except Exception:
-                        continue
-                    if len(matched_jobs) >= lim:
-                        break
-                if len(matched_jobs) >= lim:
-                    break
+    if conn is None:
+        return {"error": "jobs.db not found or unreadable"}
+    # Every verdict is the bot's (archive_search): its day reader, word match,
+    # company_matches, channel_prefilter and link identity.
+    hits: list[Any] = []
+    try:
+        if resolved_id is not None:
+            row = conn.execute("SELECT date_key, data FROM jobs WHERE id = ?", (resolved_id,)).fetchone()
+            record = json.loads(row[1]) if row else None
+            if isinstance(record, dict):
+                hits = [archive_search.Found(resolved_id, str(row[0]), record, archive_search.shape_row(record))]
+        elif clean_url:
+            hit = archive_search.find_by_link(conn, clean_url)
+            if hit:
+                hits = [hit]
+            elif do_archives:
+                live = set(archive_search.archive_dates(conn, target_dt, zipped=False))
+                zipped = [d for d in archive_search.archive_dates(conn, target_dt) if d not in live]
+                hits = archive_search.find_postings(conn, zipped, url=clean_url, limit=1)
+        else:
+            days = archive_search.archive_dates(conn, target_dt, zipped=do_archives)
+            hits = archive_search.find_postings(
+                conn, days, query=clean_q, company=clean_comp, location=clean_loc, limit=lim)
+    finally:
+        conn.close()
+    matched_jobs = [_found_fields(f) for f in hits]
 
     if fmt == "json":
         return {
@@ -863,6 +682,25 @@ def find_specific_job(
             lines.append(f"  Description snippet: {snippet}...")
         lines.append("-" * 70)
     return "\n".join(lines)
+
+
+def _found_fields(found: Any) -> dict[str, Any]:
+    """An archive_search.Found as the lookup tools show it: the archived
+    fields, with link, location and source label as shape_job_item gives them."""
+    raw, shaped = found.record, found.shaped
+    link = str(shaped.get("link") or "")
+    return {
+        "id": found.row_id,
+        "title": str(raw.get("title") or ""),
+        "company": str(raw.get("company") or ""),
+        "location": shaped.get("location") or raw.get("location") or "Unknown",
+        "date_posted": raw.get("date_posted") or found.day,
+        "url": link if "://" in link else "",
+        "source": shaped.get("site_label") or shaped.get("site") or "archive",
+        "level": raw.get("level", ""),
+        "description": shaped.get("description") or "",
+        "found_in": f"jobs.db (id:{found.row_id})" if found.row_id is not None else f"archive {found.day}",
+    }
 
 
 _ATS_BOARD_URLS = {
@@ -897,64 +735,50 @@ def _ats_board_url(platform: str, slug: str) -> str:
 
 @mcp.tool(
     description=(
-        "Summarise the job archive over the last `days` days: total count, posting breakdown by source board, "
-        "and top hiring companies. Top companies list is clamped to avoid token bloat."
+        "Summarise the job archive over the last `days` days (default today): raw rows per day, distinct "
+        "postings after the watcher's dedupe, breakdown by source board, and top hiring companies. "
+        "Reads every row in the window (~70k a day, seconds each), so keep `days` small."
     ),
     annotations=READ_ONLY,
 )
 @_compact_by_default
-def archive_stats(days: Any = 7, top: Any = 10, format: Any = "compact") -> dict[str, Any] | str:
+def archive_stats(days: Any = 1, top: Any = 10, format: Any = "compact") -> dict[str, Any] | str:
+    from services import job_service
+    from services.jba import merge_data
     from services.job_match import window_dates
 
-    days_val = _coerce_int(days, 7, 1, MAX_WINDOW_DAYS)
+    days_val = _coerce_int(days, 1, 1, MAX_WINDOW_DAYS)
     top_val = _coerce_int(top, 10, 1, 50)
     dates = window_dates(days_val)
 
     conn = _connect_jobs_db()
-    if conn is not None:
-        try:
-            start_date = (date.today() - timedelta(days=days_val - 1)).strftime("%Y-%m-%d")
-            total_jobs = conn.execute("SELECT count(*) FROM jobs WHERE date_key >= ?", (start_date,)).fetchone()[0]
-            cursor = conn.execute(
-                "SELECT data FROM jobs WHERE date_key >= ? ORDER BY id DESC LIMIT 2500",
-                (start_date,),
-            )
-            by_source = Counter()
-            by_company = Counter()
-            with_desc = 0
-            for row in cursor:
-                try:
-                    d = json.loads(row["data"])
-                    by_source[d.get("_source_site") or d.get("site") or "unknown"] += 1
-                    if d.get("company"):
-                        by_company[d.get("company")] += 1
-                    if d.get("description"):
-                        with_desc += 1
-                except Exception:
-                    continue
-
-            return {
-                "days": days_val,
-                "dates_scanned": dates,
-                "total_jobs": total_jobs,
-                "sampled_for_breakdown": min(total_jobs, 2500),
-                "by_source": dict(by_source.most_common(20)),
-                "top_companies": dict(by_company.most_common(top_val)),
-            }
-        finally:
-            conn.close()
-
-    from services.job_match import load_window_jobs
-
-    jobs, dates = load_window_jobs(days_val)
-    by_source = Counter(job.site_label or "unknown" for job in jobs)
-    by_company = Counter(job.company for job in jobs if job.company)
-
+    if conn is None:
+        return {"error": "jobs.db not found or unreadable"}
+    rows: list[dict[str, Any]] = []
+    per_day: dict[str, int] = {}
+    with_desc = 0
+    try:
+        for day in dates:
+            # The bot's own day reader: jobs.db's rows, or the day's zip once it left the DB.
+            for n, (_row_id, record) in enumerate(merge_data.iter_day_rows(day, conn), 1):
+                per_day[day] = n
+                # A week of descriptions is a GB, and dedupe never reads them.
+                with_desc += bool(record.pop("description", None))
+                rows.append(record)
+    finally:
+        conn.close()
+    # One posting scraped twice, or from two boards, counts once: the watcher's dedupe.
+    postings = job_service.dedupe_job_rows(rows)
+    by_source = Counter((job_service.collect_job_sites(job) or ["unknown"])[0] for job in postings)
+    by_company = Counter(str(job["company"]) for job in postings if job.get("company"))
     return {
         "days": days_val,
         "dates_scanned": dates,
-        "total_jobs": len(jobs),
-        "with_description": sum(1 for job in jobs if job.description),
+        "rows": len(rows),
+        "total_jobs": len(postings),
+        "duplicates": len(rows) - len(postings),
+        "with_description": with_desc,
+        "rows_per_day": per_day,
         "by_source": dict(by_source.most_common(20)),
         "top_companies": dict(by_company.most_common(top_val)),
     }
@@ -969,42 +793,43 @@ def archive_stats(days: Any = 7, top: Any = 10, format: Any = "compact") -> dict
 )
 @_compact_by_default
 def archive_days(count_recent: Any = 7, format: Any = "compact") -> dict[str, Any] | str:
-    count_val = _coerce_int(count_recent, 7, 0, 60)
-    conn = _connect_jobs_db()
-    if conn is not None:
-        try:
-            rows = conn.execute("SELECT DISTINCT date_key FROM jobs ORDER BY date_key DESC").fetchall()
-            dates = [str(r["date_key"]) for r in rows]
-            recent = dates[:count_val]
-            counts: dict[str, int] = {}
-            for d in recent:
-                cnt_row = conn.execute("SELECT count(*) FROM jobs WHERE date_key = ?", (d,)).fetchone()
-                counts[d] = int(cnt_row[0]) if cnt_row else 0
-            return {
-                "total_days": len(dates),
-                "newest": dates[0] if dates else None,
-                "oldest": dates[-1] if dates else None,
-                "dates": recent,
-                "recent_counts": counts,
-            }
-        finally:
-            conn.close()
-
     from services.jba.merge_data import daily_log_count, list_log_dates
 
-    dates = list_log_dates()
-    return {
-        "total_days": len(dates),
-        "newest": dates[0] if dates else None,
-        "oldest": dates[-1] if dates else None,
-        "dates": dates[:count_val],
-        "recent_counts": {d: daily_log_count(d) for d in dates[:count_val]},
-    }
+    count_val = _coerce_int(count_recent, 7, 0, 60)
+    conn = _connect_jobs_db()
+    if conn is None:
+        return {"error": "jobs.db not found or unreadable"}
+    try:
+        # The bot's own date list and day count: the DB's days and the zipped ones.
+        dates = list_log_dates(conn)
+        return {
+            "total_days": len(dates),
+            "newest": dates[0] if dates else None,
+            "oldest": dates[-1] if dates else None,
+            "dates": dates[:count_val],
+            "recent_counts": {d: daily_log_count(d, conn) for d in dates[:count_val]},
+        }
+    finally:
+        conn.close()
 
 
 # ---------------------------------------------------------------------------
 # Priority 2: Bot Runtime Health & Configuration (Zero Quota, Tiny Footprint)
 # ---------------------------------------------------------------------------
+
+def _launcher() -> Any:
+    """run.py, the bot's launcher, as a module. Loaded by path: putting the
+    project root on sys.path would expose data/, tests/ and the rest as packages."""
+    if "jobbot_launcher" not in sys.modules:
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("jobbot_launcher", ROOT / "run.py")
+        assert spec is not None and spec.loader is not None
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        sys.modules["jobbot_launcher"] = module
+    return sys.modules["jobbot_launcher"]
+
 
 @mcp.tool(
     description=(
@@ -1015,55 +840,31 @@ def archive_days(count_recent: Any = 7, format: Any = "compact") -> dict[str, An
 )
 @_compact_by_default
 def get_bot_status(format: Any = "compact") -> dict[str, Any] | str:
-    from services import platform_support
-
-    pid: int | None = None
-    for pid_file in (ROOT / ".bot.pid", ROOT / ".bot.lock"):
-        if pid_file.exists():
-            try:
-                raw = pid_file.read_text(encoding="utf-8").strip()
-                if raw.startswith("{"):
-                    pid = int(json.loads(raw)["pid"])
-                else:
-                    pid = int(raw)
-                break
-            except Exception:
-                pass
-
-    is_running = False
-    if pid is not None and pid > 0:
-        is_running = platform_support.is_process_alive(pid)
+    run = _launcher()  # its own "is the bot up" check, not a second copy of it
+    # .bot.lock then .bot.pid, alive, and corroborated as app.py (not a recycled pid).
+    pid = run._running_pid()
+    is_running = pid is not None
 
     started_at_str = None
     uptime_str = "not running"
-    last_start_file = ROOT / ".last_start.txt"
-    if last_start_file.exists():
-        try:
-            started_at_str = last_start_file.read_text(encoding="utf-8").strip()
-            if is_running and started_at_str:
-                dt = datetime.fromisoformat(started_at_str)
-                delta = datetime.now(timezone.utc) - dt.astimezone(timezone.utc)
-                hours = int(delta.total_seconds() // 3600)
-                minutes = int((delta.total_seconds() % 3600) // 60)
-                uptime_str = f"{hours}h {minutes}m"
-        except Exception:
-            pass
+    try:
+        started_at_str = run.LAST_START_FILE.read_text(encoding="utf-8").strip() or None
+        if is_running and started_at_str:
+            delta = datetime.now(timezone.utc) - datetime.fromisoformat(started_at_str).astimezone(timezone.utc)
+            uptime_str = f"{int(delta.total_seconds() // 3600)}h {int(delta.total_seconds() % 3600 // 60)}m"
+    except (OSError, ValueError):
+        pass
 
-    job_channels_count = 0
-    reddit_channels_count = 0
-    if BOT_STATE_PATH.exists():
-        try:
-            state = json.loads(BOT_STATE_PATH.read_text(encoding="utf-8"))
-            job_channels_count = sum(
-                1 for _, cfg in (state.get("channel_job_settings") or {}).items()
-                if cfg.get("enabled", False)
-            )
-            reddit_channels_count = sum(
-                1 for _, cfg in (state.get("channel_reddit_settings") or {}).items()
-                if cfg.get("enabled", False)
-            )
-        except Exception:
-            pass
+    job_channels_count = reddit_channels_count = 0
+    try:
+        # RuntimeStore's settings with the defaults merged in, as the watchers read them.
+        store = _open_store()
+        job_channels_count = sum(bool(store.get_job_settings(cid).get("enabled"))
+                                 for cid in store.channel_job_settings)
+        reddit_channels_count = sum(bool(store.get_reddit_settings(cid).get("enabled"))
+                                    for cid in store.channel_reddit_settings)
+    except Exception:
+        pass
 
     headers = _interaction_error_headers(max_bytes=16384)
     recent_error_line = headers[-1] if headers else None
@@ -1107,7 +908,7 @@ def get_channel_config(
         }
 
     store = RuntimeStore(BOT_STATE_PATH)
-    store.load()
+    store.load(persist_migration=False)
 
     kind_str = str(kind).strip().lower() if kind else "all"
     include_jobs = kind_str in ("all", "jobs", "job", "both")
@@ -1387,6 +1188,7 @@ def _best_jobs_report(
             "role_filters": settings["role_filters"],
             "exclusion_terms": settings["exclusion_terms"],
             "location": str(settings.get("location") or ""),
+            "radius_miles": int(settings.get("radius_miles") or 0),
         }
     report = job_match.best_jobs(
         pkey,
@@ -1736,15 +1538,13 @@ def refusal_report(format: Any = "compact") -> dict[str, Any] | str:
 )
 @_compact_by_default
 def next_ats_rotation_batch(platform: Any = "", format: Any = "compact") -> dict[str, Any] | str:
-    rotation_file = ROOT / ".bot_state.ats_rotation.json"
+    from services import ats_traversal
+
+    rotation_file = RUNTIME_DIR / ATS_ROTATION_STATE
     if not rotation_file.exists():
         return {"error": "ATS rotation state file not found"}
-    try:
-        data = json.loads(rotation_file.read_text(encoding="utf-8"))
-    except Exception as exc:
-        return {"error": f"Failed to read rotation state: {exc}"}
-
-    plat_dict = data.get("platforms", {})
+    # The scrape loop's own reader: what it would resume from, malformed reading as empty.
+    plat_dict = ats_traversal.load_state(rotation_file)["platforms"]
     target_platform = str(platform).strip().lower() if platform else ""
     if target_platform and target_platform in plat_dict:
         return {
@@ -1839,25 +1639,20 @@ def score_job(
         conn = _connect_jobs_db()
         if not conn:
             return {"error": "Failed to connect to jobs.db"}
-        row = None
+        from services import archive_search
+
+        job_data: dict[str, Any] | None = None
         if resolved_id is not None:
-            row = conn.execute("SELECT id, date_key, data FROM jobs WHERE id = ?", (resolved_id,)).fetchone()
+            row = conn.execute("SELECT data FROM jobs WHERE id = ?", (resolved_id,)).fetchone()
+            job_data = json.loads(row[0]) if row else None
         elif is_url:
-            # A non-ATS posting's dedup key is its URL, and that is indexed.
-            # Only then the slow path: a substring scan of every stored record
-            # (~1GB, seconds), which used to run for any id not found at all.
-            row = conn.execute(
-                "SELECT id, date_key, data FROM jobs WHERE dedup_key = ? LIMIT 1", (raw_id,)
-            ).fetchone() or conn.execute(
-                "SELECT id, date_key, data FROM jobs WHERE data LIKE ? LIMIT 1", (f"%{raw_id}%",)
-            ).fetchone()
-        if not row:
+            hit = archive_search.find_by_link(conn, raw_id)  # the bot's link identity, not a substring
+            if hit:
+                resolved_id, job_data = hit.row_id, hit.record
+        if job_data is None:
             return {"error": f"Job {job_id} not found in jobs.db, which holds only the current "
                              f"week; use find_specific_job or review_job_archives for older postings"}
-        resolved_id = row[0]
-
-        job_data = json.loads(row[2])
-        job_data["id"] = row[0]
+        job_data["id"] = resolved_id
         archived_job = job_match._normalize_record(job_data)
         if not archived_job:
             return {"error": "Failed to normalize job record"}
@@ -1949,17 +1744,117 @@ def get_browser_health(recent_lines: Any = 5, format: Any = "compact") -> dict[s
     from services import browser_service
     limit_lines = _coerce_int(recent_lines, 5, 1, 50)
 
-    ready = browser_service.is_ready()
-    valid_session = browser_service.session_valid()
-
     raw_lines = _tail_lines(ROOT / ".browser_service.log", max_bytes=32768)
     tail_lines = [line.strip() for line in raw_lines[-limit_lines:] if line.strip()]
+    # The browser lives in the bot's process; is_ready() here asks this one,
+    # which never starts a browser, and so was always False. Read the bot's log.
+    ready, valid_session, since = browser_service.state_from_log(raw_lines)
 
     return {
         "is_ready": ready,
         "session_valid": valid_session,
+        "state_since": since,
         "recent_logs": tail_lines,
     }
+
+
+@mcp.tool(
+    name="get_apply_endpoint",
+    description="Each watcher's apply endpoint (the queue an applying agent reads): on/off, resume profile, its current tunnel address and permanent address with the key, and queue counts by status. Optional channel_id narrows to one watcher.",
+    annotations=READ_ONLY,
+)
+@_compact_by_default
+def get_apply_endpoint(channel_id: Any = "", format: Any = "compact") -> dict[str, Any] | str:
+    from services import quick_tunnel, redirect_publish
+    from services.apply_queue import STATUSES, Registry
+
+    registry = Registry(ROOT / ".netautomate" / "queue", ROOT / ".netautomate" / "about_me.md")
+    wanted = _resolve_channel_id(channel_id)
+    redirect = redirect_publish.load_config(registry.root)
+    watchers = []
+    for channel in registry.channels():
+        if wanted and str(channel) != wanted:
+            continue
+        store = registry.store(channel)
+        key = store.current_key()
+        url = store.root / "url.txt"
+        items = store.load()
+        watchers.append({
+            "channel_id": str(channel),
+            "enabled": store.enabled(),
+            "profile": store.profile(),
+            "address": url.read_text(encoding="utf-8").strip() if url.exists() else "",
+            "permanent": f"{redirect.page}#{key}" if redirect and key and store.enabled() else "",
+            "queue": {s: n for s in STATUSES if (n := sum(1 for i in items if i.get("status") == s))},
+        })
+    return {
+        "watchers": watchers,
+        "permanent_address": "configured" if redirect else "off (no .netautomate/queue/redirect.json)",
+        "tunnel_error": quick_tunnel.last_error(ROOT) or "",
+    }
+
+
+@mcp.tool(
+    name="call_apply_endpoint",
+    description=(
+        "Call one route of a watcher's apply endpoint directly, on the bot's local server (no tunnel, key filled in). "
+        "path is the part after /q/<key>/: '' (the folder), 'jobs.json' (the index), 'job/' (one <id>.json per "
+        "line), 'job/<id>.json', 'muse/' (the agent's briefs) or 'muse/<name>.md', 'kit' (template, facts, rules "
+        "for tailoring), 'resume/<id>.pdf' or 'lint/<id>.pdf' (saved to a file; the path is returned). method POST: "
+        "'lint/<id>' with body = the whole tailored .tex (compiles and checks it; a clean one becomes the posting's "
+        "resume); the queue takes no statuses (the agent keeps its own). channel_id defaults to the one enabled "
+        "watcher. Plain-text answers (folders, briefs) "
+        "come back as text, cut at max_chars."),
+    annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False),
+)
+@_compact_by_default
+def call_apply_endpoint(channel_id: Any = "", path: Any = "", method: Any = "GET", body: Any = "",
+                        max_chars: Any = 4000, format: Any = "compact") -> dict[str, Any] | str:
+    import urllib.error
+    import urllib.request
+
+    from services.apply_queue import Registry
+
+    registry = Registry(ROOT / ".netautomate" / "queue", ROOT / ".netautomate" / "about_me.md")
+    wanted = _resolve_channel_id(channel_id)
+    enabled = [str(c) for c in registry.enabled_channels()]
+    channel = wanted or (enabled[0] if len(enabled) == 1 else "")
+    if not channel:
+        return {"error": f"pass channel_id: enabled watchers are {', '.join(enabled) or 'none'}"}
+    if channel not in enabled:
+        return {"error": f"watcher {channel}'s endpoint is off"}
+    store = registry.store(channel)
+    route = str(path or "").strip().lstrip("/")
+    if ".." in route.split("/"):
+        return {"error": "path may not contain '..'"}
+    verb = str(method or "GET").upper()
+    if verb not in ("GET", "POST"):
+        return {"error": "method is GET or POST"}
+    port = int(os.getenv("APPLY_QUEUE_PORT", "8765"))
+    url = f"http://127.0.0.1:{port}/q/{store.key()}/{route}"
+    data = str(body or "").encode("utf-8") if verb == "POST" else None
+    kind = "text/plain; charset=utf-8" if route.startswith("lint/") else "application/x-www-form-urlencoded"
+    request = urllib.request.Request(url, data=data, method=verb, headers={"Content-Type": kind} if data else {})
+    try:
+        with urllib.request.urlopen(request, timeout=150) as reply:
+            status, ctype, raw = reply.status, reply.headers.get("Content-Type", ""), reply.read()
+    except urllib.error.HTTPError as exc:
+        with exc:  # an error reply holds its response open until closed
+            status, ctype, raw = exc.code, exc.headers.get("Content-Type", ""), exc.read()
+    except OSError as exc:
+        return {"error": f"the bot's apply server is not answering on port {port}: {exc}"}
+    result: dict[str, Any] = {"channel_id": channel, "route": f"{verb} /{route}", "status": status}
+    if "pdf" in ctype:
+        out = store.root / "fetched" / route.replace("/", "_")
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_bytes(raw)
+        result.update(saved=str(out), bytes=len(raw))
+    elif "json" in ctype:
+        result["json"] = json.loads(raw.decode("utf-8"))
+    else:
+        limit = _coerce_int(max_chars, 4000, 100, 50000)
+        result["text"] = raw.decode("utf-8", errors="replace")[:limit]
+    return result
 
 
 @mcp.tool(
@@ -2310,13 +2205,13 @@ def get_channel_health(
     format: Any = "compact",
 ) -> dict[str, Any] | str:
     format_val = _coerce_format(format)
-    resolved_cid = _resolve_channel_id(channel_id)
+    resolved_cid = _resolve_channel_id(channel_id) if channel_id not in (None, "") else ""
 
     if not BOT_STATE_PATH.exists():
         return {"error": ".bot_state.json not found"}
-
     try:
-        state = json.loads(BOT_STATE_PATH.read_text(encoding="utf-8"))
+        # The bot's own view: RuntimeStore's settings with defaults merged in.
+        store = _open_store()
     except Exception as exc:
         return {"error": f"Failed to read bot state: {exc}"}
 
@@ -2325,20 +2220,16 @@ def get_channel_health(
     if not resolved_cid:
         # No channel named: one line per configured channel rather than the
         # health of channel "None".
-        job_all = state.get("channel_job_settings") or {}
-        reddit_all = state.get("channel_reddit_settings") or {}
-        seen_all = state.get("channel_job_seen") or {}
         rows = []
-        for cid in sorted(set(job_all) | set(reddit_all)):
-            job = job_all.get(cid) or {}
-            reddit = reddit_all.get(cid) or {}
+        for cid in sorted(set(store.channel_job_settings) | set(store.channel_reddit_settings)):
+            job = store.get_job_settings(cid)
             rows.append({
-                "channel_id": cid,
+                "channel_id": str(cid),
                 "job_watcher_enabled": bool(job.get("enabled")),
                 "keywords": job.get("keywords", ""),
                 "location": job.get("location", ""),
-                "seen_jobs_count": len(seen_all.get(cid) or []),
-                "reddit_watcher_enabled": bool(reddit.get("enabled")),
+                "seen_jobs_count": len(store.channel_job_seen.get(cid) or {}),
+                "reddit_watcher_enabled": bool(store.get_reddit_settings(cid).get("enabled")),
             })
         recent = headers[-3:]
         if format_val == "compact":
@@ -2353,9 +2244,12 @@ def get_channel_health(
             return "\n".join(lines)
         return {"channels": rows, "total_channels": len(rows), "recent_interaction_errors": recent}
 
-    job_settings = state.get("channel_job_settings", {}).get(str(resolved_cid), {})
-    reddit_settings = state.get("channel_reddit_settings", {}).get(str(resolved_cid), {})
-    seen_jobs = len(state.get("channel_job_seen", {}).get(str(resolved_cid), []))
+    cid, err = _state_channel(resolved_cid)
+    if cid is None:
+        return {"error": err}
+    job_settings = store.get_job_settings(cid)
+    reddit_settings = store.get_reddit_settings(cid)
+    seen_jobs = len(store.channel_job_seen.get(cid) or {})
 
     # Entry headlines carry the view/context, not the channel id, so this is
     # the bot's latest interaction failures rather than this channel's alone.
@@ -2389,30 +2283,27 @@ def get_channel_health(
 )
 @_compact_by_default
 def get_reddit_config(channel_id: Any = None, format: Any = "compact") -> dict[str, Any] | str:
-    resolved_cid = _resolve_channel_id(channel_id)
+    from services import reddit_service
+
+    cid, err = _state_channel(channel_id)
+    if cid is None:
+        return {"error": err}
     if not BOT_STATE_PATH.exists():
         return {"error": ".bot_state.json not found"}
-
     try:
-        state = json.loads(BOT_STATE_PATH.read_text(encoding="utf-8"))
+        store = _open_store()
     except Exception as exc:
         return {"error": f"Failed to read bot state: {exc}"}
-
-    cfg = state.get("channel_reddit_settings", {}).get(str(resolved_cid), {})
-
-    seen_file = RUNTIME_DIR / f".reddit_seen_{resolved_cid}.json"
-    seen_count = 0
-    if seen_file.exists():
-        try:
-            seen_data = json.loads(seen_file.read_text(encoding="utf-8"))
-            seen_count = len(seen_data) if isinstance(seen_data, list) else len(seen_data.keys())
-        except Exception:
-            pass
-
+    # The settings the watcher runs on (defaults merged), and the post IDs each
+    # of its seen files holds, read as the watcher reads them.
+    seen = {path.name: len(reddit_service.load_seen_ids(path)[0])
+            for path in reddit_service.channel_seen_files(RUNTIME_DIR, cid)}
     return {
-        "channel_id": resolved_cid,
-        "settings": cfg,
-        "seen_postings_count": seen_count,
+        "channel_id": str(cid),
+        "configured": cid in store.channel_reddit_settings,
+        "settings": store.get_reddit_settings(cid),
+        "seen_postings_count": sum(seen.values()),
+        "seen_files": seen,
     }
 
 
@@ -2453,17 +2344,24 @@ def _state_channel(channel_id: Any) -> tuple[int | None, str]:
     return int(resolved), ""
 
 
-def _open_store():
+def _open_store(writing: bool = False):
     """The bot's RuntimeStore over the live state file.
 
     Writing through it rather than the raw JSON means a save merges with
     whatever the running bot wrote meanwhile, and the bot pulls the change in
     within 30 seconds (its watchdog refresh) instead of overwriting it.
     """
+    from services.semantic.thresholds import SEMANTIC_SCALE
     from state.store import RuntimeStore
 
     store = RuntimeStore(BOT_STATE_PATH)
-    store.load()
+    store.load(persist_migration=False)
+    if writing and store.disk_scale != SEMANTIC_SCALE:
+        # Saving would remap the thresholds under a bot still on the old code.
+        raise RuntimeError(
+            f"bot state is on threshold scale {store.disk_scale!r}, this code on {SEMANTIC_SCALE!r}: "
+            "restart the bot first so it migrates its own state"
+        )
     return store
 
 
@@ -2509,7 +2407,7 @@ def update_job_setting(
         return _emit({"error": f"Unknown job setting '{key}'. Known: {', '.join(sorted([*JOB_DEFAULTS, 'repeats']))}"}, fmt)
 
     try:
-        store = _open_store()
+        store = _open_store(writing=True)
         channel_cfg = store.channel_job_settings.setdefault(cid, {})
         if clean_key == "allow_repeats":
             new_value = _parse_bool(value)
@@ -2557,7 +2455,7 @@ def update_reddit_setting(
         return _emit({"error": f"Unknown Reddit setting '{key}'. Known: {', '.join(sorted(REDDIT_DEFAULTS))}"}, fmt)
 
     try:
-        store = _open_store()
+        store = _open_store(writing=True)
         channel_cfg = store.channel_reddit_settings.setdefault(cid, {})
         if clean_key == "subreddits":
             new_value = [s[2:] if s.lower().startswith("r/") else s for s in _parse_list(value)]
@@ -2589,7 +2487,7 @@ def clear_seen_jobs(channel_id: Any, format: Any = "compact") -> dict[str, Any] 
     if cid is None:
         return _emit({"error": error}, fmt)
     try:
-        store = _open_store()
+        store = _open_store(writing=True)
         seen = store.channel_job_seen.get(cid)
         cleared_count = len(seen) if seen else 0
         if seen:
@@ -2856,7 +2754,6 @@ def review_job_archives(
     limit: Any = 10,
     format: str = "compact",
 ) -> Any:
-    import zipfile
     clean_action = str(action or "list").strip().lower()
     archives_dir = ROOT / "data" / "jba" / "jobs"
     fmt = _coerce_format(format, default="compact")
@@ -2915,117 +2812,29 @@ def review_job_archives(
         lines.append("\nTip: Call review_job_archives(action='inspect', month='2026-08', week='2026-08-w1') to inspect records.")
         return "\n".join(lines)
 
-    # 2. Action: inspect records in a month, week, or date
+    # 2. Action: inspect records in a month, week, or date, through the bot's
+    # own day reader and matchers (archive_search): jobs.db's days and the
+    # zipped ones alike, whichever month they fall in.
+    from services import archive_search
+
     target_month = str(month or "").strip()
-    target_week = str(week or "").strip()
+    target_week = str(week or "").strip().removesuffix(".zip")
     target_date = str(date_str or "").strip()
-    clean_query = _coerce_query_str(query).lower()
-    clean_company = str(company or "").strip().lower()
-
-    if target_date and not target_month:
-        target_month = target_date[:7]
-    if target_week and not target_month:
-        target_month = target_week[:7]
-
-    records: list[dict[str, Any]] = []
-    matched_files: list[str] = []
-
-    # Search in zip archives
-    if target_month and (archives_dir / target_month).is_dir():
-        month_dir = archives_dir / target_month
-        zip_files = []
-        if target_week:
-            cand = month_dir / (target_week if target_week.endswith(".zip") else f"{target_week}.zip")
-            if cand.is_file():
-                zip_files.append(cand)
-        else:
-            zip_files = sorted(month_dir.glob("*.zip"))
-
-        for zf_path in zip_files:
-            try:
-                with zipfile.ZipFile(zf_path, "r") as zf:
-                    for name in zf.namelist():
-                        if not name.endswith(".json"):
-                            continue
-                        if target_date and not name.startswith(target_date):
-                            continue
-                        matched_files.append(f"{zf_path.name}/{name}")
-                        try:
-                            data = json.loads(zf.read(name).decode("utf-8"))
-                            items = data if isinstance(data, list) else data.get("jobs", [])
-                            for it in items:
-                                title = str(it.get("title") or "")
-                                comp = str(it.get("company") or "")
-                                if clean_query and clean_query not in title.lower():
-                                    continue
-                                if clean_company and clean_company not in comp.lower():
-                                    continue
-                                records.append({
-                                    "title": title,
-                                    "company": comp,
-                                    "location": it.get("location") or "Unknown",
-                                    "date_posted": it.get("date_posted") or it.get("date") or name.replace(".json", ""),
-                                    "source": it.get("source") or it.get("site") or "archive",
-                                    "url": it.get("url") or it.get("job_url") or "",
-                                    "archive_source": f"{zf_path.name}/{name}",
-                                })
-                                if len(records) >= max_records:
-                                    break
-                        except Exception:
-                            continue
-                        if len(records) >= max_records:
-                            break
-            except Exception:
-                continue
-            if len(records) >= max_records:
-                break
-
-    # If nothing in zip or target is in live window, check jobs.db
-    if len(records) < max_records and (not target_month or target_month in ("2026-09", "2026-10")):
-        conn = _connect_jobs_db()
-        if conn:
-            try:
-                where_clauses = []
-                params: list[Any] = []
-                if target_date:
-                    where_clauses.append("date_key = ?")
-                    params.append(target_date)
-                elif target_month:
-                    where_clauses.append("date_key LIKE ?")
-                    params.append(f"{target_month}%")
-                if clean_query:
-                    where_clauses.append("LOWER(json_extract(data, '$.title')) LIKE ?")
-                    params.append(f"%{clean_query}%")
-                if clean_company:
-                    where_clauses.append("LOWER(json_extract(data, '$.company')) LIKE ?")
-                    params.append(f"%{clean_company}%")
-
-                clause = f"WHERE {' AND '.join(where_clauses)}" if where_clauses else ""
-                sql = f"SELECT id, date_key, data FROM jobs {clause} ORDER BY date_key DESC LIMIT ?"
-                params.append(max_records - len(records))
-                for r in conn.execute(sql, params):
-                    try:
-                        d = json.loads(r[2])
-                        records.append({
-                            "id": r[0],
-                            "title": d.get("title", ""),
-                            "company": d.get("company", ""),
-                            "location": d.get("location", "Unknown"),
-                            "date_posted": d.get("date_posted") or r[1],
-                            "source": d.get("source", "jobs.db"),
-                            "url": d.get("url", ""),
-                            "archive_source": f"jobs.db (id:{r[0]})",
-                        })
-                    except Exception:
-                        continue
-            except Exception:
-                pass
-            finally:
-                conn.close()
+    clean_query = _coerce_query_str(query)
+    clean_company = str(company or "").strip()
+    conn = _connect_jobs_db()
+    if conn is None:
+        return {"error": "jobs.db not found or unreadable"}
+    try:
+        days = archive_search.archive_dates(conn, target_date or target_month, week=target_week)
+        hits = archive_search.find_postings(conn, days, query=clean_query, company=clean_company, limit=max_records)
+    finally:
+        conn.close()
+    records = [{k: v for k, v in _found_fields(f).items() if k != "description"} for f in hits]
 
     result_payload = {
         "action": clean_action,
-        "matched_files_count": len(matched_files),
+        "days_in_range": len(days),
         "total_returned": len(records),
         "records": records,
     }
@@ -3033,16 +2842,17 @@ def review_job_archives(
         return result_payload
 
     if not records:
-        return f"No archive records found matching month='{target_month}', week='{target_week}', query='{clean_query}'."
+        return (f"No archive records found matching month='{target_month}', week='{target_week}', "
+                f"date='{target_date}', query='{clean_query}' ({len(days)} day(s) in range).")
 
     out_lines = [
-        f"Archive Inspection ({len(records)} records shown from {len(matched_files)} archive file(s)):",
-        "--------------------------------------------------------------------------------",
+        f"Archive Inspection ({len(records)} records shown from {len(days)} day(s) in range):",
+        "-" * 80,
     ]
     for r in records:
-        url_part = f"\n  Source: {r.get('archive_source')} | URL: {r.get('url')}" if r.get('url') else ""
+        url_part = f"\n  Found in: {r['found_in']} | URL: {r['url']}" if r["url"] else ""
         out_lines.append(
-            f"[{r.get('source')}] {r.get('title')} @ {r.get('company')} | Loc: {r.get('location')} [{r.get('date_posted')}]{url_part}"
+            f"[{r['source']}] {r['title']} @ {r['company']} | Loc: {r['location']} [{r['date_posted']}]{url_part}"
         )
     return "\n".join(out_lines)
 
@@ -3165,7 +2975,8 @@ def preview_resume_compile(
         "Dry-run a job channel's filters over recent archived postings with the job watcher's own "
         "code: the channel's settings from the bot's store, each row shaped as the scraper shapes it "
         "(job_service.shape_job_item), then job_service.channel_prefilter (role filters, exclusion "
-        "terms, location), the channel's sent-link check, and job_service.channel_semantic_filter. "
+        "terms, location), the channel's sent-link check, and job_service.channel_semantic_filter, "
+        "which judges the field. "
         "Reports what each stage dropped and the first survivors. The archive does not record which "
         "channel scraped a row, so the sample is the newest archived postings (narrowed by 'query' "
         "on the title when given), not the channel's own scrape. semantic=false skips the model."
@@ -3275,8 +3086,9 @@ def test_job_pipeline(
         "Read a location the way the bot does (services.places over geo.db) and, given a target, "
         "answer whether the bot's location filter would accept a posting there -- the same "
         "job_service.matches_channel_location call the job watcher and the ATS filter make. "
-        "The target is 'target_location', or the location setting of 'channel_id'. "
-        "The bot never filters by distance: a channel's radius is only passed to the job boards."
+        "The target is 'target_location', or the location setting of 'channel_id'. With a "
+        "channel, its radius applies: a city that close to a searched city, in the same country, "
+        "is accepted. A 'target_location' you type has no radius."
     ),
     annotations=READ_ONLY,
 )
@@ -3319,10 +3131,10 @@ def resolve_geo_location(
         payload.update({
             "target": target,
             "target_reads_as": [str(p) for p in wanted],
-            "accepted": matches_channel_location(clean_loc, target),
+            "accepted": matches_channel_location(clean_loc, target, int(radius or 0)),
         })
     if radius is not None:
-        payload["board_radius_miles"] = radius
+        payload["radius_miles"] = radius
     if fmt == "json":
         return payload
 
@@ -3336,7 +3148,7 @@ def resolve_geo_location(
         lines.append(f"Target '{target}' reads as: {target_reads}")
         lines.append(f"Bot location filter: {verdict}")
     if radius is not None:
-        lines.append(f"Radius {radius} mi is sent to the job boards; the bot does not filter by distance.")
+        lines.append(f"Radius {radius} mi: sent to the job boards, and the filter's reach around a searched city.")
     return "\n".join(lines)
 
 
@@ -3374,7 +3186,7 @@ def clear_seen_reddit(
 _EXCLUDED_CODE_DIRS = {
     "node_modules", ".venv", "venv", ".git", "__pycache__", ".pytest_cache",
     ".idea", ".vscode", "artifacts", "semantic_heads", "dist", "build",
-    "chrome_profile", "chrome_profile_runtime",
+    "chrome_profile", "chrome_profile_runtime", "_shelved",
 }
 
 # What grep reads when asked for every extension; anything else (jobs.db,
@@ -3776,8 +3588,9 @@ def grep_codebase(
 # Code Quality (scripts/quality; read-only, never edits code or the baseline)
 # ---------------------------------------------------------------------------
 
-# mypy over the whole tree takes minutes, so the tool runs it only on a path.
-_QUALITY_TIMEOUTS = {"lint": 60.0, "dead": 60.0, "types": 100.0}
+# mypy keeps an incremental cache in the temp folder: seconds when it is warm,
+# about two minutes over the whole tree when it is empty.
+_QUALITY_TIMEOUTS = {"lint": 60.0, "dead": 60.0, "types": 180.0}
 
 
 @mcp.tool(
@@ -3785,9 +3598,10 @@ _QUALITY_TIMEOUTS = {"lint": 60.0, "dead": 60.0, "types": 100.0}
     description=(
         "Run the repo's code-quality checks and compare them with quality_baseline.json, like "
         "'python scripts/code_quality.py'. families: comma list of hygiene,layers,design,invariants,lint,dead,types, "
-        "'default' (all but types) or 'all'; types (mypy) needs a path. path narrows to a file or folder. "
+        "'default' or 'all' (both run every family, mypy included). path narrows to a file or folder. "
         "rule narrows the listed findings ('QD', 'F401'); the verdict always covers everything that ran. "
-        "Read-only: never edits code or the baseline. About 7s for the whole repo."
+        "Read-only: never edits code or the baseline. About 12s for the whole repo; mypy's first run "
+        "with no cache takes about 2 min."
     ),
     annotations=READ_ONLY,
 )
@@ -3802,9 +3616,6 @@ def check_code_quality(
 
     fmt = _coerce_format(format, default="compact")
     spec = str(families or "default")
-    wants_types = any(f.strip().lower() in ("types", "all") for f in spec.split(","))
-    if wants_types and not str(path or "").strip():
-        return _emit({"error": "types runs mypy, which takes minutes over the whole repo; give a path."}, fmt)
     try:
         result = api.check(str(path or ""), spec, str(rule or ""), _coerce_int(limit, default=20, low=0, high=200),
                            timeouts=_QUALITY_TIMEOUTS)
@@ -3841,6 +3652,52 @@ def code_structure_report(
     return _emit(result, fmt)
 
 
+def _coerce_bool(value: Any) -> bool:
+    return str(value).strip().lower() in ("1", "true", "yes", "on")
+
+
+@mcp.tool(
+    name="test_coverage",
+    description=(
+        "Changed-line coverage, like 'python scripts/code_quality.py coverage': which lines of path changed "
+        "since HEAD (all_lines=true: every line) no chosen test runs. path and tests are comma lists; no path "
+        "means every src file changed since HEAD; tests default to the test files that import the target. "
+        "Runs those tests once, reading only. Advisory."
+    ),
+    annotations=READ_ONLY,
+)
+def test_coverage(path: str = "", tests: str = "", all_lines: Any = False, format: str = "compact") -> Any:
+    from quality import api
+
+    fmt = _coerce_format(format, default="compact")
+    try:
+        return _emit(api.coverage(str(path or ""), str(tests or ""), _coerce_bool(all_lines)), fmt)
+    except ValueError as exc:
+        return _emit({"error": str(exc)}, fmt)
+
+
+@mcp.tool(
+    name="mutation_test",
+    description=(
+        "Mutation check of one file, like 'python scripts/code_quality.py mutate': flips operators and "
+        "constants on its changed lines (lines='81,179,303-311' to choose them; all_lines=true for every line) "
+        "in a scratch copy and lists the mutants the tests let through. Each mutant reruns the tests, so keep "
+        "max_mutants small (default 30) or narrow lines. Never touches the working tree. Advisory."
+    ),
+    annotations=READ_ONLY,
+)
+def mutation_test(path: str = "", tests: str = "", lines: str = "", max_mutants: Any = 30, all_lines: Any = False,
+                  format: str = "compact") -> Any:
+    from quality import api
+
+    fmt = _coerce_format(format, default="compact")
+    try:
+        return _emit(api.mutate(str(path or ""), str(tests or ""), str(lines or ""),
+                                _coerce_int(max_mutants, default=30, low=1, high=200), _coerce_bool(all_lines)), fmt)
+    except ValueError as exc:
+        return _emit({"error": str(exc)}, fmt)
+
+
 # ---------------------------------------------------------------------------
 # Selftest & CLI Entrypoint
 # ---------------------------------------------------------------------------
@@ -3863,6 +3720,12 @@ def sandboxed_runtime():
         state_copy = root / ".bot_state.json"
         if BOT_STATE_PATH.exists():
             shutil.copyfile(BOT_STATE_PATH, state_copy)
+            # Migrate the throwaway copy, or _open_store(writing=True) refuses writes.
+            from state.store import RuntimeStore
+
+            RuntimeStore(state_copy).load()
+        if (RUNTIME_DIR / ATS_ROTATION_STATE).exists():
+            shutil.copyfile(RUNTIME_DIR / ATS_ROTATION_STATE, root / ATS_ROTATION_STATE)
         BOT_STATE_PATH, RUNTIME_DIR = state_copy, root
         SemanticHeadManager._instance = SemanticHeadManager(heads_dir=root / "semantic_heads")
         try:
@@ -3917,6 +3780,8 @@ def _run_selftest() -> int:
         "score_job": {"job_id": str(job_id), "profile_key": "example", "format": "compact"},
         "audit_pdf_ats": {"profile_key": "example"},
         "get_browser_health": {"recent_lines": 3},
+        "get_apply_endpoint": {"format": "compact"},
+        "call_apply_endpoint": {"path": "kit", "max_chars": 200},
         "get_channel_health": {"channel_id": "ece-job-goon", "format": "compact"},
         "get_scheduler_diagnostics": {"format": "compact"},
         "get_perf_report": {"hours": "24"},
@@ -3964,6 +3829,9 @@ def _run_selftest() -> int:
         "grep_codebase": {"pattern": "matches_channel_location", "limit": 5, "format": "compact"},
         "check_code_quality": {"path": "src/state", "families": "hygiene,layers,design", "limit": 5, "format": "compact"},
         "code_structure_report": {"kind": "design", "path": "src/state", "top": 5, "format": "compact"},
+        "test_coverage": {"path": "src/services/quota.py", "tests": "tests/test_quota.py", "format": "compact"},
+        "mutation_test": {"path": "src/services/quota.py", "tests": "tests/test_quota.py", "lines": "100-110",
+                          "max_mutants": 2, "format": "compact"},
     }
 
     missing = {t.name for t in tools} - set(calls)

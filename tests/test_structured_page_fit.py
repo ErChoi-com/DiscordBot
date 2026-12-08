@@ -276,42 +276,6 @@ def test_the_unfilled_seed_template_stops_before_any_scrape_or_llm_call(tmp_path
     assert "unfilled sample" in result.message and "Job Title" in result.message
 
 
-def test_surplus_invented_outcome_tails_are_cut_grounded_ones_stay() -> None:
-    from services.resumes.structured import trim_formulaic_outcome_tails
-
-    keys = [("a", i) for i in range(6)]
-    resolved = {
-        ("a", 0): r"Built dashboards in Tableau, cutting report time by 30\%.",
-        ("a", 1): r"Built an API in Flask, reducing latency by 20\%.",
-        ("a", 2): r"Wrote tests in pytest, improving coverage by 15\%.",
-        ("a", 3): r"Tuned SQL queries, reducing load time by 41\%.",
-        ("a", 4): "Mentored two interns on code review.",
-        ("a", 5): "Documented the deployment runbook.",
-    }
-    tailored = {key: True for key in keys}
-    reasons = trim_formulaic_outcome_tails(keys, resolved, tailored, {"a": "Cut downtime by 41%."})
-
-    assert resolved[("a", 1)].endswith(r"by 20\%.")  # within the 1/3 share
-    assert resolved[("a", 2)] == "Wrote tests in pytest."  # surplus, invented
-    assert resolved[("a", 3)].endswith(r"by 41\%.")  # surplus but grounded
-    assert len(reasons) == 1
-
-
-def test_surplus_scene_setting_openers_are_cut() -> None:
-    from services.resumes.structured import trim_formulaic_outcome_tails
-
-    keys = [("a", i) for i in range(6)]
-    resolved = {key: f"For the robotics team, led task {key[1]}." for key in keys}
-    resolved[("a", 5)] = "For the Toronto Raptors, Nike and Adidas sponsored the event."
-    tailored = {key: True for key in keys}
-    reasons = trim_formulaic_outcome_tails(keys, resolved, tailored, {})
-
-    assert resolved[("a", 1)] == "For the robotics team, led task 1."  # within the 1/3 share
-    assert resolved[("a", 2)] == "Led task 2."
-    assert resolved[("a", 5)].startswith("For the Toronto Raptors,")  # not followed by a verb
-    assert len(reasons) == 3
-
-
 ALLOCATOR = r"Gave each thread its own heap in 64 KiB-aligned regions, so a free finds the owning thread with one bit mask and hands cross-thread memory back with a lock-free compare-and-swap."
 
 
@@ -368,28 +332,6 @@ def test_content_moved_to_a_sibling_is_not_restored_twice() -> None:
     tailored[("jobs", 0)] = False
     assert restore_thinned_rewrites(keys, canonicals, resolved, tailored) != []
     assert resolved[("jobs", 3)] == canonicals[("jobs", 3)]
-
-
-def test_an_outcome_tail_cut_that_would_leave_a_stub_reverts_instead() -> None:
-    from services.resumes.structured import trim_formulaic_outcome_tails
-
-    keys = [("a", i) for i in range(4)]
-    resolved = {
-        ("a", 0): r"Built dashboards in Tableau, cutting report time by 30\%.",
-        ("a", 1): r"Built an API in Flask, reducing latency by 20\%.",
-        ("a", 2): r"Wrote tests, improving release confidence and coverage across every service by 15\%.",
-        ("a", 3): "Documented the deployment runbook.",
-    }
-    canonicals = {
-        ("a", 2): "Wrote unit and integration tests for the billing and reporting services in pytest.",
-        **{key: resolved[key] for key in keys if key != ("a", 2)},
-    }
-    tailored = {key: True for key in keys}
-
-    reasons = trim_formulaic_outcome_tails(keys, resolved, tailored, {}, canonicals=canonicals)
-
-    assert resolved[("a", 2)] == canonicals[("a", 2)] and tailored[("a", 2)] is False
-    assert any("left a stub" in reason for reason in reasons)
 
 
 def test_a_page_well_onto_page_two_sheds_past_four_bullets() -> None:

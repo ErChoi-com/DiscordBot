@@ -4,7 +4,7 @@
  * 
  * Enables running the MCP server with:
  *   node scripts/mcp_server.cjs               # Standard MCP stdio transport (for Claude Desktop, Cursor, etc.)
- *   node scripts/mcp_server.cjs --selftest    # Run selftests across all 45 tools
+ *   node scripts/mcp_server.cjs --selftest    # Run selftests across all 50 tools
  *   node scripts/mcp_server.cjs list-tools    # List all available MCP tools
  *   node scripts/mcp_server.cjs call <name>   # Call a specific tool with optional JSON arguments
  * 

@@ -5,7 +5,6 @@ public aggregators. Based on: https://github.com/Feashliaa/job-board-aggregator
 """
 from __future__ import annotations
 
-import hashlib
 import importlib
 import json
 import os
@@ -27,10 +26,12 @@ from urllib.parse import parse_qs, quote, unquote, urlencode, urlparse
 import requests
 
 from services import ats_etags
+from services import ats_fleet_go
 from services import capacity
 from services import job_level
 from services import perf_flags
 from services import places
+from services import platform_support
 from services.company_names import company_names, page_title, same_board
 from services.net_util import retry_backoff_delay
 
@@ -177,22 +178,7 @@ _SMARTRECRUITERS_MAX_PAGES: int = 200
 _JOBVITE_LOCATION_OVERFETCH: int = 4
 _JOBVITE_MAX_CANDIDATES: int = 500
 
-DEAD_SLUG_TTL_DAYS: int = 90
-
-# How long a dead mark suppresses a slug before it is probed once more. Without
-# this, _is_dead short-circuits every scrape before any request is made, so a
-# board that 404d during a one-hour outage could not prove it was back until the
-# 90-day TTL evicted it. A failed re-probe re-dates the mark, so a permanently
-# dead board costs one request per company per this many days.
-DEAD_SLUG_RECHECK_DAYS: int = 7
-
-# Re-probes are spread over this many extra days by a per-slug offset. Without
-# it every slug marked before the window expires on the same day: the ~19,800
-# currently-dead companies would all be re-probed in a single cycle, and having
-# re-dated together they would re-synchronise and do it again every
-# DEAD_SLUG_RECHECK_DAYS forever. The offset is derived from the slug, so it is
-# stable across restarts and needs nothing stored.
-DEAD_SLUG_RECHECK_SPREAD_DAYS: int = 7
+# DEAD_SLUG_* live in services.ats_dead_slugs.
 
 # Drop ATS listings already present in the stored job archive (the full history
 # in data/jba/jobs/**/*.zip, via services.jba.archive_index). Off switches back
@@ -461,7 +447,6 @@ def _http_post(url: str, **kwargs: Any) -> requests.Response:
 
 _DATA_DIR = Path(__file__).resolve().parent.parent.parent / "data"
 _JBA_DIR = _DATA_DIR / "ats_companies"
-_DEAD_SLUG_DIR = _DATA_DIR / "dead_slugs"
 
 # Companies discovered by scripts/harvest_ats.py, unioned on top of the
 # upstream lists. It has to be a separate directory: sync_ats_companies.py
@@ -516,19 +501,6 @@ _PLATFORM_FILES: dict[str, str] = {
 }
 
 _company_cache: dict[str, list[str]] | None = None
-_dead_slugs: dict[str, set[str]] = {}           # platform -> set of dead slugs (fast lookup)
-_dead_slug_dates: dict[str, dict[str, str]] = {}  # platform -> {slug: iso_date_marked}
-_dead_slugs_dirty: set[str] = set()
-
-# Every one of the dicts above is read and mutated from inside the per-slug
-# thread pools (30-50 workers per platform), and watchers/manager.py fans all
-# ~6 platforms out concurrently, so flush_dead_slugs can run while another
-# platform is still marking. Without this lock two threads that both cold-load
-# the same platform each parse the file and the second assignment discards the
-# first one's marks, and the dirty-set clear at the end of a flush can drop a
-# platform marked while the save loop was running. Reentrant because
-# _mark_dead/_mark_alive call _load_dead_slugs, and flush calls _save.
-_dead_slug_lock = threading.RLock()
 
 
 def reload_company_lists() -> None:
@@ -643,175 +615,114 @@ def _load_company_lists_uncached() -> dict[str, list[str]]:
     return cache
 
 
-def _load_dead_slugs(platform: str) -> set[str]:
-    with _dead_slug_lock:
-        return _load_dead_slugs_locked(platform)
+from services.ats_dead_slugs import book as _dead_book  # noqa: E402 -- the scrapers call these by their old names
+
+_load_dead_slugs = _dead_book.load
+_is_dead = _dead_book.is_dead
+_mark_dead = _dead_book.mark_dead
+_mark_alive = _dead_book.mark_alive
+flush_dead_slugs = _dead_book.flush
+_hand_dead_slugs_to_file = _dead_book.hand_to_file
+# orphan-ok: test-isolation reset (see DeadSlugBook.clear).
+clear_dead_slugs = _dead_book.clear
 
 
-def _load_dead_slugs_locked(platform: str) -> set[str]:
-    if platform in _dead_slugs:
-        return _dead_slugs[platform]
-    path = _DEAD_SLUG_DIR / f"{platform}.json"
-    today = time.strftime("%Y-%m-%d")
-    if path.exists():
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-            if isinstance(data, list):
-                # Legacy format — assign today's date so TTL starts now
-                dates: dict[str, str] = {slug: today for slug in data}
-            elif isinstance(data, dict):
-                dates = {
-                    slug: str(val.get("date", today) if isinstance(val, dict) else (val or today))
-                    for slug, val in data.items()
-                }
-            else:
-                dates = {}
-        except Exception:
-            dates = {}
-    else:
-        dates = {}
-    _dead_slug_dates[platform] = dates
-    _dead_slugs[platform] = set(dates.keys())
-    return _dead_slugs[platform]
+# Words that say what level or term a job is, not what field. The role filter
+# (job_service.effective_role_filters) holds the level; as title evidence they
+# let "Pharmacy Student" and "Field Marketing Intern" into an engineering feed.
+_KEYWORD_LEVEL_WORDS = frozenset({
+    "intern", "interns", "internship", "internships", "co-op", "co-ops", "coop", "coops",
+    "student", "students", "junior", "senior", "entry", "entry-level", "graduate", "grad",
+    "new", "trainee", "apprentice", "summer", "fall", "winter", "part-time", "full-time",
+})
+# Nouns every field uses; they count only when the keywords name nothing narrower.
+_KEYWORD_BROAD_NOUNS = frozenset({
+    "engineer", "engineers", "engineering", "analyst", "analysts", "manager", "managers",
+    "specialist", "technician", "consultant", "administrator", "coordinator", "officer",
+    "assistant", "representative",
+})
+# Word families a suffix rule cannot reach (or would over-reach: "account"
+# would find "Account Executive"). Some are one-way: "designer" must not
+# find "design" nor "developer" "development" -- both are in nearly every
+# posting ("professional development"), which let every description pass.
+_KEYWORD_FAMILIES = {
+    "nurse": ("nurse", "nurses", "nursing"), "nursing": ("nurse", "nurses", "nursing"),
+    "accountant": ("accountant", "accountants", "accounting"),
+    "accounting": ("accountant", "accountants", "accounting"),
+    "design": ("design", "designer", "designers"),
+    "development": ("developer", "developers", "development"),
+}
 
 
-def _save_dead_slugs(platform: str) -> None:
-    """Write a platform's dead-slug map atomically.
+def _keyword_stem(word: str) -> str:
+    # A field is named "X engineering" and its jobs "X engineer"; plurals likewise.
+    for suffix, repl in (("eering", "eer"), ("ers", "er"), ("s", "")):
+        if word.endswith(suffix) and len(word) - len(suffix) >= 4 and not word.endswith("ss"):
+            return word[: len(word) - len(suffix)] + repl
+    return word
 
-    write_text truncates in place, so an interrupted or overlapping write left a
-    half-written file that the next _load_dead_slugs parse would discard
-    wholesale -- silently resurrecting every dead slug on that platform. tmp +
-    os.replace makes a reader see either the old file or the new one.
+
+def _keyword_word_pattern(word: str) -> str:
+    if word in _KEYWORD_FAMILIES:
+        return "(?:" + "|".join(re.escape(w) for w in _KEYWORD_FAMILIES[word]) + ")"
+    stem = _keyword_stem(word)
+    # Only a word that was actually stemmed gets its endings back: "AI" must not find "Aircraft".
+    return re.escape(stem) + (r"\w*" if stem != word else "")
+
+
+@functools.lru_cache(maxsize=256)
+def _keyword_terms(keywords: str) -> tuple[tuple[tuple[str, re.Pattern[str]], ...], bool]:
+    """((term, pattern), ...) that count as evidence, and whether they name a field.
+
+    Field terms when there are any; else broad nouns; else the level words."""
+    raw = re.findall(r'"([^"]+)"|(\S+)', keywords.lower())
+    tokens = [q.strip() or u for q, u in raw if (q.strip() or u)]
+    quoted = {q.strip() for q, _ in raw if q.strip()}
+    field = [t for t in tokens if t in quoted or (t not in _KEYWORD_LEVEL_WORDS and t not in _KEYWORD_BROAD_NOUNS)]
+    usable = field or [t for t in tokens if t not in _KEYWORD_LEVEL_WORDS] or tokens
+    # Whole words only: a bare substring let "intern" match "Internal Audit".
+    compiled = tuple(
+        (t, re.compile(r"(?<!\w)" + r"\W+".join(_keyword_word_pattern(w) for w in t.split()) + r"(?!\w)",
+                       re.IGNORECASE))
+        for t in dict.fromkeys(usable)
+    )
+    return compiled, bool(field)
+
+
+def _description_names_field(description: str, keywords: str) -> bool:
+    """The description names the channel's field: a multi-word field phrase, or two distinct field terms.
+
+    One single word is not enough -- "software" or "AI" turn up in every posting's boilerplate."""
+    terms, is_field = _keyword_terms(keywords)
+    if not is_field or not description:
+        return False
+    # One single-word term can never pass; skip scanning the description for it.
+    if len(terms) < 2 and not any(" " in t for t, _ in terms):
+        return False
+    found = [t for t, pat in terms if pat.search(description)]
+    return any(" " in t for t in found) or len(found) >= 2
+
+
+def _matches_keywords(title: str, keywords: str, description: str = "") -> bool:
+    """Does a posting's title (or description) name the search's field, word for word?
+
+    The per-platform scrapers' `keywords` filter, for a caller that asks one
+    platform for one search (scripts; the fleet harvest passes ""). The job
+    watcher does not use it: words miss "Mechanical Intern" for "mechanical
+    engineering" and "Analytical Chemist" for chemistry, so the field is
+    judged by the semantic filter (job_service.channel_semantic_filter).
+    Any field term in the title, by stem ("electrical engineering" finds
+    "Electrical Engineer"), or -- when a description is given -- the
+    description naming the field. Level words do not count as field evidence.
     """
-    dates = _dead_slug_dates.get(platform, {})
-    _DEAD_SLUG_DIR.mkdir(parents=True, exist_ok=True)
-    target = _DEAD_SLUG_DIR / f"{platform}.json"
-    tmp = target.with_suffix(f".json.{os.getpid()}.tmp")
-    try:
-        tmp.write_text(json.dumps(dates, indent=2, sort_keys=True), encoding="utf-8")
-        os.replace(tmp, target)
-    finally:
-        if tmp.exists():
-            try:
-                tmp.unlink()
-            except OSError:
-                pass
-
-
-def _purge_expired_dead_slugs(platform: str) -> int:
-    """Remove dead slug entries older than DEAD_SLUG_TTL_DAYS. Returns count removed."""
-    from datetime import date, timedelta
-    cutoff = (date.today() - timedelta(days=DEAD_SLUG_TTL_DAYS)).isoformat()
-    dates = _dead_slug_dates.get(platform)
-    if not dates:
-        return 0
-    expired = [slug for slug, marked in dates.items() if marked < cutoff]
-    # flush_dead_slugs drives this from _dead_slug_dates, which can name a
-    # platform whose fast-lookup set was never populated. Indexing _dead_slugs
-    # directly would raise there and abort the whole flush, losing the saves
-    # queued behind it.
-    lookup = _dead_slugs.setdefault(platform, set())
-    for slug in expired:
-        del dates[slug]
-        lookup.discard(slug)
-    if expired:
-        _dead_slugs_dirty.add(platform)
-    return len(expired)
-
-
-def flush_dead_slugs() -> None:
-    # Purge every loaded platform, not just the dirty ones. Purging only dirty
-    # platforms meant the TTL never fired for a platform that recorded no *new*
-    # deaths this run, so its expired slugs were skipped forever and those
-    # companies were never re-probed. A purge marks its platform dirty, so the
-    # save loop below still picks it up.
-    with _dead_slug_lock:
-        for platform in list(_dead_slug_dates):
-            _purge_expired_dead_slugs(platform)
-        # Take the dirty set and clear it in the same critical section. Saving
-        # first and clearing afterwards let a mark recorded mid-flush be wiped
-        # without ever being written.
-        pending = sorted(_dead_slugs_dirty)
-        _dead_slugs_dirty.clear()
-        for platform in pending:
-            _save_dead_slugs(platform)
-
-
-def _recheck_days_for(slug: str) -> int:
-    """Per-slug re-probe age, spread across the recheck window. See the
-    DEAD_SLUG_RECHECK_SPREAD_DAYS comment for why this is not a constant."""
-    if DEAD_SLUG_RECHECK_SPREAD_DAYS <= 0:
-        return DEAD_SLUG_RECHECK_DAYS
-    digest = hashlib.blake2b(slug.encode("utf-8", "replace"), digest_size=4).digest()
-    offset = int.from_bytes(digest, "big") % DEAD_SLUG_RECHECK_SPREAD_DAYS
-    return DEAD_SLUG_RECHECK_DAYS + offset
-
-
-def _is_dead(platform: str, slug: str) -> bool:
-    """True when *slug* should be skipped without a request.
-
-    A mark older than this slug's recheck age reports False so it gets one
-    probe: either it 200s and _mark_alive clears it, or it 404s again and
-    _mark_dead re-dates the mark for another window.
-    """
-    from datetime import date, timedelta
-
-    with _dead_slug_lock:
-        if slug not in _load_dead_slugs_locked(platform):
-            return False
-        marked = _dead_slug_dates.get(platform, {}).get(slug)
-        if not marked:
-            return True
-        cutoff = (date.today() - timedelta(days=_recheck_days_for(slug))).isoformat()
-        return marked > cutoff
-
-
-def _mark_dead(platform: str, slug: str) -> None:
-    with _dead_slug_lock:
-        _load_dead_slugs_locked(platform).add(slug)
-        _dead_slug_dates.setdefault(platform, {})[slug] = time.strftime("%Y-%m-%d")
-        _dead_slugs_dirty.add(platform)
-
-
-def _mark_alive(platform: str, slug: str) -> None:
-    """Clear a dead mark after a successful fetch.
-
-    Without this, recovery depends entirely on DEAD_SLUG_TTL_DAYS: a company
-    whose board 404s during a one-hour outage stays skipped for three months.
-    A slug can only be marked dead by a 404/410, so a 200 is direct evidence
-    the mark is stale.
-    """
-    with _dead_slug_lock:
-        lookup = _dead_slugs.get(platform) or set()
-        dates = _dead_slug_dates.get(platform) or {}
-        if slug not in lookup and slug not in dates:
-            return
-        lookup.discard(slug)
-        dates.pop(slug, None)
-        _dead_slugs_dirty.add(platform)
-
-
-# orphan-ok: test-isolation reset for module-global state. The dead-slug maps
-# outlive any one test, so a suite without this leaks suppressions from one
-# test into the next; production never wants it, because forgetting which slugs
-# are dead is the whole cost this cache exists to avoid.
-def clear_dead_slugs() -> None:
-    with _dead_slug_lock:
-        _dead_slugs.clear()
-        _dead_slug_dates.clear()
-        _dead_slugs_dirty.clear()
-
-
-def _matches_keywords(title: str, keywords: str) -> bool:
     if not keywords or not keywords.strip():
         return True
-    title_lower = title.lower()
-    tokens = re.findall(r'"([^"]+)"|(\S+)', keywords.lower())
-    for quoted, unquoted in tokens:
-        token = quoted or unquoted
-        if token and re.search(r'\b' + re.escape(token) + r'\b', title_lower):
-            return True
-    return False
+    terms, _ = _keyword_terms(keywords)
+    if not terms:
+        return True
+    if title and any(pat.search(title) for _, pat in terms):
+        return True
+    return _description_names_field(description, keywords)
 
 
 _REMOTE_PATTERN = re.compile(
@@ -837,8 +748,8 @@ def _load_geo_lookup() -> tuple[Mapping, dict, Mapping]:
 
 _geo_cities: Mapping = {}
 _geo_admin1_name: Mapping = {}
-_iso_country_codes: set[str] = set()
-_ca_us_subdiv_codes: dict[str, str] = {}
+_iso_country_codes: set[str] = set()  # quality: allow QD004 (bounded: filled once from the geo tables)
+_ca_us_subdiv_codes: dict[str, str] = {}  # quality: allow QD004 (bounded: filled once from the geo tables)
 _geo_loaded = False
 # pycountry's tables come from an installed package and cannot fail the way
 # geo.db can, so they are tracked separately -- otherwise a retry of the db
@@ -918,6 +829,7 @@ def _load_geo_into_globals() -> None:
         _countries_loaded = True
 
 _country_lookup_cache: dict[str, str | None] = {}
+_COUNTRY_LOOKUP_CACHE_MAX = 20_000
 
 
 def _lookup_city(name: str, neighbor_hint: str | None = None) -> str | None:
@@ -980,8 +892,14 @@ def _lookup_country(text: str) -> str | None:
     alias = _COUNTRY_ALIASES.get(key)
     if alias:
         return alias
-    if key in _country_lookup_cache:
-        return _country_lookup_cache[key]
+    # One get, not `in` then [key]: another worker thread may clear it between the two.
+    hit = _country_lookup_cache.get(key, "?")  # "?" is no country code, and None is a cached miss
+    if hit != "?":
+        return hit
+    if len(_country_lookup_cache) >= _COUNTRY_LOOKUP_CACHE_MAX:
+        # Keys are location text from postings, which has no fixed set; a
+        # cache that never forgot one grew for the life of the bot.
+        _country_lookup_cache.clear()
     try:
         import pycountry
         c = pycountry.countries.lookup(cleaned)
@@ -1296,8 +1214,11 @@ def _is_bare_country(text: str) -> bool:
     return bool(_lookup_country(text.strip()))
 
 
-def _matches_location(job_location: str, search_location: str) -> bool:
+def _matches_location(job_location: str, search_location: str, radius_miles: float = 0) -> bool:
     """Whether a posting at *job_location* belongs to a search for *search_location*.
+
+    *radius_miles* is a channel's radius around a searched city (places.near).
+    The per-platform scrapers pass none: the fleet harvest searches everywhere.
 
     Both are read as places (services.places): the search as a hierarchy --
     "Ontario, Canada" is the province, "Long Beach, New York" the Long Beach in
@@ -1317,7 +1238,8 @@ def _matches_location(job_location: str, search_location: str) -> bool:
         wanted = _read_setting(index, search_location.strip())
         posted = _read_posting(index, job_loc) if wanted else None
         if posted:
-            return places.covers(wanted, posted, remote="remote" in job_loc.lower())
+            return places.covers(
+                wanted, posted, remote="remote" in job_loc.lower(), radius_miles=radius_miles)
     return _matches_location_by_text(job_loc, search_location)
 
 
@@ -1490,6 +1412,7 @@ def _shared_enrich_pool() -> ThreadPoolExecutor:
                 width = sum(capacity.workers(n, minimum=2) for n in PLATFORM_WORKERS.values())
                 _enrich_pool = ThreadPoolExecutor(
                     max_workers=max(8, width), thread_name_prefix="ats-enrich",
+                    initializer=platform_support.background_pool_thread,
                 )
     return _enrich_pool
 
@@ -1644,14 +1567,14 @@ def _scrape_greenhouse(slug: str, keywords: str, location: str, max_jobs: int) -
 
     rows: list[dict[str, Any]] = []
     # Before the loop, because the loop converts every body to text.
-    fresh = _fresh_only(GREENHOUSE, slug, [j for j in (data.get("jobs") or []) if isinstance(j, dict)],
+    fresh = _fresh_only(GREENHOUSE, slug, [j for j in _items(_obj(data).get("jobs")) if isinstance(j, dict)],
                         lambda j: j.get("absolute_url"),
                         lambda j: j.get("first_published") or j.get("updated_at"))
     for job in fresh:
         title = str(job.get("title") or "").strip()
         if not title:
             continue
-        loc = str((job.get("location") or {}).get("name") or "").strip()
+        loc = str(_obj(job.get("location")).get("name") or "").strip()
         job_url = str(job.get("absolute_url") or "").strip()
         if not job_url:
             continue
@@ -1686,7 +1609,10 @@ def _lever_posted(posting: dict[str, Any]) -> str:
     created_ms = posting.get("createdAt")
     if isinstance(created_ms, (int, float)) and created_ms > 0:
         from datetime import datetime, timezone
-        return datetime.fromtimestamp(created_ms / 1000, tz=timezone.utc).isoformat()
+        try:
+            return datetime.fromtimestamp(created_ms / 1000, tz=timezone.utc).isoformat()
+        except (ValueError, OverflowError, OSError):
+            return ""  # a stamp past year 9999 is not a date
     return ""
 
 
@@ -1755,7 +1681,7 @@ def _scrape_lever(slug: str, keywords: str, location: str, max_jobs: int) -> lis
         title = str(posting.get("text") or "").strip()
         if not title:
             continue
-        categories = posting.get("categories") or {}
+        categories = _obj(posting.get("categories"))
         loc = str(categories.get("location") or "").strip()
         job_url = str(posting.get("hostedUrl") or "").strip()
         apply_url = str(posting.get("applyUrl") or "").strip()
@@ -1780,7 +1706,7 @@ def _scrape_lever(slug: str, keywords: str, location: str, max_jobs: int) -> lis
             # "Part-time", "Internship". It is literally the intern flag and was
             # being parsed past on every Lever posting.
             "employment_type": str(
-                (posting.get("categories") or {}).get("commitment") or ""),
+                categories.get("commitment") or ""),
             "_source_site": LEVER,
             "_source_sites": [LEVER],
         }
@@ -1850,7 +1776,7 @@ def _scrape_ashby(slug: str, keywords: str, location: str, max_jobs: int) -> lis
                 job.get("employmentType"))
 
     # isListed False means the posting exists but is not on the public board.
-    jobs = [j for j in (data.get("jobs") or [])
+    jobs = [j for j in _items(_obj(data).get("jobs"))
             if not isinstance(j, dict) or j.get("isListed", True)]
     return _board_rows(ASHBY, slug, jobs, keywords, location, max_jobs, shape)
 
@@ -1960,8 +1886,9 @@ def _scrape_workday(slug: str, keywords: str, location: str, max_jobs: int) -> l
         except Exception:
             break
 
-        jobs = data.get("jobPostings") or []
-        total = data.get("total", 0)
+        data = _obj(data)
+        jobs = _items(data.get("jobPostings"))
+        total = _count(data.get("total"))
 
         if observed_total is None:
             observed_total = total
@@ -1972,6 +1899,8 @@ def _scrape_workday(slug: str, keywords: str, location: str, max_jobs: int) -> l
             break
 
         for posting in jobs:
+            if not isinstance(posting, dict):
+                continue
             title = str(posting.get("title") or "").strip()
             if not title:
                 continue
@@ -2756,7 +2685,7 @@ _refusal_streak: dict[str, int] = {}
 _platform_answered: set[str] = set()
 _open_breakers: set[str] = set()
 
-# Its own lock rather than _dead_slug_lock: this is read on the hot path of
+# Its own lock rather than the dead-slug book's: this is read on the hot path of
 # every request, and sharing the dead-slug lock would serialise the fan-out
 # behind dead-mark bookkeeping.
 _breaker_lock = threading.Lock()
@@ -2849,7 +2778,10 @@ def _note_board_answered(platform: str) -> None:
     """
     with _breaker_lock:
         _platform_answered.add(platform)
-        _refusal_streak[platform] = 0
+        # An in-flight 200 can land after the breaker opened; the open breaker
+        # keeps the streak that opened it, which refusal_report shows.
+        if platform not in _open_breakers:
+            _refusal_streak[platform] = 0
 
 
 def _note_board_refused(platform: str) -> bool:
@@ -2973,7 +2905,9 @@ def _board_rows(platform: str, slug: str, jobs: Any, keywords: str, location: st
     _name_rows) -- and is stamped on every row.
     """
     shaped_jobs: list[tuple] = []
-    for job in jobs or []:
+    # A board that answers with a job list of the wrong shape (a count, an
+    # object, a string) has no jobs this cycle; iterating it would raise.
+    for job in jobs if isinstance(jobs, (list, tuple)) else []:
         if not isinstance(job, dict):
             continue
         try:
@@ -3032,6 +2966,26 @@ def _board_rows(platform: str, slug: str, jobs: Any, keywords: str, location: st
         if len(rows) >= max_jobs:
             break
     return rows
+
+
+# A board's JSON is the vendor's to change: a field that held an object, a
+# list or a count may hold anything next cycle. These read one field as the
+# kind the scraper expects, and anything else as empty, so a reshaped board
+# loses its rows for the cycle instead of raising out of the scrape.
+
+def _obj(value: Any) -> dict[str, Any]:
+    return value if isinstance(value, dict) else {}
+
+
+def _items(value: Any) -> list[Any]:
+    return value if isinstance(value, list) else []
+
+
+def _count(value: Any) -> int:
+    try:
+        return int(value or 0)
+    except (TypeError, ValueError, OverflowError):
+        return 0
 
 
 def _join_location(*parts: Any) -> str:
@@ -3132,7 +3086,7 @@ def _scrape_smartrecruiters(slug: str, keywords: str, location: str, max_jobs: i
         # Stop as soon as enough rows exist to satisfy max_jobs even if every
         # later one were filtered out; keywords and location can only shrink
         # the set, so more pages cannot help past that point.
-        if len(postings) >= max_jobs or offset >= int(page.get("totalFound") or 0):
+        if len(postings) >= max_jobs or offset >= _count(page.get("totalFound")):
             break
     if not postings:
         return []
@@ -3422,7 +3376,7 @@ def _fetch_smartrecruiters_detail(job_url: str) -> dict[str, str]:
     return meta
 
 
-_ENRICH_GATES: dict[str, threading.Semaphore] = {}
+_ENRICH_GATES: dict[str, threading.Semaphore] = {}  # quality: allow QD004 (bounded: one per ATS platform)
 _ENRICH_GATES_LOCK = threading.Lock()
 
 
@@ -3906,8 +3860,8 @@ def _scrape_oracle(slug: str, keywords: str, location: str, max_jobs: int) -> li
             f"?onlyData=true&expand=requisitionList.secondaryLocations&finder={finder}")
         if not isinstance(data, dict):
             break
-        items = data.get("items") or []
-        page = (items[0].get("requisitionList") or []) if items else []
+        items = _items(data.get("items"))
+        page = _items(_obj(items[0]).get("requisitionList")) if items else []
         if not page:
             break
 
@@ -3922,7 +3876,7 @@ def _scrape_oracle(slug: str, keywords: str, location: str, max_jobs: int) -> li
 
         # The page that crosses the cutoff is still kept -- it is only the
         # pages after it that cannot contain anything archivable.
-        oldest = str(page[-1].get("PostedDate") or "")
+        oldest = str(_obj(page[-1]).get("PostedDate") or "")
         if oldest and oldest < cutoff.isoformat():
             break
         if len(page) < ORACLE_PAGE_SIZE or len(rows) >= wanted:
@@ -4189,7 +4143,38 @@ def _stamp_levels(rows: list[dict[str, Any]],
 # Per-platform {submitted, completed} for the most recent company fan-out.
 # Read by the scrape loop to record real coverage; a plain dict rather than
 # state on the tracker so this module keeps no dependency on services.health.
-LAST_FANOUT: dict[str, dict[str, int]] = {}
+LAST_FANOUT: dict[str, dict[str, int]] = {}  # quality: allow QD004 (bounded: one per ATS platform)
+
+
+class _StampClock:
+    """Stamps that only increase: nanoseconds, nudged past the last one handed out."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._last = 0
+
+    def next(self) -> int:
+        with self._lock:
+            self._last = max(time.time_ns(), self._last + 1)
+            return self._last
+
+
+_FANOUT_STAMPS = _StampClock()
+
+
+def record_fanout(platform: str, submitted: int, completed: int) -> None:
+    """Record one fan-out's coverage in LAST_FANOUT, under a stamp no other record shares.
+
+    The stamp lets the rotation apply each record exactly once. The walk moves
+    its cursor by a record's `completed`, and a cycle that ends without a new
+    record (the Go fleet failing, a restart between ordering and fan-out)
+    leaves the previous record in place. Without an identity, that record was
+    applied a second time and the walk jumped over that many companies for a
+    pass. Nanoseconds, kept strictly increasing within the process, so neither
+    a fast second cycle nor a restart can reuse one.
+    """
+    stamp = _FANOUT_STAMPS.next()
+    LAST_FANOUT[platform] = {"submitted": int(submitted), "completed": int(completed), "stamp": stamp}
 
 # How many fetched postings a streaming fan-out holds before handing them on.
 # One Workday company can return a few hundred; 2,000 is ~10MB of descriptions.
@@ -4278,6 +4263,82 @@ def _flush_company_names() -> None:
         print(f"[ats] company names not saved: {exc!r}")
 
 
+def go_fleet_request(platform: str, slugs: list[str], max_per_company: int, workers: int,
+                     max_seconds: float | int | None) -> dict[str, Any]:
+    """The request _scrape_via_go sends; scripts/ats_fleet_parity.py fleet sends it too."""
+    budget = (float(max_seconds) if max_seconds is not None
+              else capacity.timeout(_fanout_budget(len(slugs), workers)))
+    return {
+        "platform": platform, "slugs": slugs, "budget_s": budget, "workers": workers,
+        "enrich_gate": capacity.workers(PLATFORM_WORKERS.get(platform, 10), minimum=2),
+        "enrich_width": capacity.workers(5, minimum=2),
+        "timeout_multiplier": capacity.timeout(1.0),
+        "max_per_company": max_per_company, "chunk_rows": ATS_STREAM_CHUNK_ROWS,
+        "data_dir": str(ats_fleet_go.DATA_DIR), "run_id": ats_fleet_go.new_run_id(platform),
+        "no_etags": not ats_etags.ENABLED, "no_archive_dedup": not ATS_ARCHIVE_DEDUP_ENABLED,
+    }
+
+
+def _scrape_via_go(
+    platform: str,
+    slugs: list[str],
+    max_per_company: int,
+    workers: int,
+    max_seconds: float | int | None,
+    levels: list[str] | tuple[str, ...] | None,
+    on_rows: Callable[[list[dict[str, Any]]], None] | None,
+) -> list[dict[str, Any]] | None:
+    """scrape_ats_platform's fan-out, run by the Go fleet (services.ats_fleet_go).
+
+    Go fetches and shapes the rows. Everything after that runs here exactly as
+    on the Python path: tenant names, the archive dedup, level stamps,
+    LAST_FANOUT, the breaker report and the two-phase validator commit. Returns
+    None when the binary failed before handing over a single row, so the caller
+    can run the Python path instead.
+    """
+    request = go_fleet_request(platform, slugs, max_per_company, workers, max_seconds)
+    run_id = request["run_id"]
+    pending_names: dict[str, str] = {}
+    held: list[dict[str, Any]] = []
+
+    def take(rows: list[dict[str, Any]]) -> None:
+        _name_rows(platform, rows, pending_names)
+        if on_rows is None:
+            held.extend(rows)
+            return
+        kept = _stamp_levels(_drop_already_archived(platform, rows), levels)
+        if kept:
+            on_rows(kept)
+
+    print(f"[ats] {platform}: {len(slugs)} boards on the Go fleet ({ats_fleet_go.binary_label()})")
+    _hand_dead_slugs_to_file(platform)
+    summary = ats_fleet_go.run_scrape(request, take)
+    _hand_dead_slugs_to_file(platform)
+    if "submitted" not in summary or summary.get("error"):
+        # Nothing is committed and no coverage recorded: the rows that did
+        # arrive are kept, but a validator for a board whose rows may be lost
+        # would hide those postings until the board changed. The next reset
+        # discards the run's staged validators.
+        print(f"[ats] {platform}: Go fleet failed after {summary.get('rows_received', 0)} rows: "
+              f"{summary.get('error')}")
+        if not summary.get("rows_received"):
+            return None
+    else:
+        record_fanout(platform, int(summary["submitted"]), int(summary.get("completed", 0)))
+        ats_etags.adopt_external(platform, int(summary.get("unchanged") or 0),
+                                 lambda: ats_fleet_go.commit(platform, run_id))
+    refusals = int(summary.get("refusals") or 0)
+    if refusals:
+        with _breaker_lock:
+            _open_breakers.add(platform)
+            _refusal_streak[platform] = refusals
+    _resolve_names(platform, pending_names)
+    _flush_company_names()
+    if on_rows is not None:
+        return []
+    return _stamp_levels(_drop_already_archived(platform, held), levels)
+
+
 def scrape_ats_platform(
     platform: str,
     keywords: str,
@@ -4322,6 +4383,11 @@ def scrape_ats_platform(
     max_per_company = results_wanted if results_wanted > 0 else 10_000
     # See fanout_workers for why the width is computed there and nowhere else.
     workers = fanout_workers(platform, len(company_slugs))
+    if ats_fleet_go.should_route(platform, keywords, location):
+        routed = _scrape_via_go(platform, company_slugs, max_per_company, workers,
+                                max_seconds, levels, on_rows)
+        if routed is not None:
+            return routed
     all_rows: list[dict[str, Any]] = []
 
     def _flush() -> None:
@@ -4355,7 +4421,7 @@ def scrape_ats_platform(
         # Nested pool: bounded (accepted exception to scheduler-visible
         # concurrency; the caller holds one PriorityWorkScheduler slot for this
         # whole fan-out).
-        with ThreadPoolExecutor(max_workers=workers) as pool:
+        with ThreadPoolExecutor(max_workers=workers, initializer=platform_support.background_pool_thread) as pool:
             futures = {
                 pool.submit(scraper, slug, keywords, location, max_per_company): slug
                 for slug in company_slugs
@@ -4372,7 +4438,7 @@ def scrape_ats_platform(
             # only printed the cancelled count, and reasoning about coverage from
             # that alone is how "43-100% of companies reached" was once misread as
             # "2% reached". The complement is the number worth recording.
-            LAST_FANOUT[platform] = {"submitted": submitted, "completed": len(per_slug)}
+            record_fanout(platform, submitted, len(per_slug))
             if on_rows is None:
                 for rows in per_slug.values():
                     _name_rows(platform, rows, pending_names)

@@ -254,3 +254,82 @@ def test_the_breaker_is_safe_under_concurrent_workers(monkeypatch, _no_network_n
         t.join()
 
     assert A.platform_is_refusing("testplat") is True
+
+
+# ── templates ────────────────────────────────────────────────────────────────
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from quality import properties as P  # noqa: E402
+
+_PLATFORMS = ("plat_a", "plat_b")
+_TRIP = 3
+
+
+class _Cycle:
+    """What a platform's breaker promises within one fan-out: it opens on the
+    TRIP-th refusal in a row, provided nothing has answered since the cycle
+    began; once open it stays open until the next fan-out resets it."""
+
+    def __init__(self):
+        self.refusals, self.answered, self.open = 0, False, False
+
+    def refused(self):
+        if self.answered or self.open:
+            return False
+        self.refusals += 1
+        self.open = self.refusals == _TRIP
+        return self.open
+
+
+def _model():
+    return {p: _Cycle() for p in _PLATFORMS}
+
+
+def _model_reset(m, p):
+    m[p] = _Cycle()
+
+
+def _model_answered(m, p):
+    m[p].answered = True
+    m[p].refusals = 0
+
+
+def _fresh_breakers():
+    for p in _PLATFORMS:
+        A.reset_refusal_breaker(p)
+    return A
+
+
+_BREAKER_STEPS = [
+    P.Step("refused", lambda rng: (rng.choice(_PLATFORMS),), lambda a, p: a._note_board_refused(p),
+           lambda m, p: m[p].refused()),
+    P.Step("refused", lambda rng: (rng.choice(_PLATFORMS),), lambda a, p: a._note_board_refused(p),
+           lambda m, p: m[p].refused()),
+    P.Step("answered", lambda rng: (rng.choice(_PLATFORMS),), lambda a, p: a._note_board_answered(p),
+           _model_answered),
+    P.Step("reset", lambda rng: (rng.choice(_PLATFORMS),), lambda a, p: a.reset_refusal_breaker(p), _model_reset),
+    P.Step("is_refusing", lambda rng: (rng.choice(_PLATFORMS),), lambda a, p: a.platform_is_refusing(p),
+           lambda m, p: m[p].open),
+    P.Step("report", lambda rng: (), lambda a: sorted(p for p in a.refusal_report() if p in _PLATFORMS),
+           lambda m: sorted(p for p in _PLATFORMS if m[p].open)),
+]
+
+
+def test_any_history_of_answers_refusals_and_resets_opens_the_breaker_as_promised(monkeypatch):
+    monkeypatch.setattr(A, "_REFUSAL_TRIP", _TRIP)
+    try:
+        P.stateful(_fresh_breakers, _model, _BREAKER_STEPS, length=(4, 24), seeds=range(300))
+    finally:
+        _fresh_breakers()
+
+
+def test_the_report_keeps_the_streak_that_opened_the_breaker(monkeypatch):
+    monkeypatch.setattr(A, "_REFUSAL_TRIP", _TRIP)
+    _fresh_breakers()
+    try:
+        for _ in range(_TRIP):
+            A._note_board_refused("plat_a")
+        A._note_board_answered("plat_a")
+        assert A.refusal_report()["plat_a"] == _TRIP
+    finally:
+        _fresh_breakers()

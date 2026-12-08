@@ -63,17 +63,167 @@ def test_mcp_server_metadata():
     assert mcp_server.READ_ONLY.destructive_hint is False
 
 
-def test_search_jobs_compact():
-    res = mcp_server.search_jobs(query="engineer", days=3, limit=3, format="compact")
-    assert isinstance(res, str)
-    assert "Found" in res or "jobs" in res
+_SEARCH_CID = 222333444555666777
 
 
-def test_search_jobs_json():
-    res = mcp_server.search_jobs(query="engineer", days=3, limit=3, format="json")
-    assert isinstance(res, dict)
-    assert "jobs" in res
-    assert "total_matches" in res
+@pytest.fixture
+def search_db(monkeypatch, _sandbox):
+    """A sandbox jobs.db of raw archive rows dated today, ids in posting order,
+    and a channel whose settings search_jobs can run."""
+    import json
+    import sqlite3
+    from datetime import date
+
+    mcp_server.BOT_STATE_PATH.write_text(json.dumps({"channel_job_settings": {str(_SEARCH_CID): {
+        "enabled": True, "keywords": "firmware intern", "location": "Toronto",
+        "role_filters": [], "exclusion_terms": ["embedded"],
+    }}}), encoding="utf-8")
+    rows = [  # (title, company, location, url, description)
+        ("Firmware Intern", "Acme", "Toronto, ON, Canada", "https://boards.greenhouse.io/acme/jobs/1", ""),
+        # "intern" inside "internal", and "firmware" once in the description:
+        # a LIKE search over the JSON returned this for "firmware intern".
+        ("Internal Audit Manager", "Acme", "Toronto, ON, Canada", "https://boards.greenhouse.io/acme/jobs/2",
+         "Audits the firmware release process."),
+        ("Senior Firmware Engineer", "Acme", "Toronto, ON, Canada", "https://boards.greenhouse.io/acme/jobs/3", ""),
+        ("Firmware Intern", "Acme", "London, England", "https://boards.greenhouse.io/acme/jobs/4", ""),
+        # Row 1 again from another board: one posting, two URLs.
+        ("Firmware Intern", "Acme", "Toronto, ON, Canada", "https://jobs.lever.co/acme/5", ""),
+        ("Embedded Firmware Intern", "Beta Corp", "Toronto, ON, Canada", "https://jobs.lever.co/beta/6", ""),
+    ]
+    db = _sandbox / "jobs.db"
+    conn = sqlite3.connect(db)
+    conn.execute("CREATE TABLE jobs (id INTEGER PRIMARY KEY, date_key TEXT, dedup_key TEXT, scraped_at TEXT, data TEXT)")
+    today = date.today().isoformat()
+    for i, (title, company, location, url, description) in enumerate(rows, 1):
+        site = "greenhouse" if "greenhouse" in url else "lever"
+        conn.execute("INSERT INTO jobs VALUES (?, ?, ?, ?, ?)", (i, today, url, f"{today}T00:00:00", json.dumps({
+            "title": title, "company": company, "location": location, "job_url": url,
+            "description": description, "_source_site": site, "_source_sites": [site],
+        })))
+    conn.commit()
+    conn.close()
+    monkeypatch.setattr(mcp_server, "JOBS_DB_PATH", db)
+    return db
+
+
+def test_search_jobs_runs_the_bots_filters_not_a_text_search(search_db):
+    res = mcp_server.search_jobs(query="firmware intern", location="Toronto", days=1, semantic=False, format="json")
+    assert res["scanned"] == 6
+    # Each drop is the bot's own call: the scrapers' word match, then the
+    # watcher's role filter ("intern" implies internship) and location, then dedupe.
+    assert res["dropped"] == {"words": 1, "role": 1, "location": 1, "duplicate": 1}
+    assert [job["id"] for job in res["jobs"]] == [6, 5]  # the newer copy of the duplicate stays
+    assert all(job["score"] is None for job in res["jobs"])  # semantic=False scores nothing
+
+    text = mcp_server.search_jobs(query="firmware intern", location="Toronto", days=1, semantic=False)
+    headline = text.splitlines()[0]
+    assert headline.endswith("-> 2 passed")
+    assert all(f"-1 {stage}" in headline for stage in ("words", "role", "location", "duplicate"))
+    assert "Internal Audit Manager" not in text
+    # A list of terms coerces to one query.
+    listed = mcp_server.search_jobs(query=["firmware", "intern"], location="Toronto", days="1", semantic=False)
+    assert "-> 2 passed" in listed
+
+
+def test_search_jobs_takes_a_channels_settings(search_db):
+    res = mcp_server.search_jobs(channel_id=str(_SEARCH_CID), days=1, semantic=False, format="json")
+    assert (res["keywords"], res["location"]) == ("firmware intern", "Toronto")
+    # No typed query, so no word stage: the watcher judges the field by the model alone.
+    # The channel's exclusion term drops the embedded posting.
+    assert res["dropped"] == {"role": 2, "location": 1, "exclusion": 1, "duplicate": 1}
+    assert [job["id"] for job in res["jobs"]] == [5]
+    assert "error" in mcp_server.search_jobs(channel_id="999999999999999999", format="json")
+
+
+def test_search_jobs_ranks_by_the_watchers_semantic_gate(search_db):
+    from services import job_service
+
+    res = mcp_server.search_jobs(query="firmware intern", location="Toronto", days=1, format="json")
+    if res["dropped"].get("semantic") is None or all(job["score"] is None for job in res["jobs"]):
+        pytest.skip("semantic model unavailable")
+    board_threshold, _ = job_service.channel_semantic_thresholds({})
+    scores = [job["score"] for job in res["jobs"]]
+    assert res["passed"] + res["dropped"]["semantic"] == 2
+    assert scores == sorted(scores, reverse=True)
+    assert all(score >= board_threshold for score in scores)
+
+
+def _ids(jobs):
+    return [job["id"] for job in jobs]
+
+
+def test_find_specific_job_uses_the_bots_matchers(search_db):
+    # search_archives=False keeps the scan on the sandbox jobs.db, off the live zips.
+    res = mcp_server.find_specific_job(query="firmware intern", location="Toronto",
+                                       search_archives=False, limit=10, format="json")
+    # Word match drops "Internal Audit", the internship role filter the senior
+    # role, location the London one, dedupe the lever copy of row 1.
+    assert _ids(res["jobs"]) == [1, 6]
+    assert res["jobs"][0]["found_in"] == "jobs.db (id:1)"
+
+    words = mcp_server.find_specific_job(query="intern", search_archives=False, limit=10, format="json")
+    assert 2 not in _ids(words["jobs"])  # "intern" is not a word of "Internal"
+    assert {1, 6} <= set(_ids(words["jobs"]))
+
+    beta = mcp_server.find_specific_job(company="Beta", search_archives=False, limit=10, format="json")
+    assert _ids(beta["jobs"]) == [6]
+
+
+def test_find_specific_job_matches_a_link_as_the_bot_canonicalizes_it(search_db):
+    res = mcp_server.find_specific_job(url="https://boards.greenhouse.io/acme/jobs/1?utm_source=linkedin",
+                                       search_archives=False, format="json")
+    assert _ids(res["jobs"]) == [1]
+    miss = mcp_server.find_specific_job(url="https://boards.greenhouse.io/acme/jobs/99",
+                                        search_archives=False, format="json")
+    assert miss["matched_count"] == 0
+
+
+def test_review_job_archives_inspects_jobs_db_days(search_db):
+    from datetime import date
+
+    res = mcp_server.review_job_archives(action="inspect", date_str=date.today().isoformat(),
+                                         query="firmware intern", limit=10, format="json")
+    assert res["days_in_range"] == 1
+    ids = _ids(res["records"])
+    assert 2 not in ids and 5 not in ids  # no word-fragment hit, no duplicate copy
+    assert {1, 6} <= set(ids)
+    assert all("description" not in record for record in res["records"])
+
+
+def test_get_channel_health_shows_the_settings_the_bot_runs_on(search_db):
+    from state.store import JOB_DEFAULTS
+
+    res = mcp_server.get_channel_health(channel_id=str(_SEARCH_CID), format="json")
+    settings = res["job_settings"]
+    assert settings["keywords"] == "firmware intern"
+    assert settings["exclusion_terms"] == ["embedded"]
+    # Keys the channel never set come from the bot's defaults.
+    unset = next(key for key in JOB_DEFAULTS if key not in ("keywords", "location", "enabled",
+                                                            "role_filters", "exclusion_terms"))
+    assert settings[unset] == JOB_DEFAULTS[unset]
+
+    listing = mcp_server.get_channel_health(format="json")
+    assert [row["channel_id"] for row in listing["channels"]] == [str(_SEARCH_CID)]
+
+
+def test_get_reddit_config_reads_state_and_seen_files_as_the_watcher_does():
+    import json
+
+    cid = "999999999999999998"
+    mcp_server.BOT_STATE_PATH.write_text(json.dumps({"channel_reddit_settings": {cid: {
+        "enabled": True, "subreddit": "r/pics",
+    }}}), encoding="utf-8")
+    files = {f".reddit_seen_{cid}_pics.json": ["a", "b", "c"], f".reddit_seen_{cid}_aww.json": ["d"]}
+    for name, ids in files.items():
+        (mcp_server.RUNTIME_DIR / name).write_text(
+            json.dumps({"seen_ids": ids, "seen_urls": []}), encoding="utf-8")
+
+    res = mcp_server.get_reddit_config(channel_id=cid, format="json")
+    assert res["configured"] is True
+    assert res["settings"]["subreddits"] == ["pics"]  # the legacy key, migrated as the bot does
+    assert "subreddit" not in res["settings"]
+    assert res["seen_files"] == {name: len(ids) for name, ids in files.items()}
+    assert res["seen_postings_count"] == 4
 
 
 def test_get_job_details(live_job_id):
@@ -83,8 +233,81 @@ def test_get_job_details(live_job_id):
     assert "description" in res
 
 
+def test_archive_stats_counts_postings_as_the_watcher_dedupes_them(search_db):
+    res = mcp_server.archive_stats(days=1, top=5, format="json")
+    assert res["rows"] == 6
+    # Row 5 is row 1 again from lever: one posting, which dedupe_job_rows merges
+    # (a raw row count, or a count of distinct URLs, says 6).
+    assert (res["total_jobs"], res["duplicates"]) == (5, 1)
+    assert res["top_companies"] == {"Acme": 4, "Beta Corp": 1}
+    assert res["by_source"] == {"greenhouse": 4, "lever": 1}
+    assert res["rows_per_day"] == {res["dates_scanned"][0]: 6}
+    assert res["with_description"] == 1
+
+
+def test_score_job_finds_a_link_as_the_bot_canonicalizes_it(search_db):
+    tracked = mcp_server.score_job(job_id="https://boards.greenhouse.io/acme/jobs/1?utm_source=linkedin",
+                                   profile_key="example", format="json")
+    assert tracked.get("job_id") == 1, tracked  # the tracking parameter is not part of the link
+    assert mcp_server.score_job(job_id=3, profile_key="example", format="json")["title"] == "Senior Firmware Engineer"
+    # A prefix of every row's URL: a substring search returned the first row.
+    prefix = mcp_server.score_job(job_id="https://boards.greenhouse.io/acme/jobs/",
+                                  profile_key="example", format="json")
+    assert "not found" in prefix["error"]
+
+
+def test_next_ats_rotation_batch_reads_the_cursor_file_as_the_scrape_loop_does():
+    import json
+    from watchers.manager import _ATS_ROTATION_STATE
+
+    assert mcp_server.ATS_ROTATION_STATE == _ATS_ROTATION_STATE
+    path = mcp_server.RUNTIME_DIR / _ATS_ROTATION_STATE
+    path.write_text(json.dumps({"platforms": {
+        "lever": {"cycle_wraps": 2, "updated_at": 200, "fanout": {"completed": 5, "submitted": 9}},
+        "ashby": {"cycle_wraps": 1, "updated_at": 100},
+    }}), encoding="utf-8")
+    res = mcp_server.next_ats_rotation_batch(format="json")
+    assert res["next_in_rotation"] == "ashby"
+    assert [p["platform"] for p in res["platforms"]] == ["ashby", "lever"]
+    assert mcp_server.next_ats_rotation_batch(platform="lever", format="json")["status"]["cycle_wraps"] == 2
+
+    # ats_traversal.load_state reads a malformed file as empty, as the loop resumes from it.
+    path.write_text(json.dumps({"platforms": ["lever"]}), encoding="utf-8")
+    assert mcp_server.next_ats_rotation_batch(format="json")["total_platforms"] == 0
+
+
+def test_get_bot_status_asks_the_launcher_whether_the_bot_is_up(tmp_path, monkeypatch):
+    import json
+    import os
+    from services import platform_support
+    from state.store import RuntimeStore
+
+    run = mcp_server._launcher()
+    lock = tmp_path / ".bot.lock"
+    lock.write_text(json.dumps({"pid": os.getpid()}), encoding="utf-8")
+    monkeypatch.setattr(run, "OWNERSHIP_FILES", (lock, tmp_path / ".bot.pid"))
+    monkeypatch.setattr(run, "LAST_START_FILE", tmp_path / ".last_start.txt")
+    mcp_server.BOT_STATE_PATH.write_text(json.dumps({
+        "channel_job_settings": {"1": {"enabled": True}, "2": {"enabled": False}, "3": {}},
+        "channel_reddit_settings": {"4": {"enabled": True, "subreddit": "r/pics"}},
+    }), encoding="utf-8")
+    asked: list[int] = []
+    real = RuntimeStore.get_job_settings
+    monkeypatch.setattr(RuntimeStore, "get_job_settings", lambda self, cid: asked.append(cid) or real(self, cid))
+
+    monkeypatch.setattr(platform_support, "process_cmdline", lambda pid, system=None: "python src/app.py")
+    up = mcp_server.get_bot_status(format="json")
+    assert (up["status"], up["pid"]) == ("running", os.getpid())
+    assert (up["active_job_channels"], up["active_reddit_channels"]) == (1, 1)
+    assert sorted(asked) == [1, 2, 3]  # counted through the store, defaults merged in
+
+    # A live pid that is not app.py is a recycled pid: the launcher says no bot.
+    monkeypatch.setattr(platform_support, "process_cmdline", lambda pid, system=None: "python -m pytest")
+    assert mcp_server.get_bot_status(format="json")["status"] == "stopped"
+
+
 def test_archive_stats_and_days():
-    stats = mcp_server.archive_stats(days=3, top=5, format="json")
+    stats = mcp_server.archive_stats(days=1, top=5, format="json")
     assert isinstance(stats, dict)
     assert "total_jobs" in stats
     assert "by_source" in stats
@@ -163,11 +386,7 @@ def test_discord_portal_and_messages():
 
 
 def test_argument_flexibility_coercion(live_job_id):
-    # String numbers, lists of terms, aliases
-    res1 = mcp_server.search_jobs(query=["software", "engineer"], days="3", limit="2", format="text")
-    assert isinstance(res1, str)
-
-    # Prefix in job_id
+    # Prefix in job_id (search_jobs' coercion is in its own test)
     res2 = mcp_server.get_job_details(job_id=f"id:{live_job_id}", max_chars="400", format="json")
     assert isinstance(res2, dict)
     assert res2.get("id") == live_job_id
@@ -220,6 +439,35 @@ def test_score_job_and_pdf_audit(live_job_id):
     assert isinstance(pdf_res, dict)
     assert "status" in pdf_res
     assert pdf_res["status"] in ("ok", "flagged")
+
+
+_READY = "2026-11-11T00:30:20 [browser] Chrome ready -- Reddit session valid (profile: C:\\bot\\chrome_profile_runtime)"
+_CLOSED = ("2026-11-10T23:29:04 [browser] fetch_html failed: Page.goto: Target page, context or browser "
+           "has been closed")
+
+
+@pytest.mark.parametrize(("lines", "expected"), [
+    # The bot's browser came up: what tonight's restart wrote.
+    ([_CLOSED, _READY], (True, True, "2026-11-11T00:30:20")),
+    # The test suite killed it after it was ready: what 2026-11-10 23:29 looked like.
+    ([_READY, _CLOSED], (False, True, "2026-11-10T23:29:04")),
+    (["2026-11-11T01:00:00 [browser] Chrome ready -- no Reddit session (profile: x)"],
+     (True, False, "2026-11-11T01:00:00")),
+    ([_READY, "2026-11-11T02:00:00 [browser] session probe: Reddit does not recognize the session -- session invalid"],
+     (True, False, "2026-11-11T00:30:20")),
+    # "Chrome not ready" must not read as "Chrome ready".
+    ([_READY, "2026-11-11T03:00:00 [browser] Chrome not ready -- attempting (re)start"],
+     (False, True, "2026-11-11T03:00:00")),
+    (["2026-11-11T00:29:48 [browser] sync: IndexedDB/ -> OK"], (None, None, "")),
+])
+def test_browser_health_reads_the_bots_log_not_this_process(tmp_path, monkeypatch, lines, expected):
+    """The browser runs in the bot; this server has none, so is_ready() here was always False."""
+    (tmp_path / ".browser_service.log").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    monkeypatch.setattr(mcp_server, "ROOT", tmp_path)
+
+    health = mcp_server.get_browser_health(recent_lines=3, format="json")
+
+    assert (health["is_ready"], health["session_valid"], health["state_since"]) == expected
 
 
 def test_runtime_health_and_state_mutations():
@@ -347,7 +595,7 @@ def test_resolve_geo_location_gives_the_bots_location_verdict():
     assert england["accepted"] is False
     assert any("London (city, GB" in p for p in england["reads_as"])
 
-    # A city search does not take a neighbouring city, however close.
+    # A typed city search has no radius: no neighbouring city, however close.
     waterloo = mcp_server.resolve_geo_location("Waterloo, ON", target_location="Toronto, ON", format="json")
     assert waterloo["accepted"] is False
     for res in (ontario, england, waterloo):
@@ -362,7 +610,7 @@ def test_resolve_geo_location_reads_the_channels_location_setting():
     setting = mcp_server._open_store().get_job_settings(cid)
     res = mcp_server.resolve_geo_location("Waterloo, ON", channel_id=str(cid), format="json")
     assert res["target"] == setting["location"]
-    assert res["board_radius_miles"] == setting["radius_miles"]
+    assert res["radius_miles"] == setting["radius_miles"]
 
 
 def test_clear_seen_reddit():
@@ -593,3 +841,82 @@ def test_clear_seen_reddit_empties_every_subreddit_file_for_the_channel():
 def test_the_sandbox_keeps_writes_off_the_live_state():
     assert mcp_server.BOT_STATE_PATH != mcp_server.ROOT / ".bot_state.json"
     assert mcp_server.RUNTIME_DIR != mcp_server.ROOT
+
+
+def test_call_apply_endpoint_drives_a_real_local_queue_server(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The tool against the queue's own aiohttp server on a free port: it
+    fills in the key, reads JSON and pages, writes a status back, saves PDFs,
+    and refuses an off watcher."""
+    import asyncio
+    import socket
+    import threading
+
+    from services.apply_queue import Registry, start_server
+
+    monkeypatch.setattr(mcp_server, "ROOT", tmp_path)
+    registry = Registry(tmp_path / ".netautomate" / "queue", tmp_path / "about.md")
+    store = registry.store(1482891850439458857)
+    store.set_enabled(True, "someone")
+    job = store.add_posting({"link": "https://x.test/1", "title": "Firmware Intern", "description": "Write C."})
+    assert job is not None
+    store.resume_path(job["id"]).parent.mkdir(parents=True)
+    store.resume_path(job["id"]).write_bytes(b"%PDF-1.7 r")
+    registry.store(111222333444555666).set_enabled(False)
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    monkeypatch.setenv("APPLY_QUEUE_PORT", str(port))
+
+    loop = asyncio.new_event_loop()
+    runner = loop.run_until_complete(start_server(registry, port))
+    serving = threading.Thread(target=loop.run_forever, daemon=True)
+    serving.start()
+    try:
+        listed = mcp_server.call_apply_endpoint(path="jobs.json", format="json")  # the one enabled watcher
+        assert listed["status"] == 200 and listed["json"][0]["title"] == "Firmware Intern"
+        page = mcp_server.call_apply_endpoint(path=f"job/{job['id']}.json", format="json")
+        assert page["json"]["title"] == "Firmware Intern"
+        tree = mcp_server.call_apply_endpoint(path="", format="json")
+        assert tree["text"].startswith(f"jobs.json\njob/\n  {job['id']}.json\n")  # plain text, lines kept
+        refused = mcp_server.call_apply_endpoint(path=f"status/{job['id']}", method="POST",
+                                                 body="status=applied&note=sent", format="json")
+        assert refused["status"] == 404 and store.get(job["id"])["status"] == "pending"  # the agent keeps statuses
+        pdf = mcp_server.call_apply_endpoint(path=f"resume/{job['id']}.pdf", format="json")
+        assert Path(pdf["saved"]).read_bytes() == b"%PDF-1.7 r"
+        assert mcp_server.call_apply_endpoint(path="job/nope", format="json")["status"] == 404
+        assert "off" in mcp_server.call_apply_endpoint(channel_id="111222333444555666", format="json")["error"]
+        assert "'..'" in mcp_server.call_apply_endpoint(path="../key", format="json")["error"]
+    finally:
+        loop.call_soon_threadsafe(loop.stop)
+        serving.join(5)
+        loop.run_until_complete(runner.cleanup())
+        loop.close()
+
+
+def test_get_apply_endpoint_reports_each_watchers_addresses_and_queue(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from services.apply_queue import Registry
+
+    monkeypatch.setattr(mcp_server, "ROOT", tmp_path)
+    queue = tmp_path / ".netautomate" / "queue"
+    registry = Registry(queue, tmp_path / "about.md")
+    on, off = registry.store(1482891850439458857), registry.store(111222333444555666)
+    on.set_enabled(True, "someone")
+    key = on.key()
+    (on.root / "url.txt").write_text(f"https://a-b.trycloudflare.com/q/{key}/\n", encoding="utf-8")
+    on.add_posting({"link": "https://x.test/1", "title": "Firmware Intern"})
+    applied = on.add_posting({"link": "https://x.test/2", "title": "Embedded Intern"})
+    assert applied is not None
+    on.set_status(applied["id"], "applied")
+    off.set_enabled(False)
+    (queue / "redirect.json").write_text('{"gist": "g", "page": "https://site.test/apply/"}', encoding="utf-8")
+
+    out = mcp_server.get_apply_endpoint(channel_id="1482891850439458857", format="json")
+    (watcher,) = out["watchers"]
+    assert watcher["enabled"] and watcher["profile"] == "someone"
+    assert watcher["address"] == f"https://a-b.trycloudflare.com/q/{key}/"
+    assert watcher["permanent"] == f"https://site.test/apply/#{key}"
+    assert watcher["queue"] == {"pending": 1, "applied": 1}
+    both = mcp_server.get_apply_endpoint(format="json")["watchers"]
+    assert [w["enabled"] for w in both] == [False, True]  # sorted by channel id; the off one has no addresses
+    assert both[0]["permanent"] == "" and both[0]["address"] == ""
+    assert "1482891850439458857" in mcp_server.get_apply_endpoint()

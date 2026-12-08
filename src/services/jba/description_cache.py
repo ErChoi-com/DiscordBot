@@ -85,6 +85,7 @@ def _connect() -> sqlite3.Connection | None:
     conn = getattr(_local, "conn", None)
     if conn is not None:
         return conn
+    conn = None
     try:
         _DB_PATH.parent.mkdir(parents=True, exist_ok=True)
         conn = sqlite3.connect(str(_DB_PATH), timeout=10)
@@ -92,6 +93,10 @@ def _connect() -> sqlite3.Connection | None:
         conn.execute("PRAGMA busy_timeout=10000")
         _ensure_schema(conn)
     except sqlite3.Error:
+        # Opened but unusable (locked, say): closed here, or every retry
+        # would leave one more handle on jobs.db for the collector.
+        if conn is not None:
+            conn.close()
         return None
     _local.conn = conn
     return conn
@@ -142,17 +147,18 @@ def _expired(status: str, fetched_at: str, now: datetime) -> bool:
     return stamp < now - timedelta(days=ttl)
 
 
-def lookup(urls: Iterable[str]) -> dict[str, tuple[str, str]]:
+def lookup(urls: Iterable[str], conn: sqlite3.Connection | None = None) -> dict[str, tuple[str, str]]:
     """``{url_key: (status, body)}`` for every cached, unexpired posting.
 
     A url absent from the result has never been fetched, or its entry has
     aged out -- both mean "fetch it". Expired rows are simply not returned;
-    the next successful fetch overwrites them.
+    the next successful fetch overwrites them. `conn` lets a reader outside
+    the bot pass its own read-only connection to jobs.db.
     """
     keys = [key for key in dict.fromkeys(url_key(url) for url in urls) if key]
     if not keys:
         return {}
-    conn = _connect()
+    conn = conn or _connect()
     if conn is None:
         return {}
 

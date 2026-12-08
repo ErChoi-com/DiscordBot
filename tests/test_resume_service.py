@@ -11,7 +11,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from config import load_config
 from services.resumes import resume as resume_service
+from services.resumes import providers
 from services.resumes import listing as listing_module
+from services.resumes import posting_scrape
 from services.resumes.cache import ResumeExplicitCacheManager, load_resume_source_bundle
 from services.resumes.configkey import DEFAULT_GEMINI_MODEL, GeminiSettings, load_gemini_settings
 from services.resumes.listing import (
@@ -1558,14 +1560,14 @@ def test_scrape_job_posting_falls_back_to_job_service_on_http_error(monkeypatch)
         def raise_for_status(self) -> None:
             raise requests.HTTPError("403 Client Error: Forbidden")
 
-    monkeypatch.setattr("services.resumes.listing.requests.get", lambda *args, **kwargs: _Response())
+    monkeypatch.setattr("services.resumes.providers.requests.get", lambda *args, **kwargs: _Response())
     monkeypatch.setattr(
-        "services.resumes.listing.requests.post",
+        "services.resumes.providers.requests.post",
         lambda *args, **kwargs: (_ for _ in ()).throw(requests.RequestException("graphql unavailable")),
     )
-    monkeypatch.setattr("services.resumes.listing.job_site_from_url", lambda url: "indeed")
+    monkeypatch.setattr("services.resumes.posting_scrape.job_site_from_url", lambda url: "indeed")
     monkeypatch.setattr(
-        "services.resumes.listing.scrape_jobs_from_board_url",
+        "services.resumes.posting_scrape.scrape_jobs_from_board_url",
         lambda url, max_items=5: [
             {
                 "title": "Co-op/ Intern Engineer, Data & Analytics",
@@ -1593,12 +1595,12 @@ def test_scrape_job_posting_raises_when_fallback_unavailable(monkeypatch) -> Non
         def raise_for_status(self) -> None:
             raise requests.HTTPError("403 Client Error: Forbidden")
 
-    monkeypatch.setattr("services.resumes.listing.requests.get", lambda *args, **kwargs: _Response())
+    monkeypatch.setattr("services.resumes.providers.requests.get", lambda *args, **kwargs: _Response())
     monkeypatch.setattr(
-        "services.resumes.listing.requests.post",
+        "services.resumes.providers.requests.post",
         lambda *args, **kwargs: (_ for _ in ()).throw(requests.RequestException("graphql unavailable")),
     )
-    monkeypatch.setattr("services.resumes.listing.job_site_from_url", lambda url: None)
+    monkeypatch.setattr("services.resumes.posting_scrape.job_site_from_url", lambda url: None)
 
     try:
         scrape_job_posting("https://example.com/posting")
@@ -1612,15 +1614,15 @@ def test_scrape_job_posting_falls_back_to_exported_descriptions_when_board_scrap
         def raise_for_status(self) -> None:
             raise requests.HTTPError("403 Client Error: Forbidden")
 
-    monkeypatch.setattr("services.resumes.listing.requests.get", lambda *args, **kwargs: _Response())
+    monkeypatch.setattr("services.resumes.providers.requests.get", lambda *args, **kwargs: _Response())
     monkeypatch.setattr(
-        "services.resumes.listing.requests.post",
+        "services.resumes.providers.requests.post",
         lambda *args, **kwargs: (_ for _ in ()).throw(requests.RequestException("graphql unavailable")),
     )
-    monkeypatch.setattr("services.resumes.listing.job_site_from_url", lambda url: "indeed")
-    monkeypatch.setattr("services.resumes.listing.scrape_jobs_from_board_url", lambda url, max_items=5: [])
+    monkeypatch.setattr("services.resumes.posting_scrape.job_site_from_url", lambda url: "indeed")
+    monkeypatch.setattr("services.resumes.posting_scrape.scrape_jobs_from_board_url", lambda url, max_items=5: [])
     monkeypatch.setattr(
-        "services.resumes.listing.scrape_job_descriptions_from_all_sites",
+        "services.resumes.posting_scrape.scrape_job_descriptions_from_all_sites",
         lambda **kwargs: [
             {
                 "site": "indeed",
@@ -1646,8 +1648,8 @@ def test_scrape_job_posting_refuses_fallback_rows_for_a_different_posting(monkey
         def raise_for_status(self) -> None:
             raise requests.HTTPError("403 Client Error: Forbidden")
 
-    monkeypatch.setattr("services.resumes.listing.requests.get", lambda *args, **kwargs: _Response())
-    monkeypatch.setattr("services.resumes.listing.browser_service.ensure_ready", lambda: False)
+    monkeypatch.setattr("services.resumes.providers.requests.get", lambda *args, **kwargs: _Response())
+    monkeypatch.setattr("services.resumes.posting_scrape.browser_service.ensure_ready", lambda: False)
     monkeypatch.setitem(listing_module._DIRECT_API_SCRAPERS, "glassdoor", lambda *args: None)
     posting = (
         "https://fr.glassdoor.ca/job-listing/summer-2027-intern-healthcare-life-sciences-division-"
@@ -1658,8 +1660,8 @@ def test_scrape_job_posting_refuses_fallback_rows_for_a_different_posting(monkey
          "link": "https://fr.glassdoor.ca/job-listing/data-engineer-tactable-JV_IC2281069_KO0,13_KE14,22.htm?jl=1010259221587"},
         {"title": "No link row", "company": "Nowhere"},
     ]
-    monkeypatch.setattr("services.resumes.listing.scrape_jobs_from_board_url", lambda url, max_items=5: unrelated)
-    monkeypatch.setattr("services.resumes.listing.scrape_job_descriptions_from_all_sites", lambda **kwargs: unrelated)
+    monkeypatch.setattr("services.resumes.posting_scrape.scrape_jobs_from_board_url", lambda url, max_items=5: unrelated)
+    monkeypatch.setattr("services.resumes.posting_scrape.scrape_job_descriptions_from_all_sites", lambda **kwargs: unrelated)
 
     with pytest.raises(requests.HTTPError):
         scrape_job_posting(posting)
@@ -1668,7 +1670,7 @@ def test_scrape_job_posting_refuses_fallback_rows_for_a_different_posting(monkey
     same = {"title": "Summer 2027 Intern", "company": "Simon-Kucher",
             "link": posting.replace("fr.glassdoor.ca", "www.glassdoor.ca")}
     monkeypatch.setattr(
-        "services.resumes.listing.scrape_jobs_from_board_url", lambda url, max_items=5: unrelated + [same]
+        "services.resumes.posting_scrape.scrape_jobs_from_board_url", lambda url, max_items=5: unrelated + [same]
     )
     assert scrape_job_posting(posting).company == "Simon-Kucher"
 
@@ -1696,8 +1698,8 @@ def test_scrape_job_posting_uses_indeed_graphql_fallback_when_available(monkeypa
                 }
             }
 
-    monkeypatch.setattr("services.resumes.listing.requests.get", lambda *args, **kwargs: _GetResponse())
-    monkeypatch.setattr("services.resumes.listing.requests.post", lambda *args, **kwargs: _PostResponse())
+    monkeypatch.setattr("services.resumes.providers.requests.get", lambda *args, **kwargs: _GetResponse())
+    monkeypatch.setattr("services.resumes.providers.requests.post", lambda *args, **kwargs: _PostResponse())
     monkeypatch.setattr(
         "services.resumes.listing._fallback_scrape_job_posting_with_job_service",
         lambda posting_url: (_ for _ in ()).throw(AssertionError("job service fallback should not be called")),
@@ -1747,6 +1749,7 @@ def _mock_linkedin_guest_response(status_code: int = 200, text: str = LINKEDIN_G
                 raise requests.HTTPError(f"{status_code} error")
 
     response = _Response()
+    response.status_code = status_code
     response.text = text
     return response
 
@@ -1760,7 +1763,7 @@ def test_scrape_job_posting_uses_linkedin_guest_api_before_direct_page_fetch(mon
             return _mock_linkedin_guest_response()
         raise AssertionError("direct LinkedIn page should not be fetched when guest API succeeds")
 
-    monkeypatch.setattr("services.resumes.listing.requests.get", fake_get)
+    monkeypatch.setattr("services.resumes.providers.requests.get", fake_get)
 
     result = scrape_job_posting("https://www.linkedin.com/jobs/view/4436972760")
 
@@ -1793,7 +1796,7 @@ def test_scrape_job_posting_extracts_linkedin_job_id_from_url_shapes(monkeypatch
         captured_urls.append(url)
         return _mock_linkedin_guest_response()
 
-    monkeypatch.setattr("services.resumes.listing.requests.get", fake_get)
+    monkeypatch.setattr("services.resumes.providers.requests.get", fake_get)
 
     result = scrape_job_posting(posting_url)
 
@@ -1812,7 +1815,7 @@ def test_scrape_job_posting_linkedin_falls_back_when_no_job_id_in_url(monkeypatc
         assert "jobs-guest" not in url
         return _DirectPageResponse()
 
-    monkeypatch.setattr("services.resumes.listing.requests.get", fake_get)
+    monkeypatch.setattr("services.resumes.providers.requests.get", fake_get)
 
     result = scrape_job_posting("https://www.linkedin.com/jobs/search/?keywords=python")
 
@@ -1836,7 +1839,7 @@ def test_scrape_job_posting_linkedin_falls_back_when_guest_api_returns_error(mon
 
         return _Response()
 
-    monkeypatch.setattr("services.resumes.listing.requests.get", fake_get)
+    monkeypatch.setattr("services.resumes.providers.requests.get", fake_get)
 
     result = scrape_job_posting("https://www.linkedin.com/jobs/view/4436972760")
 
@@ -1859,11 +1862,11 @@ def test_scrape_job_posting_linkedin_falls_back_when_guest_api_html_is_empty_she
 
         return _Response()
 
-    monkeypatch.setattr("services.resumes.listing.requests.get", fake_get)
-    monkeypatch.setattr("services.resumes.listing.browser_service.ensure_ready", lambda: False)
-    monkeypatch.setattr("services.resumes.listing.job_site_from_url", lambda url: "linkedin")
+    monkeypatch.setattr("services.resumes.providers.requests.get", fake_get)
+    monkeypatch.setattr("services.resumes.posting_scrape.browser_service.ensure_ready", lambda: False)
+    monkeypatch.setattr("services.resumes.posting_scrape.job_site_from_url", lambda url: "linkedin")
     monkeypatch.setattr(
-        "services.resumes.listing.scrape_jobs_from_board_url",
+        "services.resumes.posting_scrape.scrape_jobs_from_board_url",
         lambda url, max_items=5: [
             {
                 "title": "Board Fallback Job",
@@ -1884,7 +1887,7 @@ def test_scrape_linkedin_job_posting_with_guest_api_handles_missing_description(
     from services.resumes.listing import _scrape_linkedin_job_posting_with_guest_api
 
     monkeypatch.setattr(
-        "services.resumes.listing.requests.get",
+        "services.resumes.providers.requests.get",
         lambda *args, **kwargs: _mock_linkedin_guest_response(text="<html><body></body></html>"),
     )
 
@@ -1899,7 +1902,7 @@ def test_scrape_linkedin_job_posting_with_guest_api_handles_request_exception(mo
     from services.resumes.listing import _scrape_linkedin_job_posting_with_guest_api
 
     monkeypatch.setattr(
-        "services.resumes.listing.requests.get",
+        "services.resumes.providers.requests.get",
         lambda *args, **kwargs: (_ for _ in ()).throw(requests.exceptions.SSLError("EOF occurred")),
     )
 
@@ -1945,8 +1948,8 @@ def test_get_with_retry_recovers_from_transient_ssl_error_then_succeeds(monkeypa
             raise requests.exceptions.SSLError("EOF occurred in violation of protocol")
         return _Response()
 
-    monkeypatch.setattr("services.resumes.listing.requests.get", fake_get)
-    monkeypatch.setattr("services.resumes.listing.time.sleep", lambda _seconds: None)
+    monkeypatch.setattr("services.resumes.providers.requests.get", fake_get)
+    monkeypatch.setattr("services.resumes.providers.time.sleep", lambda _seconds: None)
 
     response = _get_with_retry("https://example.com/job", headers={}, timeout=10)
 
@@ -1963,8 +1966,8 @@ def test_get_with_retry_gives_up_after_max_attempts_and_raises_original_error(mo
         attempts.append(1)
         raise requests.exceptions.ConnectionError("connection reset")
 
-    monkeypatch.setattr("services.resumes.listing.requests.get", fake_get)
-    monkeypatch.setattr("services.resumes.listing.time.sleep", lambda _seconds: None)
+    monkeypatch.setattr("services.resumes.providers.requests.get", fake_get)
+    monkeypatch.setattr("services.resumes.providers.time.sleep", lambda _seconds: None)
 
     with pytest.raises(requests.exceptions.ConnectionError):
         _get_with_retry("https://example.com/job", headers={}, timeout=10, max_attempts=3)
@@ -1981,7 +1984,7 @@ def test_get_with_retry_does_not_retry_non_transient_errors(monkeypatch) -> None
         attempts.append(1)
         raise requests.exceptions.TooManyRedirects("redirect loop")
 
-    monkeypatch.setattr("services.resumes.listing.requests.get", fake_get)
+    monkeypatch.setattr("services.resumes.providers.requests.get", fake_get)
 
     with pytest.raises(requests.exceptions.TooManyRedirects):
         _get_with_retry("https://example.com/job", headers={}, timeout=10, max_attempts=3)
@@ -2004,9 +2007,9 @@ def test_scrape_job_posting_recovers_from_transient_ssl_error_without_falling_ba
             raise requests.exceptions.SSLError("EOF occurred in violation of protocol")
         return _Response()
 
-    monkeypatch.setattr("services.resumes.listing.requests.get", fake_get)
-    monkeypatch.setattr("services.resumes.listing.time.sleep", lambda _seconds: None)
-    monkeypatch.setattr("services.resumes.listing.job_site_from_url", lambda url: None)
+    monkeypatch.setattr("services.resumes.providers.requests.get", fake_get)
+    monkeypatch.setattr("services.resumes.providers.time.sleep", lambda _seconds: None)
+    monkeypatch.setattr("services.resumes.posting_scrape.job_site_from_url", lambda url: None)
 
     result = scrape_job_posting("https://example.com/careers/123")
 
@@ -2045,7 +2048,7 @@ def test_scrape_job_posting_uses_greenhouse_api_before_direct_page_fetch(monkeyp
             return _mock_json_response(payload=GREENHOUSE_JOB_JSON)
         raise AssertionError("direct Greenhouse page should not be fetched when the API succeeds")
 
-    monkeypatch.setattr("services.resumes.listing.requests.get", fake_get)
+    monkeypatch.setattr("services.resumes.providers.requests.get", fake_get)
 
     result = scrape_job_posting("https://boards.greenhouse.io/robinhood/jobs/6669758")
 
@@ -2061,7 +2064,7 @@ def test_scrape_job_posting_greenhouse_job_boards_domain_variant(monkeypatch) ->
     def fake_get(url, *args, **kwargs):
         return _mock_json_response(payload=GREENHOUSE_JOB_JSON)
 
-    monkeypatch.setattr("services.resumes.listing.requests.get", fake_get)
+    monkeypatch.setattr("services.resumes.providers.requests.get", fake_get)
 
     result = scrape_job_posting("https://job-boards.greenhouse.io/affirm/jobs/7767436003")
 
@@ -2085,7 +2088,7 @@ def test_scrape_job_posting_greenhouse_falls_back_when_api_returns_error(monkeyp
 
         return _Response()
 
-    monkeypatch.setattr("services.resumes.listing.requests.get", fake_get)
+    monkeypatch.setattr("services.resumes.providers.requests.get", fake_get)
 
     result = scrape_job_posting("https://boards.greenhouse.io/robinhood/jobs/6669758")
 
@@ -2130,7 +2133,7 @@ def test_scrape_job_posting_uses_lever_api_before_direct_page_fetch(monkeypatch)
             return _mock_json_response(payload=LEVER_POSTING_JSON)
         raise AssertionError("direct Lever page should not be fetched when the API succeeds")
 
-    monkeypatch.setattr("services.resumes.listing.requests.get", fake_get)
+    monkeypatch.setattr("services.resumes.providers.requests.get", fake_get)
 
     posting_url = "https://jobs.lever.co/1inch/fdd44b03-06e7-4409-9102-5c3a52975852"
     result = scrape_job_posting(posting_url)
@@ -2146,7 +2149,7 @@ def test_scrape_job_posting_uses_lever_api_before_direct_page_fetch(monkeypatch)
 
 def test_scrape_job_posting_lever_apply_path_variant(monkeypatch) -> None:
     monkeypatch.setattr(
-        "services.resumes.listing.requests.get",
+        "services.resumes.providers.requests.get",
         lambda *args, **kwargs: _mock_json_response(payload=LEVER_POSTING_JSON),
     )
 
@@ -2172,7 +2175,7 @@ def test_scrape_job_posting_lever_falls_back_when_api_returns_error(monkeypatch)
 
         return _Response()
 
-    monkeypatch.setattr("services.resumes.listing.requests.get", fake_get)
+    monkeypatch.setattr("services.resumes.providers.requests.get", fake_get)
 
     result = scrape_job_posting("https://jobs.lever.co/1inch/fdd44b03-06e7-4409-9102-5c3a52975852")
 
@@ -2220,8 +2223,8 @@ def test_scrape_job_posting_uses_ashby_api_before_direct_page_fetch(monkeypatch)
     def fake_get(url, *args, **kwargs):
         raise AssertionError("direct Ashby page should not be fetched when the API succeeds")
 
-    monkeypatch.setattr("services.resumes.listing.requests.post", fake_post)
-    monkeypatch.setattr("services.resumes.listing.requests.get", fake_get)
+    monkeypatch.setattr("services.resumes.providers.requests.post", fake_post)
+    monkeypatch.setattr("services.resumes.providers.requests.get", fake_get)
 
     posting_url = "https://jobs.ashbyhq.com/coframe/0e810d06-c325-4edf-833b-16300e09057c"
     result = scrape_job_posting(posting_url)
@@ -2252,8 +2255,8 @@ def test_scrape_job_posting_ashby_falls_back_when_api_returns_no_posting(monkeyp
 
         return _Response()
 
-    monkeypatch.setattr("services.resumes.listing.requests.post", fake_post)
-    monkeypatch.setattr("services.resumes.listing.requests.get", fake_get)
+    monkeypatch.setattr("services.resumes.providers.requests.post", fake_post)
+    monkeypatch.setattr("services.resumes.providers.requests.get", fake_get)
 
     result = scrape_job_posting("https://jobs.ashbyhq.com/coframe/0e810d06-c325-4edf-833b-16300e09057c")
 
@@ -2295,7 +2298,7 @@ def test_scrape_job_posting_uses_workday_api_before_direct_page_fetch(monkeypatc
             return _mock_json_response(payload=WORKDAY_JOB_JSON)
         raise AssertionError("direct Workday page should not be fetched when the API succeeds")
 
-    monkeypatch.setattr("services.resumes.listing.requests.get", fake_get)
+    monkeypatch.setattr("services.resumes.providers.requests.get", fake_get)
 
     posting_url = "https://2020companies.wd1.myworkdayjobs.com/external_careers/job/Naples-FL/HP-PC-Sales-Representative_REQ_107459"
     result = scrape_job_posting(posting_url)
@@ -2328,7 +2331,7 @@ def test_scrape_job_posting_workday_falls_back_when_api_returns_error(monkeypatc
 
         return _Response()
 
-    monkeypatch.setattr("services.resumes.listing.requests.get", fake_get)
+    monkeypatch.setattr("services.resumes.providers.requests.get", fake_get)
 
     posting_url = "https://2020companies.wd1.myworkdayjobs.com/external_careers/job/Naples-FL/HP-PC-Sales-Representative_REQ_107459"
     result = scrape_job_posting(posting_url)
@@ -2390,7 +2393,7 @@ def test_scrape_job_posting_uses_icims_ld_json_before_direct_page_fetch(monkeypa
 
         return _Response()
 
-    monkeypatch.setattr("services.resumes.listing.requests.get", fake_get)
+    monkeypatch.setattr("services.resumes.providers.requests.get", fake_get)
 
     posting_url = "https://careers-142designgroup.icims.com/jobs/11380/structural-engineer/job"
     result = scrape_job_posting(posting_url)
@@ -2428,7 +2431,7 @@ def test_scrape_job_posting_icims_falls_back_when_no_ld_json_present(monkeypatch
 
         return _Response()
 
-    monkeypatch.setattr("services.resumes.listing.requests.get", fake_get)
+    monkeypatch.setattr("services.resumes.providers.requests.get", fake_get)
 
     result = scrape_job_posting("https://careers-142designgroup.icims.com/jobs/11380/structural-engineer/job")
 
@@ -2536,6 +2539,43 @@ def test_compile_latex_to_pdf_reports_page_count(monkeypatch, tmp_path: Path) ->
     assert result.page_count == 2
 
 
+def test_compile_latex_to_pdf_counts_pages_from_the_pdf_when_stdout_has_none(monkeypatch, tmp_path: Path) -> None:
+    """Page fit and condense skip a result with no page count, so a stdout line
+    the pattern misses must not leave it None while the PDF itself is readable."""
+    import io
+
+    from pypdf import PdfWriter
+
+    writer = PdfWriter()
+    for _ in range(2):
+        writer.add_blank_page(width=612, height=792)
+    buffer = io.BytesIO()
+    writer.write(buffer)
+    template_path = tmp_path / "template.tex"
+    template_path.write_text("\\documentclass{article}\n", encoding="utf-8")
+
+    class _ReadyEnvironment:
+        ready = True
+        pdflatex_path = "C:/tex/pdflatex.exe"
+
+    monkeypatch.setattr("services.resumes.resume.check_template_compile_environment", lambda path: _ReadyEnvironment())
+
+    def _runner(command: list[str], cwd: Path) -> subprocess.CompletedProcess[str]:
+        (cwd / Path(command[-1]).with_suffix(".pdf")).write_bytes(buffer.getvalue())
+        return subprocess.CompletedProcess(command, 0, "Transcript written on resume.log.", "")
+
+    result = compile_latex_to_pdf(
+        latex_document="\\documentclass{article}\\begin{document}Hi\\end{document}",
+        job_title="Python Developer",
+        template_path=template_path,
+        log_path=tmp_path / "template.log",
+        command_runner=_runner,
+    )
+
+    assert result.status == "ok"
+    assert result.page_count == 2
+
+
 # ── Iterative LLM compile repair ──────────────────────────────────────────────
 
 
@@ -2558,7 +2598,7 @@ def test_repair_latex_until_compiles_converges_over_two_rounds(monkeypatch) -> N
             return "\\documentclass{article}fixed-once\\end{document}", "gemini"
         return "\\documentclass{article}fixed-twice\\end{document}", "openrouter"
 
-    monkeypatch.setattr("services.resumes.listing.repair_latex_with_llm", fake_repair)
+    monkeypatch.setattr("services.resumes.latex_repair.repair_latex_with_llm", fake_repair)
 
     compile_calls: list[str] = []
 
@@ -2587,7 +2627,7 @@ def test_repair_latex_until_compiles_returns_original_when_all_rounds_fail(monke
     settings = GeminiSettings(api_key="key", model=DEFAULT_GEMINI_MODEL)
 
     monkeypatch.setattr(
-        "services.resumes.listing.repair_latex_with_llm",
+        "services.resumes.latex_repair.repair_latex_with_llm",
         lambda document, error, passed_settings, client_factory=None: (
             "\\documentclass{article}still-broken\\end{document}",
             "gemini",
@@ -2614,7 +2654,7 @@ def test_repair_latex_until_compiles_stops_when_no_provider_produces_fix(monkeyp
 
     settings = GeminiSettings(api_key="key", model=DEFAULT_GEMINI_MODEL)
     monkeypatch.setattr(
-        "services.resumes.listing.repair_latex_with_llm",
+        "services.resumes.latex_repair.repair_latex_with_llm",
         lambda document, error, passed_settings, client_factory=None: (None, None),
     )
 
@@ -2643,7 +2683,7 @@ def test_condense_latex_if_overflowing_adopts_shorter_compiling_version(monkeypa
 
     settings = GeminiSettings(api_key="key", model=DEFAULT_GEMINI_MODEL)
     monkeypatch.setattr(
-        "services.resumes.listing._generate_fixed_latex_with_providers",
+        "services.resumes.latex_repair._generate_fixed_latex_with_providers",
         lambda prompt, original, passed_settings, client_factory=None: (
             "\\documentclass{article}condensed\\end{document}",
             "gemini",
@@ -2668,7 +2708,7 @@ def test_condense_latex_if_overflowing_keeps_original_when_condense_does_not_shr
 
     settings = GeminiSettings(api_key="key", model=DEFAULT_GEMINI_MODEL)
     monkeypatch.setattr(
-        "services.resumes.listing._generate_fixed_latex_with_providers",
+        "services.resumes.latex_repair._generate_fixed_latex_with_providers",
         lambda prompt, original, passed_settings, client_factory=None: (
             "\\documentclass{article}condensed\\end{document}",
             "gemini",
@@ -2697,7 +2737,7 @@ def test_condense_latex_if_overflowing_skips_when_within_page_budget(monkeypatch
     def fail_if_called(*args, **kwargs):
         raise AssertionError("LLM should not be invoked when the page budget is met")
 
-    monkeypatch.setattr("services.resumes.listing._generate_fixed_latex_with_providers", fail_if_called)
+    monkeypatch.setattr("services.resumes.latex_repair._generate_fixed_latex_with_providers", fail_if_called)
 
     within_budget = _FakeCompileResult("ok", page_count=1)
     final_doc, final_result, provider = condense_latex_if_overflowing(
@@ -2713,7 +2753,7 @@ def test_condense_latex_if_overflowing_keeps_original_when_condensed_fails_to_co
 
     settings = GeminiSettings(api_key="key", model=DEFAULT_GEMINI_MODEL)
     monkeypatch.setattr(
-        "services.resumes.listing._generate_fixed_latex_with_providers",
+        "services.resumes.latex_repair._generate_fixed_latex_with_providers",
         lambda prompt, original, passed_settings, client_factory=None: (
             "\\documentclass{article}broken-condensed\\end{document}",
             "gemini",
@@ -2818,10 +2858,9 @@ def _make_openai_compat_response(content: str) -> object:
 def test_provider_timeout_bounds_a_trickling_response(monkeypatch) -> None:
     """A per-read timeout never fires while keep-alive bytes trickle in; one
     build waited 47 minutes. The deadline covers the whole exchange."""
-    import services.resumes.listing as listing_module
 
     clock = iter(range(0, 10_000, 5))
-    monkeypatch.setattr(listing_module.time, "monotonic", lambda: next(clock))
+    monkeypatch.setattr(providers.time, "monotonic", lambda: next(clock))
 
     class _Trickle:
         status_code = 200
@@ -2836,9 +2875,9 @@ def test_provider_timeout_bounds_a_trickling_response(monkeypatch) -> None:
             while True:
                 yield b" "
 
-    monkeypatch.setattr(listing_module.requests, "post", lambda *a, **kw: _Trickle())
+    monkeypatch.setattr(providers.requests, "post", lambda *a, **kw: _Trickle())
     with pytest.raises(requests.Timeout):
-        listing_module._generate_with_openai_compatible_provider(
+        providers._generate_with_openai_compatible_provider(
             "https://example.com/v1/chat", "key", "model", "prompt", timeout_seconds=30)
 
 
@@ -2854,11 +2893,10 @@ def test_generate_resume_rewrite_falls_back_to_openrouter_when_no_gemini_key(
         openrouter_api_key="or-test-key",
     )
 
-    import services.resumes.listing as _lm
-    from services.resumes.listing import OPENROUTER_CHAT_COMPLETIONS_URL
+    from services.resumes.providers import OPENROUTER_CHAT_COMPLETIONS_URL
 
     # Suppress env/dotenv so provider selection is deterministic for this test.
-    monkeypatch.setattr(_lm, "_groq_api_key", lambda: None)
+    monkeypatch.setattr(providers, "_groq_api_key", lambda: None)
 
     post_calls: list[str] = []
 
@@ -2868,7 +2906,7 @@ def test_generate_resume_rewrite_falls_back_to_openrouter_when_no_gemini_key(
             json.dumps({"summary": "ok", "targeted_bullets": ["a"], "revised_profile": "b", "rewritten_tex": "\\documentclass{article}\\begin{document}Hi\\end{document}"})
         )
 
-    monkeypatch.setattr(_lm.requests, "post", _mock_post)
+    monkeypatch.setattr(providers.requests, "post", _mock_post)
 
     result = generate_resume_rewrite(
         settings=settings,
@@ -2905,11 +2943,10 @@ def test_generate_resume_rewrite_falls_back_to_groq_when_no_gemini_or_openrouter
         groq_api_key="groq-test-key",
     )
 
-    import services.resumes.listing as _lm
-    from services.resumes.listing import GROQ_CHAT_COMPLETIONS_URL
+    from services.resumes.providers import GROQ_CHAT_COMPLETIONS_URL
 
     # Suppress env/dotenv so the OpenRouter candidate truly has no key.
-    monkeypatch.setattr(_lm, "_openrouter_api_key", lambda: None)
+    monkeypatch.setattr(providers, "_openrouter_api_key", lambda: None)
 
     post_calls: list[str] = []
 
@@ -2919,7 +2956,7 @@ def test_generate_resume_rewrite_falls_back_to_groq_when_no_gemini_or_openrouter
             json.dumps({"summary": "ok", "targeted_bullets": ["a"], "revised_profile": "b", "rewritten_tex": "\\documentclass{article}\\begin{document}Hi\\end{document}"})
         )
 
-    monkeypatch.setattr(_lm.requests, "post", _mock_post)
+    monkeypatch.setattr(providers.requests, "post", _mock_post)
 
     result = generate_resume_rewrite(
         settings=settings,
@@ -3040,9 +3077,8 @@ def test_generate_resume_rewrite_reports_error_when_all_providers_fail(
         groq_api_key="groq-key",
     )
 
-    import services.resumes.listing as _lm
 
-    monkeypatch.setattr(_lm.requests, "post", lambda *a, **kw: (_ for _ in ()).throw(OSError("network down")))
+    monkeypatch.setattr(providers.requests, "post", lambda *a, **kw: (_ for _ in ()).throw(OSError("network down")))
 
     result = generate_resume_rewrite(
         settings=settings,
@@ -3113,16 +3149,15 @@ def test_repair_latex_with_llm_returns_fixed_document_from_gemini(monkeypatch) -
 
 def test_repair_latex_with_llm_falls_back_to_openrouter_when_gemini_unavailable(monkeypatch) -> None:
     from services.resumes.listing import repair_latex_with_llm
-    import services.resumes.listing as _lm
 
     settings = GeminiSettings(api_key=None, model="gemini-2.5-flash", openrouter_api_key="or-key")
-    monkeypatch.setattr(_lm, "_groq_api_key", lambda: None)
+    monkeypatch.setattr(providers, "_groq_api_key", lambda: None)
 
     broken = "\\documentclass{article}\\begin{document}broken\\end{document}"
     fixed = "\\documentclass{article}\\begin{document}fixed\\end{document}"
 
     monkeypatch.setattr(
-        _lm.requests,
+        providers.requests,
         "post",
         lambda *a, **kw: _make_openai_compat_response(f"<latex>{fixed}</latex>"),
     )
@@ -3135,12 +3170,11 @@ def test_repair_latex_with_llm_falls_back_to_openrouter_when_gemini_unavailable(
 
 def test_repair_latex_with_llm_returns_none_when_no_providers_configured(monkeypatch) -> None:
     from services.resumes.listing import repair_latex_with_llm
-    import services.resumes.listing as _lm
 
     # Explicitly neutralize env/.env fallback keys so this exercises the
     # "nothing configured" path regardless of what's in the real .env file.
-    monkeypatch.setattr(_lm, "_openrouter_api_key", lambda: None)
-    monkeypatch.setattr(_lm, "_groq_api_key", lambda: None)
+    monkeypatch.setattr(providers, "_openrouter_api_key", lambda: None)
+    monkeypatch.setattr(providers, "_groq_api_key", lambda: None)
 
     settings = GeminiSettings(api_key=None, model="gemini-2.5-flash")
     broken = "\\documentclass{article}\\begin{document}broken\\end{document}"
@@ -3155,10 +3189,9 @@ def test_repair_latex_with_llm_rejects_response_identical_to_input(monkeypatch) 
     """If the model echoes the broken document back unchanged, that isn't a
     fix — treat it the same as no fix so the caller doesn't loop forever."""
     from services.resumes.listing import repair_latex_with_llm
-    import services.resumes.listing as _lm
 
-    monkeypatch.setattr(_lm, "_openrouter_api_key", lambda: None)
-    monkeypatch.setattr(_lm, "_groq_api_key", lambda: None)
+    monkeypatch.setattr(providers, "_openrouter_api_key", lambda: None)
+    monkeypatch.setattr(providers, "_groq_api_key", lambda: None)
 
     settings = GeminiSettings(api_key="gemini-key", model="gemini-2.5-flash")
     broken = "\\documentclass{article}\\begin{document}broken\\end{document}"
@@ -3186,10 +3219,9 @@ def test_repair_latex_with_llm_rejects_response_identical_to_input(monkeypatch) 
 
 def test_repair_latex_with_llm_rejects_response_without_valid_latex(monkeypatch) -> None:
     from services.resumes.listing import repair_latex_with_llm
-    import services.resumes.listing as _lm
 
-    monkeypatch.setattr(_lm, "_openrouter_api_key", lambda: None)
-    monkeypatch.setattr(_lm, "_groq_api_key", lambda: None)
+    monkeypatch.setattr(providers, "_openrouter_api_key", lambda: None)
+    monkeypatch.setattr(providers, "_groq_api_key", lambda: None)
 
     settings = GeminiSettings(api_key="gemini-key", model="gemini-2.5-flash")
     broken = "\\documentclass{article}\\begin{document}broken\\end{document}"
@@ -3217,16 +3249,15 @@ def test_repair_latex_with_llm_rejects_response_without_valid_latex(monkeypatch)
 
 def test_repair_latex_with_llm_falls_through_on_provider_exception(monkeypatch) -> None:
     from services.resumes.listing import repair_latex_with_llm
-    import services.resumes.listing as _lm
 
     settings = GeminiSettings(api_key="gemini-key", model="gemini-2.5-flash", openrouter_api_key="or-key")
-    monkeypatch.setattr(_lm, "_groq_api_key", lambda: None)
+    monkeypatch.setattr(providers, "_groq_api_key", lambda: None)
 
     broken = "\\documentclass{article}\\begin{document}broken\\end{document}"
     fixed = "\\documentclass{article}\\begin{document}fixed\\end{document}"
 
     monkeypatch.setattr(
-        _lm.requests,
+        providers.requests,
         "post",
         lambda *a, **kw: _make_openai_compat_response(f"<latex>{fixed}</latex>"),
     )
@@ -3309,10 +3340,10 @@ def test_blocked_page_is_read_from_its_json_ld_through_an_impersonated_fetch(mon
         "</script></html>"
     )
     fetched: list[str] = []
-    monkeypatch.setattr("services.resumes.listing.requests.get", lambda *a, **k: _Blocked())
-    monkeypatch.setattr("services.resumes.listing.browser_service.ensure_ready", lambda: False)
+    monkeypatch.setattr("services.resumes.providers.requests.get", lambda *a, **k: _Blocked())
+    monkeypatch.setattr("services.resumes.posting_scrape.browser_service.ensure_ready", lambda: False)
     monkeypatch.setattr(
-        "services.resumes.listing._fetch_page_impersonated",
+        "services.resumes.posting_scrape._fetch_page_impersonated",
         lambda url, timeout: fetched.append(url) or page,
     )
     url = "https://www.ziprecruiter.com/c/Discovery-Silver/Job/Electrical-Engineering-Co-Op/-in-Timmins,ON?jid=abc123"
@@ -3324,9 +3355,9 @@ def test_blocked_page_is_read_from_its_json_ld_through_an_impersonated_fetch(mon
     assert "single-line diagrams" in result.description
 
     # A page with no JobPosting block is not trusted: the ladder carries on.
-    monkeypatch.setattr("services.resumes.listing._fetch_page_impersonated", lambda url, timeout: "<html>Just a moment...</html>")
-    monkeypatch.setattr("services.resumes.listing.scrape_jobs_from_board_url", lambda url, max_items=5: [])
-    monkeypatch.setattr("services.resumes.listing.scrape_job_descriptions_from_all_sites", lambda **kwargs: [])
+    monkeypatch.setattr("services.resumes.posting_scrape._fetch_page_impersonated", lambda url, timeout: "<html>Just a moment...</html>")
+    monkeypatch.setattr("services.resumes.posting_scrape.scrape_jobs_from_board_url", lambda url, max_items=5: [])
+    monkeypatch.setattr("services.resumes.posting_scrape.scrape_job_descriptions_from_all_sites", lambda **kwargs: [])
     with pytest.raises(requests.HTTPError):
         scrape_job_posting(url)
 
@@ -3364,9 +3395,9 @@ def test_a_posting_redirected_to_its_board_index_is_unavailable(monkeypatch) -> 
         def raise_for_status(self):
             return None
 
-    monkeypatch.setattr("services.resumes.listing.requests.get", lambda url, headers=None, timeout=None: _Response())
-    monkeypatch.setattr(listing, "_record_scrape_outcome", lambda *a, **k: None)
-    monkeypatch.setattr(listing, "_fallback_scrape_job_posting_with_job_service",
+    monkeypatch.setattr("services.resumes.providers.requests.get", lambda url, headers=None, timeout=None: _Response())
+    monkeypatch.setattr(posting_scrape, "_record_scrape_outcome", lambda *a, **k: None)
+    monkeypatch.setattr(posting_scrape, "_fallback_scrape_job_posting_with_job_service",
                         lambda _url: pytest.fail("an expired posting must not fall back to keyword search"))
 
     with pytest.raises(listing.PostingUnavailableError):
@@ -3378,7 +3409,6 @@ def test_a_posting_redirected_to_its_board_index_is_unavailable(monkeypatch) -> 
 def test_a_fast_transient_provider_failure_gets_one_more_pass(monkeypatch) -> None:
     """ "503 high demand" / upstream-overloaded failures succeeded when repeated;
     a rate limit is never retried (it goes to cooldown instead)."""
-    from services.resumes import listing
     from services.resumes.configkey import GeminiSettings
 
     calls: list[str] = []
@@ -3391,14 +3421,14 @@ def test_a_fast_transient_provider_failure_gets_one_more_pass(monkeypatch) -> No
             raise requests.HTTPError("429 Error for url: https://api.groq.com")
         return '{"ok": true}'
 
-    monkeypatch.setattr(listing, "_generate_with_openai_compatible_provider", fake_generate)
-    monkeypatch.setattr(listing.time, "sleep", lambda _s: None)
-    monkeypatch.setattr(listing, "_PROVIDER_COOLDOWN_UNTIL", {})
-    candidates = [listing.ResumeProviderCandidate(name="groq", api_key="limited", model="m"),
-                  listing.ResumeProviderCandidate(name="openrouter", api_key="flaky", model="m")]
+    monkeypatch.setattr(providers, "_generate_with_openai_compatible_provider", fake_generate)
+    monkeypatch.setattr(providers.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(providers, "_PROVIDER_COOLDOWN_UNTIL", {})
+    candidates = [providers.ResumeProviderCandidate(name="groq", api_key="limited", model="m"),
+                  providers.ResumeProviderCandidate(name="openrouter", api_key="flaky", model="m")]
     errors: list[str] = []
 
-    replies = list(listing._iter_provider_responses(GeminiSettings(api_key=None, model="gemini-2.5-pro"), "prompt", candidates=candidates, errors=errors))
+    replies = list(providers._iter_provider_responses(GeminiSettings(api_key=None, model="gemini-2.5-pro"), "prompt", candidates=candidates, errors=errors))
 
     assert replies == [("openrouter", '{"ok": true}')]
     assert calls == ["limited", "flaky", "flaky"]

@@ -22,7 +22,7 @@ discordbot/
 │   │   │   └── resumes/               # LaTeX compilation, page fitting & ATS PDF audit
 │   │   └── state/store.py             # RuntimeStore (.bot_state.json)
 │   ├── scripts/
-│   │   ├── mcp_server.py              # 45-tool Python MCP server
+│   │   ├── mcp_server.py              # 50-tool Python MCP server
 │   │   └── mcp_server.cjs             # Standalone Node.js JSON-RPC runner & bridge
 │   ├── tests/                         # Pytest suite (~177 files, ~3.5k tests)
 │   │   └── test_mcp_server.py         # MCP server tests (what `npm test` runs)
@@ -67,7 +67,7 @@ Whenever modifying MCP tools, scheduler routines, or bot services, run these ver
 npm test
 # or: pytest tests/test_mcp_server.py
 
-# 2. Run automated selftest across all 45 MCP tools (~30 seconds)
+# 2. Run automated selftest across all 50 MCP tools (~30 seconds)
 npm run selftest
 # or: node scripts/mcp_server.cjs --selftest
 
@@ -78,6 +78,11 @@ node scripts/mcp_server.cjs call get_scheduler_diagnostics
 #    cache ~2 min): no (file, rule) count may rise
 npm run quality
 # or: python scripts/code_quality.py   (--no-types skips mypy)
+
+# 5. Before handing a change back: ratchet + the tests the change touches +
+#    changed lines no test ran, in one command (exit 1 = not ready)
+npm run handoff
+# or: python scripts/code_quality.py handoff   (--no-types skips mypy)
 ```
 
 The rules and the baseline policy are in `docs/CODING_STANDARDS.md`. Never edit or raise
@@ -106,6 +111,6 @@ For anything about bot state, jobs, the archive, ATS companies, channels, schedu
 - **Channels & config**: `list_discord_channels`, `get_channel_config`, `get_channel_messages`, `get_reddit_config`
 - **Resumes & matching**: `list_resume_profiles`, `get_resume_profile`, `match_jobs_for_profile`, `score_job`
 - **Code navigation**: `find_symbol`, `get_function_source`, `grep_codebase`
-- **Code quality**: `check_code_quality` (checks vs `quality_baseline.json`), `code_structure_report` (design, complexity, rules)
+- **Code quality**: `check_code_quality` (checks vs `quality_baseline.json`), `code_structure_report` (design, complexity, rules), `test_coverage` and `mutation_test` (advisory)
 
 Fall back to shell or SQLite only when no tool covers the question. The state-changing tools (`update_job_setting`, `update_reddit_setting`, `clear_seen_*`, `train_semantic_head`, `ingest_head_data`) still ask for confirmation.

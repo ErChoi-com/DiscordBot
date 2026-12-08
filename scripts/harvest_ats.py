@@ -821,6 +821,9 @@ def cdx_request(
                 body = exc.read()
             except Exception:
                 pass
+            finally:
+                # An HTTPError holds its response open until it is closed or collected.
+                exc.close()
             if exc.code == 404:
                 if b"No Captures found" in body:
                     return None
@@ -1107,6 +1110,7 @@ def _http_status(url: str) -> int:
         with urllib.request.urlopen(request, timeout=60) as response:
             return response.status
     except urllib.error.HTTPError as exc:
+        exc.close()  # it holds the response open; only the code is wanted
         return exc.code
 
 
@@ -1247,6 +1251,7 @@ def _retrying_range(
         try:
             return fetch_range(url, start, end)
         except urllib.error.HTTPError as exc:
+            exc.close()  # it holds the response open; only the code is wanted
             if exc.code in (429, 500, 502, 503, 504) and attempt < tries - 1:
                 last = exc
                 sleep(2.0 * (2 ** attempt))
@@ -1672,7 +1677,9 @@ def _wayback_fetch_lines(
             if len(lines) > 1:
                 return lines[:-1], False
         except (urllib.error.URLError, TimeoutError, OSError,
-                http.client.HTTPException):
+                http.client.HTTPException) as exc:
+            if isinstance(exc, urllib.error.HTTPError):
+                exc.close()  # it holds the response open; a retry needs none of it
             if attempt < tries - 1:
                 sleep(4.0 * (attempt + 1))
     return [], False

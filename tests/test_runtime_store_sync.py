@@ -25,7 +25,7 @@ def _bot_and_outsider(tmp_path: Path) -> tuple[RuntimeStore, RuntimeStore]:
     path = tmp_path / ".bot_state.json"
     seed = RuntimeStore(path)
     seed.channel_job_settings[BOT] = {"keywords": "python", "radius_miles": 25, "enabled": True}
-    seed.channel_job_seen[BOT] = {"https://x/1", "https://x/2"}
+    seed.channel_job_seen[BOT] = dict.fromkeys(["https://x/1", "https://x/2"])
     seed.save()
 
     bot = RuntimeStore(path)
@@ -43,7 +43,7 @@ def test_a_bot_save_keeps_a_setting_changed_by_another_writer(tmp_path):
     bot, outsider = _bot_and_outsider(tmp_path)
 
     outsider.update_job_setting(BOT, "radius_miles", 100)
-    bot.channel_job_seen[BOT].add("https://x/3")
+    bot.channel_job_seen[BOT]["https://x/3"] = None
     bot.save()
 
     disk = _on_disk(bot)
@@ -69,7 +69,7 @@ def test_a_seen_list_cleared_elsewhere_stays_cleared_and_the_watchers_set_is_the
 
     outsider.channel_job_seen[BOT].clear()
     outsider.save()
-    watcher_reference.add("https://x/9")
+    watcher_reference["https://x/9"] = None
     bot.save()
 
     assert set(_on_disk(bot)["channel_job_seen"][str(BOT)]) == {"https://x/9"}

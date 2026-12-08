@@ -228,8 +228,6 @@ def run_pipeline_test():
     filtered = job_service.semantic_filter_items(
         items=search_test_items,
         keywords="computer vision pytorch deep learning",
-        location="Remote",
-        role_filters=["mid"],
         threshold=None,
     )
     total_checks += 2

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import itertools
 import math
 import os
 import re
@@ -11,6 +12,7 @@ import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
+from collections.abc import Mapping
 from typing import Any, Awaitable, Callable, Coroutine, Iterator, Sequence, TypeVar, cast
 
 _T = TypeVar("_T")
@@ -18,7 +20,8 @@ _T = TypeVar("_T")
 import discord
 
 from config import AppConfig
-from services import ats_run_log
+from services import apply_endpoint, ats_run_log
+from services import board_descriptions
 from services import capacity
 from services import job_service, reddit_service
 from services import memory_soak
@@ -28,6 +31,7 @@ from services.health import WatcherHealthTracker, compact_age
 from services.priority_scheduler import BACKGROUND, PriorityWorkScheduler
 from services import scheduler_labels
 from state.store import RuntimeStore
+from watchers import feedback_hooks, scrape_stagger
 
 
 def _sync_geonames() -> bool:
@@ -129,12 +133,11 @@ MAINTENANCE_CHILD_GRACE_S = 600.0
 # properly -- past here, truncation is the better trade.
 ATS_PLATFORM_TIMEOUT_FLOOR_S = 300
 
-
 def ats_effective_platform_timeout(
     platform_count: int,
     workers: int,
     platform_timeout: int | float | None = None,
-) -> int:
+) -> float:
     """The per-platform budget that actually lets every wave run on THIS host.
 
     Raising the configured budget to 1800s bought each platform far more of
@@ -151,7 +154,9 @@ def ats_effective_platform_timeout(
     """
     configured = platform_timeout or ATS_PLATFORM_TIMEOUT_S
     waves = max(1, math.ceil(max(platform_count, 1) / max(workers, 1)))
-    affordable = ATS_CYCLE_TIMEOUT_CAP_S / waves
+    # Whole seconds, rounded down: 14400 / 27 is 533.33..., and 27 of those
+    # come to 14400.0000000002, just past the cap they were cut to fit.
+    affordable = ATS_CYCLE_TIMEOUT_CAP_S // waves
     # The floor bounds the SHRINK; it must never raise a budget that was
     # deliberately configured lower, or a caller asking for a short bound
     # (a test, or a host tuned down on purpose) would silently get 300s.
@@ -162,7 +167,7 @@ def ats_cycle_timeout(
     platform_count: int,
     workers: int,
     platform_timeout: int | float | None = None,
-) -> int:
+) -> float:
     """Long enough for every platform to get a turn on THIS host.
 
     A fixed 1800s assumed the roster fits in three waves, which was true at
@@ -235,6 +240,26 @@ def ats_fanout_cap(
     return max(head_size, min(target, fleet_size))
 
 
+def _with_stamp(source: Mapping[str, Any], counts: dict[str, Any]) -> dict[str, Any]:
+    """`counts`, plus the fan-out record's stamp when `source` carries one."""
+    if source.get("stamp") is not None:
+        counts["stamp"] = int(source["stamp"])
+    return counts
+
+
+def _fanout_applied(entry: Mapping[str, Any], key: str, fan: Mapping[str, Any]) -> bool:
+    """True when this fan-out record already moved the cursor stored under `key`.
+
+    Each record (ats_service.record_fanout) must move a cursor once. A cycle
+    that ends without a new record leaves the old one readable, from
+    LAST_FANOUT in this process or from the saved state after a restart, and
+    moving by it again jumps over that many companies. A record with no stamp
+    (state written before stamps existed) is treated as new, as it always was.
+    """
+    stamp = fan.get("stamp")
+    return stamp is not None and entry.get(key) == stamp
+
+
 def fanout_reached(fan: dict[str, int]) -> str:
     """Coverage for a log line, distinguishing "reached nothing" from
     "never got as far as fanning out".
@@ -288,6 +313,21 @@ def _iter_task_labels(entries: Any) -> Iterator[str]:
             label = item
         if label:
             yield str(label)
+
+
+def _describe_then_judge(channel_id: int, items: list[dict[str, Any]], settings: dict[str, Any]) -> list[dict[str, Any]]:
+    """The semantic gate, after board postings that came without a description
+    get the posting's own text (board_descriptions): judged on their title
+    alone, a hardware internship scored like a marketing one. Blocking --
+    network and one model call -- so it runs on a worker thread."""
+    report = board_descriptions.fill_board_descriptions(items)
+    if report.wanted:
+        print(f"[watcher] channel {channel_id} board descriptions: {report.summary()}")
+    board_descriptions.attach_content(items)  # the gate judges duty/requirement pieces, every source
+    kept = job_service.channel_semantic_filter(items, settings)
+    for item in items:
+        item.pop(job_service.SEMANTIC_CONTENT_KEY, None)  # the gate's input only: never archived or sent
+    return kept
 
 
 def _is_ats_label(label: str) -> bool:
@@ -406,13 +446,17 @@ class WatcherManager:
         self.channel_active_process: dict[int, str] = {}
         self.channel_recent_messages: dict[tuple[int, str], str] = {}
         self.channel_listing_files: dict[tuple[int, str], Path] = {}
-        self.channel_send_locks: dict[tuple[int, str], asyncio.Lock] = {}
-        self.cheatsheet_ensurer: Callable[[int, str], Awaitable[None]] | None = None
+        self.channel_send_locks: dict[tuple[int, str], asyncio.Lock] = {}  # quality: allow QD004 (bounded: one per channel)
+        self.cheatsheet_ensurer: Callable[[int, str], Coroutine[Any, Any, None]] | None = None
         self._ats_scrape_task: asyncio.Task[Any] | None = None
         self._watchdog_task: asyncio.Task[Any] | None = None
         # The loop keeps only weak references to tasks, so a fire-and-forget
         # task with no other owner can be collected before it finishes.
         self._detached_tasks: set[asyncio.Task[Any]] = set()
+        self.feedback = feedback_hooks.FeedbackRecorder(client, self.spawn_detached)
+        # Job watcher scrapes take turns, a load-sized gap apart (see
+        # watchers/scrape_stagger.py). Only touched on the event loop.
+        self.scrape_stagger = scrape_stagger.ScrapeStagger()
 
         self._active_send_cycles: int = 0
         self._send_idle_event: asyncio.Event = asyncio.Event()
@@ -481,7 +525,7 @@ class WatcherManager:
         except BaseException:
             return False
 
-    def set_cheatsheet_ensurer(self, ensurer: Callable[[int, str], Awaitable[None]] | None) -> None:
+    def set_cheatsheet_ensurer(self, ensurer: Callable[[int, str], Coroutine[Any, Any, None]] | None) -> None:
         self.cheatsheet_ensurer = ensurer
 
     def _schedule_cheatsheet_check(self, channel_id: int, sheet_kind: str) -> None:
@@ -665,8 +709,10 @@ class WatcherManager:
         watcher_type: str = "job",
         dedup_key: str | None = None,
         cross_platform_key: str | None = None,
+        on_sent: Callable[[discord.Message], None] | None = None,
     ) -> bool:
         """Send unless already sent; record the dedup rows only after the send.
+        `on_sent` gets the sent message (the job watcher records it for feedback).
 
         dedup_key is held for the watcher's full window (45 days for jobs).
         cross_platform_key, passed only by job channels with Repeats: Blocked,
@@ -689,7 +735,9 @@ class WatcherManager:
                 if cross_key and await self._is_cross_platform_duplicate(channel_id, cross_key):
                     return False
 
-            await sender.send(text)
+            message = await sender.send(text)
+            if on_sent is not None:
+                on_sent(message)
             await self._record_dedup_after_send(channel_id, watcher_type, key)
             if cross_key:
                 await self._record_dedup_after_send(channel_id, watcher_type, cross_key)
@@ -877,6 +925,16 @@ class WatcherManager:
         if exc is not None:
             print(f"{process_name} stopped for channel {channel_id}: {exc}")
 
+    def spawn_detached(self, coroutine: Coroutine[Any, Any, Any]) -> asyncio.Task[Any]:
+        """A fire-and-forget task, held until it finishes."""
+        task = asyncio.create_task(coroutine)
+        self._detached_tasks.add(task)
+        task.add_done_callback(self._detached_tasks.discard)
+        return task
+
+    def job_channel_ids(self) -> list[int]:
+        return list(self.store.channel_job_settings)
+
     def create_channel_task(
         self,
         task_map: dict[int, asyncio.Task[Any]],
@@ -888,6 +946,18 @@ class WatcherManager:
         task_map[channel_id] = task
         task.add_done_callback(lambda completed: self._finalize_channel_task(task_map, channel_id, process_name, completed))
         return task
+
+    def _on_job_posted(self, channel_id: int, item: dict[str, Any]) -> Callable[[discord.Message], None]:
+        """What happens the moment a job lands in Discord: ✅/❌ and the
+        feedback record, and the same posting into the watcher's apply queue
+        when its endpoint is on."""
+        feedback = self.feedback.on_sent(channel_id, item)
+
+        def posted(message: discord.Message) -> None:
+            feedback(message)
+            apply_endpoint.endpoints().on_posted(channel_id, item, getattr(message, "jump_url", ""))
+
+        return posted
 
     async def _archive_sent_jobs(self, channel_id: int, sent_items: list[dict[str, Any]]) -> None:
         try:
@@ -902,12 +972,36 @@ class WatcherManager:
             # The jobs were posted; only the archive copy is lost.
             print(f"[watcher] archive log failed for channel {channel_id}: {exc}")
 
+    def job_scrape_gap(self) -> float:
+        """The current gap between job watcher scrape starts: sized from every
+        enabled watcher's refresh interval and how long recent scrapes took."""
+        refreshes = [
+            float(self.store.get_job_settings(cid).get("refresh_seconds", 300))
+            for cid, settings in self.store.channel_job_settings.items()
+            if settings.get("enabled")
+        ]
+        durations = [
+            event.duration_s
+            for health in self.health.all_job_health().values()
+            for event in health.recent_events
+        ]
+        return scrape_stagger.stagger_gap(refreshes, durations)
+
+    async def _wait_job_scrape_turn(self, channel_id: int) -> None:
+        """Hold this watcher's scrape until its turn: one gap after the last
+        scrape any watcher started, in arrival order."""
+        gap = self.job_scrape_gap()
+        waited = await self.scrape_stagger.wait_turn(gap)
+        if waited > 0:
+            print(f"[watcher] channel {channel_id} scrape waited {waited:.0f}s for its turn (gap {gap:.0f}s)")
+
     async def _run_job_watcher(self, channel_id: int) -> None:
         while self.store.get_job_settings(channel_id)["enabled"]:
             if not await self._channel_exists(channel_id):
                 print(f"Purging job watcher for deleted or inaccessible channel {channel_id}.")
                 self._purge_deleted_job_channel(channel_id)
                 return
+            await self._wait_job_scrape_turn(channel_id)
             settings = self.store.get_job_settings(channel_id)
             allow_repeats = job_service.repeats_allowed(settings)
             _scrape_start = self.health.begin_scrape()
@@ -934,7 +1028,7 @@ class WatcherManager:
                 # postings every refresh until they age out, and every one of
                 # them was re-embedded each time only to be dropped by the
                 # link check below. The model now only ever sees what is new.
-                seen = self.store.channel_job_seen.setdefault(channel_id, set())
+                seen = self.store.channel_job_seen.setdefault(channel_id, {})
                 batch_seen_links = job_service.seen_link_keys(seen)
 
                 def _unseen(item: dict[str, Any]) -> bool:
@@ -949,7 +1043,7 @@ class WatcherManager:
                 # coroutine and stalled the whole bot for tens of seconds per scrape).
                 # One model call for the whole batch; see semantic_filter_items.
                 items = await self._tracked_to_thread(
-                    job_service.channel_semantic_filter, items, settings,
+                    _describe_then_judge, channel_id, items, settings,
                     label=scheduler_labels.semantic_filter_label(channel_id),
                 )
                 filtered_count = len(items)
@@ -975,16 +1069,17 @@ class WatcherManager:
                             check_duplicate=True,
                             dedup_key=dedup_key,
                             cross_platform_key=cross_key,
+                            on_sent=self._on_job_posted(channel_id, item),
                         )
                         if sent:
                             sent_count += 1
-                            seen.add(str(item.get("link") or "").strip())
+                            seen[str(item.get("link") or "").strip()] = None
                             sent_items.append(item)
                     cap = job_service.DEDUP_SEEN_LINKS_CAP
                     if len(seen) > cap:
-                        excess = len(seen) - cap
-                        for _ in range(excess):
-                            seen.pop()
+                        # Oldest first: the links least likely to come back.
+                        for link in list(itertools.islice(seen, len(seen) - cap)):
+                            del seen[link]
                 finally:
                     # Once per cycle, not once per sent job: a save rewrites the
                     # whole state file (over 1 MB) on the event loop. A crash
@@ -994,6 +1089,8 @@ class WatcherManager:
                         self.store.save()
                     self._exit_send_cycle()
 
+                for item in fresh:  # the gate's working state, never archived
+                    item.pop(job_service.SEMANTIC_VECTOR_KEY, None)
                 if sent_items:
                     await self._archive_sent_jobs(channel_id, sent_items)
 
@@ -1186,9 +1283,13 @@ class WatcherManager:
             if fan["submitted"] <= 0 or fan["completed"] >= len(head):
                 # Nothing recorded, or the whole head was reached: stable.
                 return previous
+            if _fanout_applied(entry, "head_stamp", fan):
+                return previous
             cursor = ats_traversal.cursor_after(previous, fan["completed"])
             if cursor is None:
                 return previous
+            if "stamp" in fan:
+                entry["head_stamp"] = fan["stamp"]
             entry["head_digest"] = cursor
             entry["head_updated_at"] = datetime.now(timezone.utc).timestamp()
             ats_traversal.save_state(path, state)
@@ -1221,25 +1322,31 @@ class WatcherManager:
         path = self._ats_rotation_state_path()
         # Read before the lock: the fallback inside _ats_last_fanout reads the
         # same state file under the same (non-reentrant) lock.
-        completed = self._ats_last_fanout(platform)["completed"]
+        fan = self._ats_last_fanout(platform)
         with _ATS_ROTATION_LOCK:
             state = ats_traversal.load_state(path)
             entry = state.get("platforms", {}).get(platform) or {}
             # The rotation the previous cycle was handed, reconstructed so
             # "it reached N" can be turned back into "it stopped here".
             previous = ats_traversal.rotate(tail, entry.get("last_digest"))
-            reached = max(0, completed - head_size)
+            if _fanout_applied(entry, "tail_stamp", fan):
+                # This record already moved the cursor; the cycle since then
+                # ended without a new one. Moving again would skip companies.
+                return previous
+            reached = max(0, fan["completed"] - head_size)
             cursor = ats_traversal.cursor_after(previous, reached)
             if cursor is None:
                 # No cycle has reported yet, or it reached nothing past the
                 # head. Advancing on that would step over companies that were
                 # never asked, which is the failure this exists to prevent.
                 return previous
-            ats_traversal.record_progress(
+            progress = ats_traversal.record_progress(
                 state, platform, cursor,
                 wrapped=reached >= len(previous),
                 now=datetime.now(timezone.utc).timestamp(),
             )
+            if "stamp" in fan:
+                progress["tail_stamp"] = fan["stamp"]
             ats_traversal.save_state(path, state)
             return ats_traversal.rotate(tail, cursor)
 
@@ -1288,10 +1395,10 @@ class WatcherManager:
 
             fan = ats_service.LAST_FANOUT.get(platform) or {}
             if int(fan.get("submitted", 0)) > 0:
-                return {
+                return _with_stamp(fan, {
                     "submitted": int(fan.get("submitted", 0)),
                     "completed": int(fan.get("completed", 0)),
-                }
+                })
         except Exception:
             pass
         try:
@@ -1300,10 +1407,10 @@ class WatcherManager:
             with _ATS_ROTATION_LOCK:
                 state = ats_traversal.load_state(self._ats_rotation_state_path())
             saved = (state.get("platforms", {}).get(platform) or {}).get("fanout") or {}
-            return {
+            return _with_stamp(saved, {
                 "submitted": max(0, int(saved.get("submitted", 0))),
                 "completed": max(0, int(saved.get("completed", 0))),
-            }
+            })
         except Exception:
             return {"submitted": 0, "completed": 0}
 
@@ -1325,11 +1432,11 @@ class WatcherManager:
             with _ATS_ROTATION_LOCK:
                 state = ats_traversal.load_state(path)
                 entry = state.setdefault("platforms", {}).setdefault(platform, {})
-                entry["fanout"] = {
+                entry["fanout"] = _with_stamp(fan, {
                     "submitted": int(fan["submitted"]),
                     "completed": int(fan.get("completed", 0)),
                     "at": datetime.now(timezone.utc).timestamp(),
-                }
+                })
                 ats_traversal.save_state(path, state)
         except Exception as exc:
             print(f"[ats-scrape] {platform}: could not record the fan-out ({exc})")

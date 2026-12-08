@@ -9,11 +9,12 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
-import pytest
-
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from services import quota  # noqa: E402
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from quality import properties as P  # noqa: E402
 from state.store import RuntimeStore  # noqa: E402
 
 
@@ -21,47 +22,10 @@ from state.store import RuntimeStore  # noqa: E402
 # Parsing the argument
 # ---------------------------------------------------------------------------
 
-@pytest.mark.parametrize("raw", ["0", "0.5", "1", "1.0", " 0.25 ", 0.75])
-def test_valid_shares_are_accepted(raw):
-    assert quota.clamp_share(raw) is not None
-
-
-@pytest.mark.parametrize("raw", ["-0.1", "1.1", "50%", "half", "", None, "nan", "inf"])
-def test_anything_outside_zero_to_one_is_rejected(raw):
-    """Rejected rather than clamped: "50%" clamped to 1.0 would silently grant
-    a full allowance the owner never meant to give."""
-    assert quota.clamp_share(raw) is None
-
 
 # ---------------------------------------------------------------------------
 # Resolution order
 # ---------------------------------------------------------------------------
-
-def test_the_owner_is_never_limited():
-    """The owner pays for the bot; a quota that could lock them out of their
-    own server is a footgun with no upside."""
-    policy = quota.QuotaPolicy(default_share=0.0, user_shares={5: 0.0})
-    assert quota.resolve_share(policy, user_id=5, is_owner=True) == quota.FULL_SHARE
-    assert not quota.allowance_for(policy, user_id=5, is_owner=True).blocked
-
-
-def test_a_manual_override_beats_a_role_and_the_default():
-    policy = quota.QuotaPolicy(
-        default_share=0.2, role_shares={10: 0.9}, user_shares={5: 0.4}
-    )
-    assert quota.resolve_share(policy, user_id=5, role_ids=(10,)) == 0.4
-
-
-def test_the_most_generous_role_wins():
-    """Roles are additive everywhere else in Discord, so a member handed a more
-    privileged role expects it to help rather than to be averaged away."""
-    policy = quota.QuotaPolicy(default_share=0.1, role_shares={10: 0.3, 11: 0.8})
-    assert quota.resolve_share(policy, user_id=5, role_ids=(10, 11)) == 0.8
-
-
-def test_an_unmatched_member_gets_the_default():
-    policy = quota.QuotaPolicy(default_share=0.6, role_shares={10: 0.9})
-    assert quota.resolve_share(policy, user_id=5, role_ids=(99,)) == 0.6
 
 
 def test_the_default_default_changes_nothing():
@@ -73,25 +37,6 @@ def test_the_default_default_changes_nothing():
 # ---------------------------------------------------------------------------
 # What a share actually does
 # ---------------------------------------------------------------------------
-
-def test_a_share_scales_the_expensive_knobs():
-    half = quota.Allowance(0.5)
-    assert half.scale(60) == 30
-    assert half.scale(28) == 14
-
-
-def test_scaling_never_reaches_zero():
-    """A shortlist scaled to nothing would return an empty ranking, which reads
-    as a bug. A blocked member is refused up front instead -- a different and
-    clearly explained outcome."""
-    tiny = quota.Allowance(0.06)
-    assert tiny.scale(60, minimum=5) == 5
-    assert tiny.scale(28, minimum=2) == 2
-    assert not tiny.blocked
-
-
-def test_a_full_share_returns_the_value_untouched():
-    assert quota.Allowance(1.0).scale(60) == 60
 
 
 def test_optional_passes_drop_in_order_of_cost():
@@ -163,10 +108,6 @@ def test_a_corrupt_entry_costs_that_entry_not_the_bot():
     assert policy.role_shares == {10: 0.8}               # bad id and 7.0 dropped
     assert policy.user_shares == {}
 
-
-def test_from_dict_tolerates_junk():
-    assert quota.QuotaPolicy.from_dict(None).default_share == quota.DEFAULT_SHARE
-    assert quota.QuotaPolicy.from_dict("nonsense").role_shares == {}
 
 
 # ---------------------------------------------------------------------------
@@ -258,3 +199,99 @@ def test_a_router_without_a_store_still_runs_its_commands():
     allowance = CommandRouter._member_allowance(router, message)
     assert allowance.full
     assert not allowance.blocked
+
+
+# ── templates ────────────────────────────────────────────────────────────────
+
+def _share_texts(rng):
+    """A share as a chat command might carry it -- a number in or out of range,
+    spaced, as text or a float -- paired with what it should read as; or junk."""
+    if rng.random() < 0.2:
+        return rng.choice(["50%", "half", "", None, "nan", "inf", "-inf", "1e", "0..5", "0,5", []]), None
+    x = rng.choice([rng.random(), rng.uniform(-6, 6), 0.0, 1.0, -0.0, 1.0000001, -1e-9])
+    raw = rng.choice([x, repr(x), f"  {x!r}	", f"{x:.3f}"])
+    number = raw if isinstance(raw, float) else float(raw)
+    return raw, number if 0.0 <= number <= 1.0 else None
+
+
+def test_a_share_is_its_number_when_zero_to_one_and_refused_otherwise():
+    """Refused rather than clamped: "50%" clamped to 1.0 would silently grant
+    a full allowance the owner never meant to give."""
+    P.matches_reference(lambda case: quota.clamp_share(case[0]), lambda case: case[1], _share_texts)
+
+
+def _policies(rng):
+    ids = list(range(1, 8))
+    share = lambda: round(rng.random(), 2)  # noqa: E731
+    policy = quota.QuotaPolicy(
+        default_share=share(),
+        role_shares={r: share() for r in rng.sample(ids, rng.randint(0, 4))},
+        user_shares={u: share() for u in rng.sample(ids, rng.randint(0, 3))},
+    )
+    member = (rng.choice(ids + [None]), tuple(rng.sample(ids, rng.randint(0, 4))), rng.random() < 0.15)
+    return policy, member
+
+
+def _share_by_the_rules(case):
+    """The module docstring's resolution order, read as a list of rules."""
+    policy, (user, roles, owner) = case
+    rules = [
+        (owner, lambda: quota.FULL_SHARE),                              # the owner pays for the bot
+        (user in policy.user_shares, lambda: policy.user_shares[user]),  # a manual share
+        (any(r in policy.role_shares for r in roles),                  # roles add up, so the best wins
+         lambda: max(policy.role_shares[r] for r in roles if r in policy.role_shares)),
+        (True, lambda: policy.default_share),
+    ]
+    return next(get() for applies, get in rules if applies)
+
+
+def test_every_member_gets_the_share_the_resolution_order_gives():
+    P.matches_reference(lambda case: quota.resolve_share(case[0], *case[1]), _share_by_the_rules, _policies)
+
+
+def _scalings(rng):
+    return round(rng.random(), 3), rng.randint(0, 200), rng.randint(1, 10)
+
+
+def test_a_scaled_knob_is_its_share_of_the_value_but_never_below_the_floor():
+    def expected(case):
+        share, value, minimum = case
+        return value if share >= 1.0 else max(minimum, round(value * share))
+
+    P.matches_reference(lambda c: quota.Allowance(c[0]).scale(c[1], c[2]), expected, _scalings)
+
+
+def test_more_share_never_buys_less():
+    def pairs(rng):
+        a, b = sorted((rng.random(), rng.random()))
+        return a, b
+
+    value = 137
+    P.monotonic(lambda s: quota.Allowance(s).scale(value, 3), pairs)
+    for name in quota.FEATURE_THRESHOLDS:
+        P.monotonic(lambda s, name=name: quota.Allowance(s).permits(name), pairs)
+
+
+def test_a_policy_survives_its_own_json():
+    P.round_trip(quota.QuotaPolicy.to_dict, quota.QuotaPolicy.from_dict, lambda rng: _policies(rng)[0])
+
+
+def test_any_stored_payload_reads_as_a_usable_policy():
+    """Read on every command and at startup: junk costs the entry, never the bot."""
+    junk = [None, "x", 3, 0.5, [], {}, "nan", -1, 2.0, True, "0.3", float("inf")]
+
+    def payloads(rng):
+        if rng.random() < 0.2:
+            return rng.choice(junk)
+        def shares():
+            return {rng.choice(["1", "-2", "id", "", "9" * 30, "0x1"]): rng.choice(junk) for _ in range(rng.randint(0, 4))}
+        return {k: rng.choice(junk + [shares()]) for k in
+                rng.sample(["default_share", "role_shares", "user_shares", "other"], rng.randint(0, 4))}
+
+    def read(payload):
+        policy = quota.QuotaPolicy.from_dict(payload)
+        shares = [policy.default_share, *policy.role_shares.values(), *policy.user_shares.values()]
+        assert all(0.0 <= s <= 1.0 for s in shares), policy
+        assert all(isinstance(k, int) for k in [*policy.role_shares, *policy.user_shares]), policy
+
+    P.never_crashes(read, payloads)

@@ -113,12 +113,17 @@ def compress(src: Path, dest_stem: Path) -> Path:
         from compression import zstd
     except ImportError:
         dest = dest_stem.with_name(dest_stem.name + ".gz")
-        opener = lambda: gzip.open(dest, "wb", compresslevel=6)  # noqa: E731
+        opener = lambda: gzip.open(dest, "wb", compresslevel=6)  # noqa: E731, SIM115 -- opened by the with below
     else:
         dest = dest_stem.with_name(dest_stem.name + ".zst")
         opener = lambda: zstd.open(dest, "wb", level=10)  # noqa: E731
     with open(src, "rb") as fin, opener() as fout:
         shutil.copyfileobj(fin, fout, 1 << 20)
+    if dest.suffix == ".zst" and dest.stat().st_size == 0:
+        # Streaming zstd writes no frame at all for empty input, and no decoder
+        # accepts a zero-byte file; the one-shot form writes an empty frame.
+        from compression import zstd
+        dest.write_bytes(zstd.compress(b""))
     return dest
 
 

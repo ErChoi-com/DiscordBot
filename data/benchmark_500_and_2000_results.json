@@ -1,0 +1,367 @@
+{
+  "sample_500": {
+    "#compeng-ee-intern": {
+      "sample_size": 500,
+      "gate1_dropped": 370,
+      "role_dropped": 128,
+      "excl_dropped": 0,
+      "survivors": 2,
+      "sem_dropped": 1,
+      "final_posted": 1,
+      "posted_jobs": [
+        {
+          "title": "Software Engineer - Intern",
+          "company": "lockheedmartin",
+          "location": "Fort Worth, TX",
+          "score": 0.7079
+        }
+      ]
+    },
+    "#biomed-intern": {
+      "sample_size": 500,
+      "gate1_dropped": 500,
+      "role_dropped": 0,
+      "excl_dropped": 0,
+      "survivors": 0,
+      "sem_dropped": 0,
+      "final_posted": 0,
+      "posted_jobs": []
+    },
+    "#mech-aero-intern": {
+      "sample_size": 500,
+      "gate1_dropped": 495,
+      "role_dropped": 5,
+      "excl_dropped": 0,
+      "survivors": 0,
+      "sem_dropped": 0,
+      "final_posted": 0,
+      "posted_jobs": []
+    },
+    "#civil-intern": {
+      "sample_size": 500,
+      "gate1_dropped": 497,
+      "role_dropped": 2,
+      "excl_dropped": 0,
+      "survivors": 1,
+      "sem_dropped": 0,
+      "final_posted": 1,
+      "posted_jobs": [
+        {
+          "title": "Intern-Upstream-Civil Engineer-AZ",
+          "company": "bpinternational",
+          "location": "Azerbaijan - Baku",
+          "score": 0.747
+        }
+      ]
+    },
+    "#qa-engineer": {
+      "sample_size": 500,
+      "gate1_dropped": 493,
+      "role_dropped": 0,
+      "excl_dropped": 0,
+      "survivors": 7,
+      "sem_dropped": 2,
+      "final_posted": 5,
+      "posted_jobs": [
+        {
+          "title": "QA Analyst",
+          "company": "maharahjobs",
+          "location": "Riyadh, Riyadh Province, Saudi Arabia",
+          "score": 0.6664
+        },
+        {
+          "title": "Senior QA Automation Engineer",
+          "company": "Planet Depos LLC",
+          "location": "Remote Worker - N/A",
+          "score": 0.6938
+        },
+        {
+          "title": "Factory QA Inspector",
+          "company": "parsons",
+          "location": "",
+          "score": 0.6684
+        },
+        {
+          "title": "QA/QC Inspection Engineer",
+          "company": "ecolab",
+          "location": "USA - Texas - Dallas",
+          "score": 0.7149
+        },
+        {
+          "title": "Senior QA Specialist",
+          "company": "ptc",
+          "location": "Pune, India",
+          "score": 0.7454
+        }
+      ]
+    }
+  },
+  "sample_2000": {
+    "#compeng-ee-intern": {
+      "sample_size": 1970,
+      "gate1_dropped": 1523,
+      "role_dropped": 437,
+      "excl_dropped": 0,
+      "survivors": 10,
+      "sem_dropped": 1,
+      "final_posted": 9,
+      "posted_jobs": [
+        {
+          "title": "Software Engineer - Intern",
+          "company": "lockheedmartin",
+          "location": "Fort Worth, TX",
+          "score": 0.7079
+        },
+        {
+          "title": "Urology R&D Software Engineering Co-op",
+          "company": "bostonscientific",
+          "location": "Maple Grove US-MN, United States |  N/A; Marlborough, MA, USA",
+          "score": 0.637
+        },
+        {
+          "title": "Software Developer Intern (Summer 2027)",
+          "company": "llbean",
+          "location": "Freeport, ME",
+          "score": 0.6538
+        },
+        {
+          "title": "Software Development Intern",
+          "company": "IDA1000",
+          "location": "Chubbuck, ID, USA",
+          "score": 0.701
+        },
+        {
+          "title": "Software Developer Co-op/Intern",
+          "company": "b156e713-5801-4c36-bb62-a62f3bc9844f",
+          "location": "Cincinnati, OH, US",
+          "score": 0.6796
+        },
+        {
+          "title": "Software Design Engineer Intern",
+          "company": "datarobot",
+          "location": "4 Locations",
+          "score": 0.6579
+        },
+        {
+          "title": "Software Engineer Intern - Summer 2027",
+          "company": "lockheedmartin",
+          "location": "Colorado Springs, CO",
+          "score": 0.7415
+        },
+        {
+          "title": "Software Development Intern (Ontario, Canada)",
+          "company": "GAOTek Inc.",
+          "location": "Ontario, Canada",
+          "score": 0.7638
+        },
+        {
+          "title": "Software Development Intern",
+          "company": "IDA1000",
+          "location": "Meridian, ID, USA",
+          "score": 0.6948
+        }
+      ]
+    },
+    "#biomed-intern": {
+      "sample_size": 1970,
+      "gate1_dropped": 1968,
+      "role_dropped": 2,
+      "excl_dropped": 0,
+      "survivors": 0,
+      "sem_dropped": 0,
+      "final_posted": 0,
+      "posted_jobs": []
+    },
+    "#mech-aero-intern": {
+      "sample_size": 1970,
+      "gate1_dropped": 1951,
+      "role_dropped": 18,
+      "excl_dropped": 0,
+      "survivors": 1,
+      "sem_dropped": 0,
+      "final_posted": 1,
+      "posted_jobs": [
+        {
+          "title": "Mechanical Engineering Intern, Baggage Handling Systems",
+          "company": "gi",
+          "location": "US | TX | Irving - 5601 Executive Drive",
+          "score": 0.7184
+        }
+      ]
+    },
+    "#civil-intern": {
+      "sample_size": 1970,
+      "gate1_dropped": 1954,
+      "role_dropped": 14,
+      "excl_dropped": 0,
+      "survivors": 2,
+      "sem_dropped": 0,
+      "final_posted": 2,
+      "posted_jobs": [
+        {
+          "title": "Intern-Upstream-Civil Engineer-AZ",
+          "company": "bpinternational",
+          "location": "Azerbaijan - Baku",
+          "score": 0.747
+        },
+        {
+          "title": "Summer/Student Civil Engineer Intern",
+          "company": "Crafton Tull & Associates Inc",
+          "location": "Oklahoma City, Oklahoma, United States",
+          "score": 0.7605
+        }
+      ]
+    },
+    "#qa-engineer": {
+      "sample_size": 1970,
+      "gate1_dropped": 1936,
+      "role_dropped": 0,
+      "excl_dropped": 1,
+      "survivors": 33,
+      "sem_dropped": 10,
+      "final_posted": 23,
+      "posted_jobs": [
+        {
+          "title": "QA Analyst",
+          "company": "maharahjobs",
+          "location": "Riyadh, Riyadh Province, Saudi Arabia",
+          "score": 0.6664
+        },
+        {
+          "title": "Senior QA Automation Engineer",
+          "company": "Planet Depos LLC",
+          "location": "Remote Worker - N/A",
+          "score": 0.6938
+        },
+        {
+          "title": "Factory QA Inspector",
+          "company": "parsons",
+          "location": "",
+          "score": 0.6684
+        },
+        {
+          "title": "QA/QC Inspection Engineer",
+          "company": "ecolab",
+          "location": "USA - Texas - Dallas",
+          "score": 0.7149
+        },
+        {
+          "title": "Senior QA Specialist",
+          "company": "ptc",
+          "location": "Pune, India",
+          "score": 0.7454
+        },
+        {
+          "title": "QA Technician, 2nd Shift",
+          "company": "califiafarms",
+          "location": "Bakersfield, CA, US",
+          "score": 0.6619
+        },
+        {
+          "title": "Electrical QA/QC",
+          "company": "careers-primecontrols",
+          "location": "Mesa, AZ, US",
+          "score": 0.6576
+        },
+        {
+          "title": "2nd Shift QA",
+          "company": "meijer",
+          "location": "Lansing, MI 48917 - Distribution Complex Dry Goods",
+          "score": 0.6365
+        },
+        {
+          "title": "Senior QA Engineer \u2013 Outdoor Test Lead",
+          "company": "parallelwireless",
+          "location": "Kinneret",
+          "score": 0.6612
+        },
+        {
+          "title": "QA Specialist III",
+          "company": "gilead",
+          "location": "United States - California - El Segundo",
+          "score": 0.6516
+        },
+        {
+          "title": "Factory QA Inspector",
+          "company": "parsons",
+          "location": "",
+          "score": 0.6684
+        },
+        {
+          "title": "Inspector; QA Manufacturing - 3rd Shift (11:00PM - 7:30AM)",
+          "company": "Contract Pharmacal Corp",
+          "location": "Contract Pharmacal Corp. (3)",
+          "score": 0.6442
+        },
+        {
+          "title": "QA Operator - 2nd Shift",
+          "company": "waynefarms",
+          "location": "Mississippi - McComb Plant",
+          "score": 0.6497
+        },
+        {
+          "title": "QA Product Manager (Sterile Products)",
+          "company": "shionogi",
+          "location": "Florham Park, NJ, US",
+          "score": 0.6397
+        },
+        {
+          "title": "Inspector; QA Manufacturing - 1st Shift (7:30AM - 4:00PM)",
+          "company": "Contract Pharmacal Corp",
+          "location": "Contract Pharmacal Corp. (3)",
+          "score": 0.6438
+        },
+        {
+          "title": "QA Engineering Manager",
+          "company": "guard",
+          "location": "Parsippany, NJ, US",
+          "score": 0.7172
+        },
+        {
+          "title": "QA Automation Specialist",
+          "company": "tmx",
+          "location": "Toronto - 100 Adelaide St W",
+          "score": 0.7933
+        },
+        {
+          "title": "QA/QC Supervisor",
+          "company": "e2optics",
+          "location": "Cedar Rapids, IA, US",
+          "score": 0.6951
+        },
+        {
+          "title": "Senior QA / QC Engineer \u2014 Wroclaw",
+          "company": "ehr",
+          "location": "",
+          "score": 0.7223
+        },
+        {
+          "title": "QA Technician, 3rd Shift",
+          "company": "califiafarms",
+          "location": "Bakersfield, CA, US",
+          "score": 0.6693
+        },
+        {
+          "title": "Senior Software and Firmware QA Engineer",
+          "company": "mksinst",
+          "location": "India Bangalore Whitefield",
+          "score": 0.719
+        },
+        {
+          "title": "QA Technician, 1st Shift",
+          "company": "califiafarms",
+          "location": "Bakersfield, CA, US",
+          "score": 0.6671
+        },
+        {
+          "title": "QA Specialist III",
+          "company": "gilead",
+          "location": "United States - California - El Segundo",
+          "score": 0.6516
+        }
+      ]
+    }
+  },
+  "timestamp": 1794196153.7171268,
+  "elapsed_seconds": 56.61
+}

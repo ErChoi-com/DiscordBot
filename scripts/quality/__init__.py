@@ -12,6 +12,8 @@ The package is split by job:
     runner      the family registry and collect()
     ratchet     the baseline: tally, compare, update
     reports     design and complexity summaries
+    properties  property templates for tests (idempotent, round_trip, bounded, ...);
+                not a check, stdlib only, nothing else here imports it
     api         read-only, plain-data check() and report() for the MCP server
     cli         python scripts/code_quality.py
 

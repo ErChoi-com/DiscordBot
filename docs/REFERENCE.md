@@ -53,8 +53,16 @@ and multi-provider LLM fallback. This README documents all of it.
 freshness window, role filters, exclusion terms, and which sites to hit. A
 background loop scrapes on an interval, filters results (keyword and optionally
 semantic), dedupes against a rolling history, and posts each surviving listing
-as a message. Sources are JobSpy (Indeed, LinkedIn, Glassdoor, ZipRecruiter,
-Google, Bayt, Naukri, and whatever else the installed version supports) plus
+as a message. When the location names a city, the radius is both sent to the
+boards and applied by the bot's own location filter (and `.bestjobs`): a city
+within that many miles, centre to centre and in the same country, matches. A
+province, state or country search is not widened. Some neighbourhoods `geo.db`
+may lack (North York, Scarborough, Woodbridge and a few more,
+`places._MISSING_SECTIONS`) count as part of Toronto or Vaughan when the
+location also says Ontario, with the radius measured from that city's centre.
+Sources are JobSpy (Indeed,
+LinkedIn, Glassdoor, ZipRecruiter, Google, Bayt, Naukri, and whatever else the
+installed version supports) plus
 first-party scrapers for Glassdoor and ZipRecruiter and direct ATS scrapers for
 twenty-seven job-board platforms: Greenhouse, Lever, Ashby, Workday, iCIMS,
 Workable, Breezy, SmartRecruiters, Recruitee, TeamTailor, Rippling, JazzHR,
@@ -211,6 +219,10 @@ Python:
   failures. The usual cause is a Task Scheduler entry with "Run with highest
   privileges."
 - **Start lock.** A `.start.lock` directory prevents two launchers from racing.
+  It covers only the startup checks, syncs and launch: scheduler mode releases it
+  just before the bot starts, and a lock older than 10 minutes is removed as
+  abandoned (a reboot or hard kill mid-startup). Seeing no lock while the bot
+  runs is normal; a manual `run.bat` then reaches the single-instance check.
 - **Single-instance check.** It scans WMI for an existing `src\app.py` process
   and skips the start; if the running instance is more than 24 h old it does a
   graceful stop, waits 5 s, then force-kills survivors and restarts.
@@ -462,7 +474,7 @@ listed.
 
 **LLM providers.** Resume generation walks the fallback chain in
 `LLM_PROVIDER_SWITCH_ORDER` ([resume.py:30](../src/services/resumes/resume.py:30)):
-`gemini → nvidia → openrouter → deepseek-web → groq`. It skips providers with no
+`deepseek → gemini → nvidia → openrouter → groq`. It skips providers with no
 key and cools a provider down after it rate-limits. `gemini` is a family rather
 than one model: it expands to `GEMINI_MODEL_FAMILY`, configured model first, and
 each model has its own cooldown. A quota 429 on one Gemini model therefore falls
@@ -481,7 +493,8 @@ provider.
 | `GROQ_MODEL`, `GROQ_RESUME_MODEL` | Model overrides. |
 | `NVIDIA_API_KEY` | NVIDIA NIM key. |
 | `NVIDIA_RESUME_MODEL` | Model override. |
-| `DEEPSEEK_WEB_TOKEN` | Session token for the DeepSeek web chat client ([deepseek_web.py](../src/services/resumes/deepseek_web.py)). This is an unofficial interface, not a published API. |
+| `DEEPSEEK_API_KEY` | Paid api.deepseek.com key. DeepSeek heads the chain, so every resume call is billed while the key has balance. |
+| `DEEPSEEK_RESUME_MODEL` | Model override. Default `deepseek-v4-pro` (about $0.05 a build); `deepseek-flash` is ~6x cheaper but invented twice as many claims in trials. |
 | `RESUME_PROVIDER_ORDER` | Comma-separated override of the provider chain. |
 
 Per-provider ceilings are compiled into `PROVIDER_CAPABILITIES` in
@@ -492,7 +505,7 @@ Per-provider ceilings are compiled into `PROVIDER_CAPABILITIES` in
 | Gemini | 800 k | 60 s |
 | NVIDIA | 120 k | 240 s |
 | OpenRouter | 120 k | 45 s |
-| DeepSeek web | 120 k | 180 s |
+| DeepSeek | 120 k | 180 s |
 | Groq | 24 k | 30 s |
 Prompts too long for a provider are truncated with an explicit marker rather
 than dropping the provider. Per-model overrides keyed by model-id prefix let you
@@ -1131,8 +1144,7 @@ prevents the model from inventing experience.
    `.resume_cache/resume_explicit_cache.json` and is only rebuilt when content,
    model, or TTL changes. **This is not the same thing as the local resume
    folder** — the folder is the source, the cache is a remote object.
-6. **Structured tailoring** ([`structured.py`](../src/services/resumes/structured.py),
-   ~4000 lines) — the core. `parse_template_catalog` reads `template.tex` into a
+6. **Structured tailoring** ([`structured/`](../src/services/resumes/structured/)) — the core. `parse_template_catalog` reads `template.tex` into a
    `TemplateCatalog` of tagged entries (`% [category]` markers);
    `parse_baseinfo_blocks` and `parse_skill_anchors` read the profile facts;
    `build_structured_prompt` asks the model for a ranking, exclusions,
@@ -1354,7 +1366,7 @@ src/
       merge_data.py         weekly SQLite -> weekly zip -> monthly zip archiving
       scraper.py            standalone multi-platform aggregator
     resumes/
-      structured.py         template catalog, structured prompt, JSON salvage,
+      structured/           template catalog, structured prompt, JSON salvage,
                             validation, domain-fit and grounding audits,
                             deterministic render, fidelity lint
       resume.py             provider order and capabilities, profile management,

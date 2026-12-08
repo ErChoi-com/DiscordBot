@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 from collections import defaultdict
 from pathlib import Path
 
@@ -28,6 +29,8 @@ USAGE = """\
     python scripts/code_quality.py --update        lower the baseline to today's counts
     python scripts/code_quality.py --no-types      skip mypy (about two minutes with no cache, seconds after)
     python scripts/code_quality.py src/services    only these paths
+    python scripts/code_quality.py coverage        changed lines no test runs (runs the tests)
+    python scripts/code_quality.py mutate FILE     mutants the tests miss, on changed lines (runs the tests)
     python scripts/code_quality.py --list-rules    what each rule checks
 
 Exit status: 0 clean, 1 a count rose above its baseline, 2 a checker could not run.
@@ -134,6 +137,19 @@ def _parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None, root: Path | None = None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv and argv[0] in ("coverage", "mutate"):
+        from quality import testcli  # runs tests; kept out of the static check's imports
+
+        return testcli.main(argv, root)
+    if argv and argv[0] in ("mutate-any", "coverage-any"):
+        from quality import agnostic
+
+        return agnostic.main(argv, root)
+    if argv and argv[0] == "handoff":
+        from quality import handoff
+
+        return handoff.main(argv, root)
     parser = _parser()
     args = parser.parse_args(argv)
 

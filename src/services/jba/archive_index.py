@@ -231,7 +231,7 @@ def _upsert(conn: sqlite3.Connection, rows: list[tuple[str, str, str]]) -> None:
 # every sample while the Discord gateway fell 42s behind. Archives change
 # about weekly, so a check made in the last minute is still the answer.
 _CHECK_INTERVAL_S = 60.0
-_last_checked: dict[Path, float] = {}
+_last_checked: dict[Path, float] = {}  # quality: allow QD004 (bounded: one key, the index path)
 
 
 def ensure_index(force: bool = False) -> int:

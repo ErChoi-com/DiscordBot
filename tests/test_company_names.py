@@ -20,7 +20,9 @@ from pathlib import Path
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
+from quality import properties as P  # noqa: E402
 from services import ats_service as A  # noqa: E402
 from services import company_names as N  # noqa: E402
 from services.company_names import (  # noqa: E402
@@ -112,11 +114,62 @@ def test_cleaner_keeps_the_employer_and_nothing_else(raw, expected):
     assert CompanyNameCleaner().clean(raw) == expected
 
 
-def test_cleaner_takes_anything_and_never_raises():
+# Brand words of the shapes tenants use: digits, an ampersand, an apostrophe,
+# a hyphen, non-ASCII. Composed into names no rule above touches.
+_BRAND_WORDS = ["Acme", "Northwind", "Straughan", "Environmental", "1NCE", "K·Coe", "Isom", "D'Addario",
+                "Rolls-Royce", "84", "Lumber", "3M", "Flügel", "Gathr", "Outdoors", "Ferguson", "Moving",
+                "Lake", "Doctors", "XR", "Trading", "GreenLite", "Sazerac", "Énergie", "Bros"]
+
+# The decorations the module docstring and the cases above say come off.
+_DECORATIONS = ["{n} Careers", "Careers at {n}", "Jobs at {n}", "Jobs bei {n}", "{n} - Career Page", "{n} - Careers",
+                "Working at {n}", "{n} | Jobvite", "{n} Jobs", "Careers | {n}", "{n} | Careers", "{n}®",
+                "  {n}  ", "{n} Inc.", "{n}, LLC - Careers", "{n} GmbH & Co. KG", "{n} | Careers | Welcome",
+                "{n} Career Opportunities", "{n} Job Board", "{n} | Careers Center | Welcome", "{n} - Job Openings"]
+
+
+def _plain_name(rng):
+    """A name with nothing a rule cuts: no careers or legal word at either end
+    and not shaped like a payroll code. (A brand that IS that shape -- "CTM360
+    | Careers" -- reads as a code and is lost; no tenant in the store has hit
+    it, so it is left out here rather than pinned.)"""
+    from services.company_names import cleaner as C
+    name = " ".join(rng.choice(_BRAND_WORDS) for _ in range(rng.randint(1, 3)))
+    last = C._bare(name.split()[-1])
+    if (C._ENTITY_CODE.match(name) or last in C._SUFFIX_WORDS | C._LEGAL_WORDS
+            or not any(ch.isalpha() for ch in name)          # "84" alone names nobody
+            or name.lower() in C.DEFAULT_VENDOR_NAMES):
+        return P.SKIP
+    return name
+
+
+def test_any_name_in_any_careers_page_dressing_cleans_back_to_itself():
+    """Checked first against 40,000 dressings of 61,522 real stored names:
+    4 differed, every one a payroll-code-shaped brand."""
     cleaner = CompanyNameCleaner()
-    assert cleaner.clean(None) == ""
-    assert cleaner.clean({"name": "Acme"}) == ""
-    assert cleaner.clean(42) == ""
+    P.for_all(lambda rng: (n := _plain_name(rng), n if n is P.SKIP else rng.choice(_DECORATIONS).format(n=n)),
+              lambda case: case[0] is P.SKIP or cleaner.clean(case[1]) == case[0],
+              seeds=range(1500), template="dressing")
+
+
+def test_cleaner_takes_anything_and_never_raises():
+    """Whatever a careers page or an API field holds, the answer is a name
+    fit to show -- trimmed, within the length cap, no trademark marks -- or
+    nothing."""
+    cleaner = CompanyNameCleaner()
+    hostile = list("aZ9 -|:,&'()®™–—") + ["Careers", "Jobs bei", "Inc.", "GmbH", "&amp;",
+                                         "Workday", "https://", "🚀", "\n"]
+
+    def value(rng):
+        if rng.random() < 0.1:
+            return rng.choice([None, 42, {"name": "Acme"}, ["Acme"], b"Acme", 3.5])
+        return "".join(rng.choice(hostile) for _ in range(rng.randint(0, 20)))
+
+    def holds(raw, name):
+        assert isinstance(name, str)
+        assert name == name.strip() and len(name) <= 80
+        assert not any(mark in name for mark in "®™©")
+        assert isinstance(raw, str) or name == ""
+    P.postcondition(cleaner.clean, value, holds, seeds=range(3000))
 
 
 def test_cleaner_vendor_list_is_its_own():

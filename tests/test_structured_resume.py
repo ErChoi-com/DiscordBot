@@ -15,6 +15,8 @@ import requests
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from services.resumes.configkey import GeminiSettings
+from services.resumes import providers, resume_writer
+from services.resumes import posting_scrape
 from services.resumes.listing import (
     ScrapedJobPosting,
     extract_job_context_from_message,
@@ -44,11 +46,10 @@ from services.resumes.structured import (
 @pytest.fixture(autouse=True)
 def _isolate_structured_state(tmp_path, monkeypatch):
     """Keep selection cache, telemetry, and provider cooldowns test-local."""
-    import services.resumes.listing as listing_module
 
-    monkeypatch.setattr(listing_module, "STRUCTURED_SELECTION_CACHE_DIR", tmp_path / "sel_cache")
-    monkeypatch.setattr(listing_module, "STRUCTURED_TELEMETRY_PATH", tmp_path / "telemetry.jsonl")
-    listing_module._PROVIDER_COOLDOWN_UNTIL.clear()
+    monkeypatch.setattr(resume_writer, "STRUCTURED_SELECTION_CACHE_DIR", tmp_path / "sel_cache")
+    monkeypatch.setattr(resume_writer, "STRUCTURED_TELEMETRY_PATH", tmp_path / "telemetry.jsonl")
+    providers._PROVIDER_COOLDOWN_UNTIL.clear()
 
 
 from resume_profile_fixture import frozen_profile_dir
@@ -1341,10 +1342,9 @@ def test_generate_resume_rewrite_structured_deterministic_fallback(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """When every provider fails, a deterministic resume is still produced."""
-    import services.resumes.listing as listing_module
 
-    monkeypatch.setattr(listing_module, "_openrouter_api_key", lambda: None)
-    monkeypatch.setattr(listing_module, "_groq_api_key", lambda: None)
+    monkeypatch.setattr(providers, "_openrouter_api_key", lambda: None)
+    monkeypatch.setattr(providers, "_groq_api_key", lambda: None)
     profile = _profile_copy(tmp_path)
     job = extract_job_context_from_message(
         "[LinkedIn] Embedded Firmware Developer\nhttps://example.com/job"
@@ -3155,8 +3155,8 @@ def test_aggressive_char_trim_floor_dips_deeper_than_normal() -> None:
     assert aggr_report.visible_bullet_count < normal_report.visible_bullet_count
 
 
-def test_provider_order_gemini_first() -> None:
-    """Provider order always starts with Gemini (including aggressive)."""
+def test_provider_order_deepseek_then_gemini() -> None:
+    """The paid DeepSeek API leads, then the whole Gemini family."""
     from services.resumes.listing import _provider_switch_candidates
 
     settings = GeminiSettings(
@@ -3169,10 +3169,10 @@ def test_provider_order_gemini_first() -> None:
     candidates = _provider_switch_candidates(settings)
     names = [p.name for p in candidates]
 
-    assert names[0] == "gemini"
+    assert names[:2] == ["deepseek", "gemini"]
     # "gemini" expands to the whole model family before the other vendors.
-    assert names[-4:] == ["nvidia", "openrouter", "deepseek-web", "groq"]
-    assert all(n.startswith("gemini") for n in names[:-4])
+    assert names[-3:] == ["nvidia", "openrouter", "groq"]
+    assert all(n.startswith("gemini") for n in names[1:-3])
     assert "gemini-flash" in names
 
 
@@ -3197,26 +3197,25 @@ def test_lowest_priority_first_reverses_the_provider_chain() -> None:
         tried.append(provider_name)
         return ""  # empty response -> advance to the next provider
 
-    import services.resumes.listing as listing_module
 
-    original = listing_module._iter_provider_responses
+    original = providers._iter_provider_responses
 
     def spy(settings_arg, prompt, client_factory=None, *, candidates=None, **kwargs):
         for candidate in (candidates if candidates is not None else _provider_switch_candidates(settings_arg)):
             tried.append(candidate.name)
         return iter(())
 
-    listing_module._iter_provider_responses = spy
+    providers._iter_provider_responses = spy
     try:
         value, provider = generate_validated_with_providers(
             "prompt", settings, lambda text: None, lowest_priority_first=True
         )
     finally:
-        listing_module._iter_provider_responses = original
+        providers._iter_provider_responses = original
 
     assert tried == list(reversed(forward))
     assert tried[0] == "groq"          # the resume chain's last resort
-    assert tried[-1] == "gemini"       # its first choice, now the final fallback
+    assert tried[-1] == "deepseek"     # its first choice, now the final fallback
     assert (value, provider) == (None, None)
 
 
@@ -3708,7 +3707,11 @@ def test_prompt_constrains_invented_figures() -> None:
     prompt = build_structured_prompt("Engineer", "Job description", [], CATALOG)
     assert "SUPPLY A PLAUSIBLE ONE" in prompt
     for bound in ("modest and believable", "right KIND of number",
-                  "answerable in an interview", "Never repeat the same number"):
+                  "answerable in an interview", "Never repeat the same number",
+                  # A figure on every bullet, most of them '...by N%', read as
+                  # generated across the 2026-11-14 trials.
+                  "EVERY entry has\n   exactly one bullet with a figure (not every bullet)",
+                  "at most one percentage per entry"):
         assert bound in prompt, bound
 
 
@@ -3841,7 +3844,7 @@ def test_prompt_includes_listing_language_block() -> None:
     assert CATALOG is not None
     prompt = build_structured_prompt("Platform Engineer", JD_LANG_DESC, [], CATALOG)
     assert "<listing_language>" in prompt
-    assert "LISTING LANGUAGE EVERYWHERE" in prompt
+    assert "LISTING LANGUAGE WHERE IT FITS" in prompt
     block = prompt.split("<listing_language>")[1].split("</listing_language>")[0]
     # Anchors the listing names arrive with display casing; soft JD vocabulary
     # (non-anchor repeated terms) arrives too.
@@ -3857,14 +3860,14 @@ def test_prompt_listing_language_absent_in_aggressive_modes(monkeypatch) -> None
     monkeypatch.setattr(CATALOG.render_config, "aggressive", True)
     prompt = build_structured_prompt("Platform Engineer", JD_LANG_DESC, [], CATALOG)
     assert "<listing_language>" not in prompt
-    assert "LISTING LANGUAGE EVERYWHERE" not in prompt
+    assert "LISTING LANGUAGE WHERE IT FITS" not in prompt
     assert "AGGRESSIVE MODE" in prompt
 
     monkeypatch.setattr(CATALOG.render_config, "aggressive", False)
     monkeypatch.setattr(CATALOG.render_config, "strong_aggressive", True)
     prompt = build_structured_prompt("Platform Engineer", JD_LANG_DESC, [], CATALOG)
     assert "<listing_language>" not in prompt
-    assert "LISTING LANGUAGE EVERYWHERE" not in prompt
+    assert "LISTING LANGUAGE WHERE IT FITS" not in prompt
 
 
 def test_prompt_listing_language_omitted_when_no_terms() -> None:
@@ -3872,7 +3875,7 @@ def test_prompt_listing_language_omitted_when_no_terms() -> None:
     assert CATALOG is not None
     prompt = build_structured_prompt("Job", "help wanted", [], CATALOG)
     assert "<listing_language>" not in prompt
-    assert "LISTING LANGUAGE EVERYWHERE" not in prompt
+    assert "LISTING LANGUAGE WHERE IT FITS" not in prompt
 
 
 def test_rewrite_scope_notes_renumbered_after_new_rules(monkeypatch) -> None:
@@ -3883,7 +3886,7 @@ def test_rewrite_scope_notes_renumbered_after_new_rules(monkeypatch) -> None:
     prompt = build_structured_prompt("Engineer", JD_LANG_DESC, [], CATALOG)
     assert "13. REWRITE BUDGET" in prompt
     assert "11. OWNERSHIP" in prompt
-    assert "12. LISTING LANGUAGE EVERYWHERE" in prompt
+    assert "12. LISTING LANGUAGE WHERE IT FITS" in prompt
 
 
 # ---------------------------------------------------------------------------
@@ -4351,13 +4354,13 @@ def test_profile_cache_skips_reparse_for_unchanged_files(tmp_path, monkeypatch) 
 
     template, baseinfo = _write_profile(tmp_path / "prof")
     calls = {"n": 0}
-    real = structured_module._load_structured_profile_uncached
+    real = structured_module.profile_load._load_structured_profile_uncached
 
     def counting(*args, **kwargs):
         calls["n"] += 1
         return real(*args, **kwargs)
 
-    monkeypatch.setattr(structured_module, "_load_structured_profile_uncached", counting)
+    monkeypatch.setattr(structured_module.profile_load, "_load_structured_profile_uncached", counting)
     first = load_structured_profile(template, baseinfo)
     second = load_structured_profile(template, baseinfo)
     assert first is not None and second is not None
@@ -7502,7 +7505,7 @@ def test_oracle_hcm_postings_use_the_requisition_api(monkeypatch) -> None:
                 "ExternalQualificationsStr": "<ul><li>Strong Python experience</li></ul>",
             }]}
 
-    monkeypatch.setattr(listing_module, "_get_with_retry", lambda url, **_: requested.append(url) or _Response())
+    monkeypatch.setattr(posting_scrape, "_get_with_retry", lambda url, **_: requested.append(url) or _Response())
     posting = listing_module.scrape_job_posting(
         "https://fa-x.fa.ocs.oraclecloud.com/hcmUI/CandidateExperience/en/sites/CX_1/job/39965")
 
@@ -7544,15 +7547,17 @@ def test_optional_llm_passes_are_skipped_once_the_build_is_over_its_time_budget(
     assert summary["domain_fit_audit"] == summary["metric_injection"] == "disabled"
     # The grounding audit is a safety check, not polish: it still runs.
     assert summary["grounding_audit"] != "disabled"
-    assert all("auditing rewritten resume bullets" in str(call["contents"]) for call in models.calls[1:])
+    audits = [str(call["contents"]) for call in models.calls[1:]]
+    assert audits and all("You are the AUDITOR" in c for c in audits)
+    # Only the fabrication check is asked for past the budget.
+    assert not any("<figures_check>" in c or "<filler_check>" in c for c in audits)
 
 
 def test_an_empty_json_skeleton_is_not_used_or_cached(tmp_path: Path, monkeypatch) -> None:
     """Groq, sent a prompt truncated past its entries, answered with the bare
     schema; that must fall through as a failed reply, never be cached."""
-    import services.resumes.listing as listing_module
 
-    monkeypatch.setattr(listing_module, "STRUCTURED_SELECTION_CACHE_DIR", tmp_path / "selections")
+    monkeypatch.setattr(resume_writer, "STRUCTURED_SELECTION_CACHE_DIR", tmp_path / "selections")
     profile = _profile_copy(tmp_path)
     job = extract_job_context_from_message("[LinkedIn] Machine Learning Engineer\nhttps://example.com/job")
     skeleton = json.dumps({"keywords": [], "core_work": {}, "ranking": [], "exclude": [],
@@ -7628,9 +7633,8 @@ def test_a_reply_that_leaves_most_bullet_slots_unwritten_asks_the_next_provider(
     """flash-lite answered two thin teaching listings with one bullet per entry
     (7 of 19 slots) and the page shipped 3 of 16 bullets tailored. A reply that
     far under rule 1 is passed over for the next provider's."""
-    import services.resumes.listing as listing_module
 
-    monkeypatch.setattr(listing_module, "STRUCTURED_SELECTION_CACHE_DIR", tmp_path / "selections")
+    monkeypatch.setattr(resume_writer, "STRUCTURED_SELECTION_CACHE_DIR", tmp_path / "selections")
     profile = _profile_copy(tmp_path)
     short, full = _slot_replies(profile)
     models = _ShortThenFullModels([short, full])
@@ -7648,9 +7652,8 @@ def test_a_reply_that_leaves_most_bullet_slots_unwritten_asks_the_next_provider(
 def test_a_short_reply_still_serves_when_no_provider_writes_more(tmp_path: Path, monkeypatch) -> None:
     """Passing over a short reply must never cost the build its tailoring:
     with nothing better on offer it is used, not the deterministic render."""
-    import services.resumes.listing as listing_module
 
-    monkeypatch.setattr(listing_module, "STRUCTURED_SELECTION_CACHE_DIR", tmp_path / "selections")
+    monkeypatch.setattr(resume_writer, "STRUCTURED_SELECTION_CACHE_DIR", tmp_path / "selections")
     profile = _profile_copy(tmp_path)
     short, _full = _slot_replies(profile)
     models = _ShortThenFullModels([short])
@@ -8026,10 +8029,11 @@ def test_metric_injection_prompt_carries_the_directive() -> None:
     assert "return {} if it rules out added figures" in steered
 
 
-def test_inject_metrics_sends_the_directive_to_the_provider(monkeypatch) -> None:
-    """_inject_metrics runs after the main rewrite; the directive must reach
-    the prompt it actually sends, or 'no made-up numbers' is undone here."""
-    from services.resumes import listing
+def test_figures_check_sends_the_directive_to_the_provider(monkeypatch) -> None:
+    """The auditor's figures check runs after the main rewrite; the directive
+    must reach the prompt it actually sends, or 'no made-up numbers' is undone
+    here."""
+    from services.resumes import resume_auditor
 
     assert CATALOG is not None
     entry = CATALOG.entries[0]
@@ -8041,84 +8045,36 @@ def test_inject_metrics_sends_the_directive_to_the_provider(monkeypatch) -> None
 
     def fake_responses(settings, prompt, client_factory, **kwargs):
         sent.append(prompt)
-        yield "stub", "{}"
+        yield "stub", '{"bullets": [{"id": 0, "figure": null}]}'
 
-    monkeypatch.setattr(listing, "_provider_switch_candidates", lambda settings: [])
-    monkeypatch.setattr(listing, "_iter_provider_responses", fake_responses)
-    status, _ = listing._inject_metrics(
-        None, CATALOG, "Data Intern", selection, None, user_directive="no made-up numbers"
+    monkeypatch.setattr(providers, "_provider_switch_candidates", lambda settings: [])
+    monkeypatch.setattr(providers, "_iter_provider_responses", fake_responses)
+    plan = resume_auditor.AuditPlan(fabrication=False, entry_fit=False, figures=True, filler=False)
+    audit = resume_auditor.run_resume_audit(
+        None, CATALOG, selection, plan, "Data Intern", "", None, user_directive="no made-up numbers"
     )
-    assert status == "ok:stub"
+    assert audit.status == "ok:stub"
     assert len(sent) == 1 and "no made-up numbers" in sent[0]
     assert selection.bullets[entry.entry_id] == before
 
-def test_jd_echo_tail_cuts_only_listing_padding() -> None:
-    """A closing purpose clause in the listing's words, absent from the
-    entry's facts, goes; grounded clauses, figures and outcomes stay."""
-    from services.resumes.structured import _content_words, strip_jd_echo_tail
+def test_the_auditor_picks_the_figure_bullet_and_one_entry_gets_one() -> None:
+    """Every bullet of a figure-less entry is offered; the auditor chooses
+    where a figure reads naturally, and a second figure in that entry is refused."""
+    from services.resumes.structured.metrics import apply_metric_injection, build_metric_injection_items
 
-    jd = _content_words(
-        "We bring live production to broadcasters worldwide. Strong communication "
-        "and organization skills. Support vendor qualification reviews."
-    )
-    grounding = _content_words(
-        "Built a C++ video pipeline on embedded Linux; cut frame latency by 30%."
-    )
-    padded = (
-        "Built a \textbf{C++} video pipeline on embedded Linux, demonstrating "
-        "strong \textbf{communication} and \textbf{organization} skills."
-    )
-    assert strip_jd_echo_tail(padded, jd, grounding) == (
-        "Built a \textbf{C++} video pipeline on embedded Linux."
-    )
-    assert strip_jd_echo_tail(
-        "Wrote vendor test plans for the video pipeline to support vendor qualification reviews.",
-        jd, grounding,
-    ) == "Wrote vendor test plans for the video pipeline."
-    # The entry's own facts: the clause is the work, not padding.
-    grounded = "Profiled the video pipeline on embedded Linux, ensuring frame latency stayed low."
-    assert strip_jd_echo_tail(grounded, jd, grounding) == grounded
-    # A figure makes it a result ("supporting eight student programs").
-    counted = "Built a C++ video pipeline on embedded Linux, supporting eight broadcasters worldwide."
-    assert strip_jd_echo_tail(counted, jd, grounding) == counted
-    # Outcome verbs are never candidates, however listing-flavoured.
-    outcome = "Built a C++ video pipeline on embedded Linux, reducing broadcasters' production load."
-    assert strip_jd_echo_tail(outcome, jd, grounding) == outcome
-    # Nothing worth keeping before the clause: leave it for the model's call.
-    stub = "Built pipelines, demonstrating strong communication and organization skills."
-    assert strip_jd_echo_tail(stub, jd, grounding) == stub
+    entry = next(e for e in CATALOG.entries if len(e.bullets) >= 2)
+    plain = ["Built a scheduler that preempts background scrapes for commands.",
+             "Wrote a cache that keeps recent job pages warm between scrapes."]
+    selection = StructuredSelection(bullets={entry.entry_id: list(plain)}, ranking=[entry.entry_id])
+    one, _ = build_metric_injection_items(CATALOG, selection)
+    every, id_map = build_metric_injection_items(CATALOG, selection, every_bullet=True)
+    assert len([i for i in one if i["entry"] == entry.title]) == 1
+    assert len([i for i in every if i["entry"] == entry.title]) == 2
 
-
-def test_strong_aggressive_render_cuts_a_listing_echo_tail() -> None:
-    """Strong-aggressive returns from the validator early, so the cut has to
-    happen at render, where the listing text is in hand (Ross Video C++:
-    echoed tails cost the page whole bullets, 2026-10-07)."""
-    from dataclasses import replace as dc_replace
-
-    assert CATALOG is not None
-    config = dc_replace(CATALOG.render_config, strong_aggressive=True, aggressive=True)
-    catalog = dc_replace(CATALOG, render_config=config)
-    padding = "demonstrating strong communication and organization skills for broadcasters worldwide"
-    entry = next(
-        e for e in catalog.entries
-        if e.bullets and "\\textbf{" in e.bullets[0]
-        and not ({"communication", "organization", "broadcasters"}
-                 & set(" ".join(e.bullets).lower().split()))
-    )
-    canonical = entry.bullets[0].rstrip(". ")
-    # The listing names the bullet's own tools, so the rewrite is accepted
-    # and only the tail is in question.
-    tools = re.findall(r"\\textbf\{([^}]*)\}", canonical)
-    jd = (
-        f"Developer: {', '.join(tools)}. {padding.capitalize()}. "
-        "Bring live production to broadcasters worldwide."
-    )
-    selection = StructuredSelection(
-        keywords=tools,
-        bullets={entry.entry_id: [f"{canonical}, {padding}."]},
-    )
-    latex, report = render_structured_resume(catalog, selection, jd_text=jd)
-    assert report.tailored_bullets_used >= 1, report.canonical_fallbacks
-    assert canonical in latex
-    assert "broadcasters" not in latex
-    assert "demonstrating strong" not in latex
+    ids = [i for i, (eid, _) in id_map.items() if eid == entry.entry_id]
+    replies = {str(ids[1]): plain[1].rstrip(".") + ", cutting page loads by 40%.",
+               str(ids[0]): plain[0].rstrip(".") + ", trimming stalls by 25%."}
+    notes = apply_metric_injection(selection, replies, id_map)
+    figured = [b for b in selection.bullets[entry.entry_id] if any(c.isdigit() for c in b)]
+    assert len(figured) == 1, notes
+    assert any("entry already given a figure" in n for n in notes)

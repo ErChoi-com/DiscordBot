@@ -9,7 +9,7 @@ import json
 
 import pytest
 
-from services.resumes import listing
+from services.resumes import providers, resume_auditor
 from services.resumes.configkey import GeminiSettings
 from services.resumes.structured import (
     RenderConfig,
@@ -244,7 +244,17 @@ def test_domain_fit_audit_reuses_grounding_audit_flag(tmp_path) -> None:
     assert RenderConfig.from_file(path).grounding_audit is False
 
 
-# ── _audit_domain_fit (provider loop) ────────────────────────────────────────
+# ── the auditor's entry-fit check (provider loop) ────────────────────────────
+
+
+ENTRY_FIT_ONLY = resume_auditor.AuditPlan(fabrication=False, entry_fit=True, figures=False, filler=False)
+
+
+def _audit(catalog, job_title: str, job_description: str) -> tuple[str, frozenset[str], list[str]]:
+    audit = resume_auditor.run_resume_audit(
+        _settings(), catalog, StructuredSelection(), ENTRY_FIT_ONLY, job_title, job_description, None
+    )
+    return audit.status, audit.gated, audit.entry_fit_reasons
 
 
 def test_audit_gates_entry_via_fake_provider(catalog, monkeypatch) -> None:
@@ -256,14 +266,12 @@ def test_audit_gates_entry_via_fake_provider(catalog, monkeypatch) -> None:
         items, id_map = build_domain_fit_audit_items(catalog)
         numeric_id = next(k for k, v in id_map.items() if v == electrical_id)
         return json.dumps(
-            {"verdicts": [{"id": numeric_id, "mismatch": True, "reason": "hardware on a nursing listing"}]}
+            {"entries": [{"id": numeric_id, "mismatch": True, "reason": "hardware on a nursing listing"}]}
         )
 
-    monkeypatch.setattr(listing, "_generate_with_gemini", fake_gemini)
-    status, gated, reasons = listing._audit_domain_fit(
-        _settings(), catalog, "Registered Nurse", "ICU patient care, charting, medication administration.", None
-    )
-    assert status == "ok:gemini-flash"
+    monkeypatch.setattr(providers, "_generate_with_gemini", fake_gemini)
+    status, gated, reasons = _audit(catalog, "Registered Nurse", "ICU patient care, charting, medication administration.")
+    assert status == "ok:gemini-flash (1 off-domain)"
     assert gated == frozenset({electrical_id})
     assert reasons == [f"{electrical_id}: hardware on a nursing listing"]
     assert len(seen_prompts) == 1
@@ -274,10 +282,8 @@ def test_audit_fail_open_when_all_providers_fail(catalog, monkeypatch) -> None:
     def broken_gemini(*args, **kwargs):
         raise RuntimeError("provider down")
 
-    monkeypatch.setattr(listing, "_generate_with_gemini", broken_gemini)
-    status, gated, reasons = listing._audit_domain_fit(
-        _settings(), catalog, "Registered Nurse", "ICU patient care.", None
-    )
+    monkeypatch.setattr(providers, "_generate_with_gemini", broken_gemini)
+    status, gated, reasons = _audit(catalog, "Registered Nurse", "ICU patient care.")
     assert status.startswith("failed:")
     assert gated == frozenset()
     assert reasons == []
@@ -285,14 +291,12 @@ def test_audit_fail_open_when_all_providers_fail(catalog, monkeypatch) -> None:
 
 def test_audit_malformed_response_fails_open(catalog, monkeypatch) -> None:
     monkeypatch.setattr(
-        listing,
+        providers,
         "_generate_with_gemini",
-        lambda *a, **k: json.dumps({"keywords": ["alpha"]}),  # no verdicts key
+        lambda *a, **k: json.dumps({"keywords": ["alpha"]}),  # no entries key
     )
-    status, gated, reasons = listing._audit_domain_fit(
-        _settings(), catalog, "Registered Nurse", "ICU patient care.", None
-    )
+    status, gated, reasons = _audit(catalog, "Registered Nurse", "ICU patient care.")
     assert status.startswith("failed:")
-    assert "no verdicts" in status
+    assert "no bullets" in status
     assert gated == frozenset()
     assert reasons == []

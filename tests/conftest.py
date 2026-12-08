@@ -1,8 +1,15 @@
 from __future__ import annotations
 
+import os
 import sys
 import threading
 from pathlib import Path
+
+# Hide the GPU before anything imports torch, so the model tests run on CPU.
+# A CUDA context costs about 1 GB of committed memory that the process never
+# gives back, and it takes VRAM from the live bot. Set CUDA_VISIBLE_DEVICES
+# yourself to test on the GPU.
+os.environ.setdefault("CUDA_VISIBLE_DEVICES", "-1")
 
 import pytest
 
@@ -51,13 +58,16 @@ def _isolate_resume_telemetry(tmp_path, monkeypatch):
     try:
         import services.resumes.cover as cover_module
         import services.resumes.listing as listing_module
+        import services.resumes.posting_scrape as posting_scrape
+        import services.resumes.resume_writer as resume_writer
     except ImportError:
         yield
         return
-    monkeypatch.setattr(listing_module, "STRUCTURED_CACHE_ROOT", tmp_path / "resume_cache", raising=False)
-    monkeypatch.setattr(listing_module, "STRUCTURED_SELECTION_CACHE_DIR", tmp_path / "sel_cache", raising=False)
-    monkeypatch.setattr(listing_module, "STRUCTURED_TELEMETRY_PATH", tmp_path / "telemetry.jsonl", raising=False)
+    monkeypatch.setattr(resume_writer, "STRUCTURED_CACHE_ROOT", tmp_path / "resume_cache", raising=False)
+    monkeypatch.setattr(resume_writer, "STRUCTURED_SELECTION_CACHE_DIR", tmp_path / "sel_cache", raising=False)
+    monkeypatch.setattr(resume_writer, "STRUCTURED_TELEMETRY_PATH", tmp_path / "telemetry.jsonl", raising=False)
     monkeypatch.setattr(listing_module, "SCRAPE_TELEMETRY_PATH", tmp_path / "scrape.jsonl", raising=False)
+    monkeypatch.setattr(posting_scrape, "SCRAPE_TELEMETRY_PATH", tmp_path / "scrape.jsonl", raising=False)
     monkeypatch.setattr(cover_module, "COVER_TELEMETRY_PATH", tmp_path / "cover.jsonl", raising=False)
     yield
 
@@ -102,6 +112,71 @@ def _isolate_archive_index(tmp_path, monkeypatch):
             monkeypatch.setattr(merge_data, "_get_conn", writable)
             if getattr(merge_data._local, "ro_path", None) is not None:
                 merge_data._local.conn = merge_data._local.ro_path = None
+    yield
+
+
+@pytest.fixture(autouse=True)
+def _isolate_description_cache(tmp_path, monkeypatch):
+    """Keep fetched posting descriptions out of the real jobs.db.
+
+    description_cache keeps its table in data/jba/jobs/jobs.db -- the live
+    bot's archive, which nothing outside the bot may write -- and opens a
+    writable connection there on first use. The job watcher reaches it for
+    every board posting without a description (board_descriptions), as does
+    job_match.enrich_descriptions, so it is pointed at a tmp file for every
+    test, and the thread-local connection is dropped on both sides so no
+    test inherits another's (or the real) handle.
+    """
+    try:
+        from services.jba import description_cache
+    except ImportError:
+        yield
+        return
+
+    def _drop_conn() -> None:
+        conn = getattr(description_cache._local, "conn", None)
+        if conn is not None:
+            conn.close()
+        description_cache._local.conn = None
+
+    _drop_conn()
+    monkeypatch.setattr(description_cache, "_DB_PATH", tmp_path / "description_cache" / "jobs.db")
+    yield
+    _drop_conn()
+
+
+@pytest.fixture(autouse=True)
+def _no_board_description_fetches(monkeypatch):
+    """No test fetches a real LinkedIn or Glassdoor posting.
+
+    The job watcher asks board_descriptions for every board posting it is
+    about to judge, and the live fetcher is a request to that board. Here it
+    answers "nothing found", so watcher tests judge on titles as before; a
+    test of the fetching passes its own fetcher.
+    """
+    try:
+        from services import board_descriptions
+    except ImportError:
+        yield
+        return
+    monkeypatch.setattr(board_descriptions, "_default_fetcher", lambda: (lambda *args, **kwargs: None))
+    # The piece filter loads the posting head; a test that wants it patches
+    # _content_of back to _content_cached.
+    monkeypatch.setattr(board_descriptions, "_content_of", lambda body: body)
+    yield
+
+
+@pytest.fixture(autouse=True)
+def _isolate_feedback_store(tmp_path, monkeypatch):
+    """Keep sent posts and reactions out of the real data/feedback/reactions.db:
+    every job watcher send records one. The store opens a connection per call,
+    so moving the path is all it takes."""
+    try:
+        from services import feedback_store
+    except ImportError:
+        yield
+        return
+    monkeypatch.setattr(feedback_store, "_DB_PATH", tmp_path / "feedback" / "reactions.db")
     yield
 
 
@@ -179,6 +254,27 @@ def _isolate_interaction_event_log(tmp_path, monkeypatch):
         yield
         return
     monkeypatch.setattr(views, "INTERACTION_EVENTS_PATH", tmp_path / "interaction_events.log")
+    yield
+
+
+@pytest.fixture(autouse=True)
+def _no_real_chrome(monkeypatch):
+    """No test starts the real Chrome.
+
+    Starting it first kills every Chrome on chrome_profile_runtime, which is the
+    live bot's browser, then rewrites that profile and launches over it. Suite
+    runs did exactly that through the resume-listing fallback: the bot's
+    browser was killed, the test's Chrome died with the test process, and the
+    bot's fetches failed with "browser has been closed" until it restarted.
+    Refusing here reads as "Chrome unavailable", which every caller handles. A
+    test that needs a started browser patches _do_start or ensure_ready itself.
+    """
+    try:
+        from services import browser_service
+    except ImportError:
+        yield
+        return
+    monkeypatch.setattr(browser_service, "_do_start", lambda *args, **kwargs: False)
     yield
 
 
@@ -284,26 +380,17 @@ def _no_dotenv_provider_keys(monkeypatch):
     fake gemini path would silently make live LLM calls. Tests that want the
     openrouter/groq path must set keys explicitly on their settings object.
 
-    deepseek-web is the user's personal chat account, so its shared client is
-    also swapped for one whose transport refuses to send: a test that does set
-    a token reaches a loud error, never chat.deepseek.com, and every test
-    starts with a fresh RateGovernor."""
+    The DeepSeek key is paid (it heads the chain), so a leak here spends money."""
     try:
-        from services.resumes import deepseek_web, listing
+        from services.resumes import providers
     except ImportError:
         yield
         return
-    monkeypatch.setattr(listing, "_openrouter_api_key", lambda: None)
-    monkeypatch.setattr(listing, "_groq_api_key", lambda: None)
-    monkeypatch.setattr(listing, "_nvidia_api_key", lambda: None)
-    monkeypatch.setattr(listing, "_deepseek_web_token", lambda: None)
-    monkeypatch.setattr(deepseek_web, "_DEFAULT_CLIENT", deepseek_web.DeepSeekWebClient(transport=_NoNetworkTransport()))
+    monkeypatch.setattr(providers, "_openrouter_api_key", lambda: None)
+    monkeypatch.setattr(providers, "_groq_api_key", lambda: None)
+    monkeypatch.setattr(providers, "_nvidia_api_key", lambda: None)
+    monkeypatch.setattr(providers, "_deepseek_api_key", lambda: None)
     yield
-
-
-class _NoNetworkTransport:
-    def post(self, path, headers, body, *, timeout):
-        raise RuntimeError(f"test tried to reach chat.deepseek.com{path}; pass a fake transport")
 
 
 @pytest.fixture(autouse=True)

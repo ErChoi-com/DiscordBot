@@ -11,6 +11,10 @@ MiniLM is **legacy**. Its artifacts (the posting classifier's
 flag, a host that can't run nomic loses the semantic paths. It does not fall
 back to a second model on a different score scale.
 
+Retired models and heads live in `models/_shelved/` (`SHELF_DIR`), outside
+the paths the engine and the head listing scan. Its `README.md` lists each
+item and how to restore it.
+
 ## The model
 
 | | |

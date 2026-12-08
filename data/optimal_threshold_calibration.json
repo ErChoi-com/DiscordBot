@@ -1,0 +1,492 @@
+{
+  "#compeng-ee-intern": {
+    "min_positive": 0.6101,
+    "mean_positive": 0.7162,
+    "max_positive": 0.8288,
+    "min_negative": 0.4676,
+    "mean_negative": 0.6088,
+    "max_negative": 0.6838,
+    "separation_margin": -0.0737,
+    "recommended_threshold": 0.65,
+    "min_errors_at_rec": 4,
+    "fp_at_rec": 3,
+    "fn_at_rec": 1,
+    "f1_at_rec": 0.8182,
+    "pos_samples": [
+      [
+        "Robotics Software Co-op",
+        0.6100809574127197
+      ],
+      [
+        "Full Stack Developer Intern",
+        0.6583869457244873
+      ],
+      [
+        "Embedded Systems Co-op",
+        0.6605366468429565
+      ],
+      [
+        "Hardware Engineering Co-op",
+        0.6839191913604736
+      ],
+      [
+        "Junior DevOps / Cloud Intern",
+        0.7084336876869202
+      ],
+      [
+        "Firmware Engineering Intern",
+        0.7311051487922668
+      ],
+      [
+        "Electrical Engineering Co-op Student",
+        0.7455813884735107
+      ],
+      [
+        "Systems Engineering Intern",
+        0.7604645490646362
+      ],
+      [
+        "Software Engineering Intern",
+        0.7746343612670898
+      ],
+      [
+        "Computer Engineering Intern",
+        0.8287517428398132
+      ]
+    ],
+    "neg_samples": [
+      [
+        "Marketing Intern",
+        0.683786153793335
+      ],
+      [
+        "Culinary & Kitchen Intern",
+        0.6686882972717285
+      ],
+      [
+        "HR Intern - Talent Acquisition",
+        0.6685693264007568
+      ],
+      [
+        "Civil Litigation Legal Intern",
+        0.6498160362243652
+      ],
+      [
+        "Tax Intern",
+        0.6492969393730164
+      ],
+      [
+        "Consumer Banking Intern",
+        0.6371341347694397
+      ],
+      [
+        "Real Estate Sales Intern",
+        0.5999109745025635
+      ],
+      [
+        "Automotive Mechanic - Lube Tech",
+        0.5529454350471497
+      ],
+      [
+        "Food Manufacturing QA Inspector",
+        0.5100783109664917
+      ],
+      [
+        "Store Associate / Cashier",
+        0.46757757663726807
+      ]
+    ]
+  },
+  "#biomed-intern": {
+    "min_positive": 0.66,
+    "mean_positive": 0.7392,
+    "max_positive": 0.8617,
+    "min_negative": 0.5105,
+    "mean_negative": 0.6333,
+    "max_negative": 0.7023,
+    "separation_margin": -0.0423,
+    "recommended_threshold": 0.705,
+    "min_errors_at_rec": 3,
+    "fp_at_rec": 0,
+    "fn_at_rec": 3,
+    "f1_at_rec": 0.8235,
+    "pos_samples": [
+      [
+        "Health Technologies Co-op",
+        0.6600080728530884
+      ],
+      [
+        "BioMEMS Research Assistant Co-op",
+        0.679149866104126
+      ],
+      [
+        "Biomedical Device Co-op Student",
+        0.6821044683456421
+      ],
+      [
+        "Clinical Engineering Student Co-op",
+        0.7081217765808105
+      ],
+      [
+        "Medical Device Software Intern",
+        0.7480565905570984
+      ],
+      [
+        "Biomedical Instrumentation Student",
+        0.7485134601593018
+      ],
+      [
+        "Quality Engineering Intern - Medical Devices",
+        0.7632263898849487
+      ],
+      [
+        "Prosthetics & Orthotics Engineering Intern",
+        0.7675970792770386
+      ],
+      [
+        "Biomechanical R&D Intern",
+        0.7735061049461365
+      ],
+      [
+        "Biomedical Engineering Intern",
+        0.8616811633110046
+      ]
+    ],
+    "neg_samples": [
+      [
+        "Culinary & Kitchen Intern",
+        0.7022665739059448
+      ],
+      [
+        "HR Intern - Talent Acquisition",
+        0.7012165188789368
+      ],
+      [
+        "Civil Litigation Legal Intern",
+        0.6884639263153076
+      ],
+      [
+        "Tax Intern",
+        0.6772569417953491
+      ],
+      [
+        "Marketing Intern",
+        0.6747086048126221
+      ],
+      [
+        "Consumer Banking Intern",
+        0.6741931438446045
+      ],
+      [
+        "Investment Banking Summer Analyst",
+        0.604184091091156
+      ],
+      [
+        "Automotive Mechanic - Lube Tech",
+        0.5615737438201904
+      ],
+      [
+        "Food Manufacturing QA Inspector",
+        0.5386496782302856
+      ],
+      [
+        "Retail Optical Assistant",
+        0.5105475783348083
+      ]
+    ]
+  },
+  "#civil-intern": {
+    "min_positive": 0.6376,
+    "mean_positive": 0.7136,
+    "max_positive": 0.8317,
+    "min_negative": 0.5417,
+    "mean_negative": 0.6313,
+    "max_negative": 0.7109,
+    "separation_margin": -0.0733,
+    "recommended_threshold": 0.63,
+    "min_errors_at_rec": 4,
+    "fp_at_rec": 4,
+    "fn_at_rec": 0,
+    "f1_at_rec": 0.8333,
+    "pos_samples": [
+      [
+        "Municipal Infrastructure Civil Co-op",
+        0.6376004219055176
+      ],
+      [
+        "Structural Engineering Co-op Student",
+        0.6453197598457336
+      ],
+      [
+        "Bridge Engineering Co-op",
+        0.6571263074874878
+      ],
+      [
+        "Coastal & Marine Civil Engineering Student",
+        0.6839054822921753
+      ],
+      [
+        "Junior Civil Drafter / Technician Co-op",
+        0.7044441103935242
+      ],
+      [
+        "Environmental Engineering Intern - Remediation",
+        0.7253470420837402
+      ],
+      [
+        "Construction Field Engineer Intern",
+        0.7340297698974609
+      ],
+      [
+        "Geotechnical Engineering Student Intern",
+        0.750636875629425
+      ],
+      [
+        "Water Resources Civil Engineering Intern",
+        0.7661166787147522
+      ],
+      [
+        "Civil Engineering Intern - Transportation",
+        0.8317285776138306
+      ]
+    ],
+    "neg_samples": [
+      [
+        "Civil Litigation Legal Intern",
+        0.710935652256012
+      ],
+      [
+        "Tax Intern",
+        0.6897271871566772
+      ],
+      [
+        "Corporate Paralegal Intern",
+        0.6864822506904602
+      ],
+      [
+        "Marketing Intern",
+        0.6563657522201538
+      ],
+      [
+        "Consumer Banking Intern",
+        0.6282527446746826
+      ],
+      [
+        "Plumbing Apprentice",
+        0.6220461130142212
+      ],
+      [
+        "Commercial Cleaner",
+        0.6139966249465942
+      ],
+      [
+        "Civil Rights Legal Assistant",
+        0.601194441318512
+      ],
+      [
+        "Automotive Mechanic - Lube Tech",
+        0.5625705718994141
+      ],
+      [
+        "Landscaping & Lawn Care Labourer",
+        0.5416973233222961
+      ]
+    ]
+  },
+  "#mech-aero-intern": {
+    "min_positive": 0.6423,
+    "mean_positive": 0.7194,
+    "max_positive": 0.8089,
+    "min_negative": 0.4856,
+    "mean_negative": 0.5786,
+    "max_negative": 0.6419,
+    "separation_margin": 0.0004,
+    "recommended_threshold": 0.642,
+    "min_errors_at_rec": 1,
+    "fp_at_rec": 1,
+    "fn_at_rec": 0,
+    "f1_at_rec": 0.9524,
+    "pos_samples": [
+      [
+        "Aerodynamics Co-op Student",
+        0.6422754526138306
+      ],
+      [
+        "Manufacturing Mechanical Co-op",
+        0.6500189304351807
+      ],
+      [
+        "Aerospace Propulsion Co-op Student",
+        0.6886438727378845
+      ],
+      [
+        "Automotive Powertrain Mechanical Intern",
+        0.6999574899673462
+      ],
+      [
+        "Electro-Mechanical Co-op Student",
+        0.7105936408042908
+      ],
+      [
+        "HVAC & Building Mechanical Engineering Intern",
+        0.721342921257019
+      ],
+      [
+        "Satellite Mechanical Systems Intern",
+        0.7481107711791992
+      ],
+      [
+        "Mechanical Design Intern - Robotics",
+        0.7508916854858398
+      ],
+      [
+        "Mechatronics Systems Engineering Intern",
+        0.7734407782554626
+      ],
+      [
+        "Mechanical Engineering Intern",
+        0.8089407682418823
+      ]
+    ],
+    "neg_samples": [
+      [
+        "HR Intern - Talent Acquisition",
+        0.6419020295143127
+      ],
+      [
+        "Tax Intern",
+        0.6396953463554382
+      ],
+      [
+        "Culinary & Kitchen Intern",
+        0.6385667324066162
+      ],
+      [
+        "Marketing Intern",
+        0.6320998668670654
+      ],
+      [
+        "Automotive Mechanic - Oil & Lube Tech",
+        0.6070904731750488
+      ],
+      [
+        "Consumer Banking Intern",
+        0.5607835054397583
+      ],
+      [
+        "Plumbing Apprentice",
+        0.5395976305007935
+      ],
+      [
+        "Aircraft Cabin Cleaning Attendant",
+        0.5354658365249634
+      ],
+      [
+        "Warehouse Forklift Operator",
+        0.5055774450302124
+      ],
+      [
+        "Commercial Painter",
+        0.48560771346092224
+      ]
+    ]
+  },
+  "#qa-engineer": {
+    "min_positive": 0.6665,
+    "mean_positive": 0.7551,
+    "max_positive": 0.8586,
+    "min_negative": 0.5586,
+    "mean_negative": 0.615,
+    "max_negative": 0.6886,
+    "separation_margin": -0.0222,
+    "recommended_threshold": 0.66,
+    "min_errors_at_rec": 2,
+    "fp_at_rec": 2,
+    "fn_at_rec": 0,
+    "f1_at_rec": 0.9091,
+    "pos_samples": [
+      [
+        "Senior SDET / Test Architect",
+        0.6664661169052124
+      ],
+      [
+        "Lead QA Automation Analyst",
+        0.6835821866989136
+      ],
+      [
+        "Quality Assurance Analyst - Mobile",
+        0.7074230909347534
+      ],
+      [
+        "Performance QA Engineer",
+        0.7181200385093689
+      ],
+      [
+        "Game QA Tester / Automation",
+        0.7260407209396362
+      ],
+      [
+        "Cloud Infrastructure QA Engineer",
+        0.7888944149017334
+      ],
+      [
+        "QA Automation Engineer (SDET)",
+        0.7927955389022827
+      ],
+      [
+        "Firmware / Embedded QA Engineer",
+        0.7968260645866394
+      ],
+      [
+        "Software QA Engineer",
+        0.8121525645256042
+      ],
+      [
+        "QA Engineer - Backend Systems",
+        0.8586300611495972
+      ]
+    ],
+    "neg_samples": [
+      [
+        "Call Center Quality Assurance Evaluator",
+        0.6886245012283325
+      ],
+      [
+        "Quality Assurance Inspector - Food Manufacturing",
+        0.675729513168335
+      ],
+      [
+        "Pharmacy Quality Assistant",
+        0.656304121017456
+      ],
+      [
+        "Dry Cleaner Quality Inspector",
+        0.632378101348877
+      ],
+      [
+        "Tax Intern",
+        0.6287131309509277
+      ],
+      [
+        "Quality Control Inspector - Metal Stamping",
+        0.5823375582695007
+      ],
+      [
+        "Commercial Cleaner",
+        0.5798275470733643
+      ],
+      [
+        "Automotive Mechanic - Lube Tech",
+        0.5789674520492554
+      ],
+      [
+        "Consumer Banking Intern",
+        0.5687268376350403
+      ],
+      [
+        "Marketing Intern",
+        0.5585737824440002
+      ]
+    ]
+  }
+}

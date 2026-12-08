@@ -15,8 +15,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from services import job_service  # noqa: E402
 
-KEYWORDS, LOCATION = "software intern", "Toronto"
-SEARCH = job_service.search_text_for_semantic_match(KEYWORDS, LOCATION, [])
+KEYWORDS = "software intern"
+SEARCH = job_service.semantic_query_text(KEYWORDS)
 
 
 def _item(title="", description="", link="https://x/1", company="Acme"):
@@ -91,6 +91,6 @@ def test_the_encode_call_uses_the_scaled_batch_not_the_bare_constant(model, monk
     assert expected != job_service.SEMANTIC_ENCODE_BATCH
 
     items = [_item("Software Intern", "Software internship at Acme")]
-    job_service.semantic_filter_items(items, KEYWORDS, LOCATION, [])
+    job_service.semantic_filter_items(items, KEYWORDS)
 
     assert model.batch_sizes == [expected]

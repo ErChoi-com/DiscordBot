@@ -8,8 +8,8 @@ The deciding head is the nomic-embed-text-v1.5 Matryoshka head in the
 shared SemanticEngine (models/posting_encoder/master_matryoshka_weights.pt):
 one embedding model serving seniority, skills and this.
 
-The standalone fine-tuned MiniLM artifact (posting_encoder.pt: piece head +
-BIO term head) is LEGACY. It loads only under SEMANTIC_LEGACY_MINILM=1
+The standalone fine-tuned MiniLM artifact (models/_shelved/posting_encoder_minilm/
+posting_encoder.pt: piece head + BIO term head) is LEGACY. It loads only under SEMANTIC_LEGACY_MINILM=1
 (services.semantic.legacy); otherwise a host without the nomic backend keeps
 the text whole (fail open) and extract_posting_terms returns nothing.
 
@@ -38,7 +38,7 @@ from typing import Any
 
 from services import capacity
 from services.resumes.posting_segments import split_description, split_spans
-from services.semantic.legacy import legacy_minilm_enabled
+from services.semantic.legacy import SHELF_DIR, legacy_minilm_enabled
 
 LABELS = ("SKILL_DUTY", "ROLE_FACTS", "COMPANY_CONTEXT", "BOILERPLATE")
 BOILERPLATE_LABEL = "BOILERPLATE"
@@ -83,6 +83,15 @@ def _model_dir() -> Path:
     return ROOT / ".resume_lab" / "boilerplate" / "posting_encoder"
 
 
+def _legacy_minilm_dir() -> Path:
+    """Where the shelved MiniLM encoder lives. POSTING_CLASSIFIER_MODEL_PATH,
+    when set, names one directory for it and the nomic-era heads alike."""
+    configured = os.getenv("POSTING_CLASSIFIER_MODEL_PATH")
+    if configured:
+        return Path(configured)
+    return SHELF_DIR / "posting_encoder_minilm"
+
+
 def load_posting_classifier() -> tuple[Any, Any, tuple[str, ...], int] | None:
     """The legacy MiniLM heads -- None unless SEMANTIC_LEGACY_MINILM is set.
 
@@ -97,7 +106,7 @@ def load_posting_classifier() -> tuple[Any, Any, tuple[str, ...], int] | None:
 @lru_cache(maxsize=1)
 def _load_legacy_minilm() -> tuple[Any, Any, tuple[str, ...], int] | None:
     """Load the fine-tuned MiniLM head and tokenizer, if this host has one."""
-    directory = _model_dir()
+    directory = _legacy_minilm_dir()
     weights, meta = directory / "posting_encoder.pt", directory / "meta.json"
     if not weights.is_file() or not meta.is_file() or not capacity.can_afford(2.0):
         return None

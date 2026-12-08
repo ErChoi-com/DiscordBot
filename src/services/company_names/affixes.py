@@ -170,9 +170,9 @@ class PlatformAffixes:
     def __init__(self, learner: AffixLearner | None = None, relearn_growth: float = 0.10) -> None:
         self._learner = learner or AffixLearner()
         self._growth = relearn_growth
-        self._raws: dict[str, set[str]] = {}
-        self._learned_at: dict[str, int] = {}
-        self._affixes: dict[str, Affixes] = {}
+        self._raws: dict[str, set[str]] = {}  # quality: allow QD004 (bounded: one per ATS platform)
+        self._learned_at: dict[str, int] = {}  # quality: allow QD004 (bounded: one per ATS platform)
+        self._affixes: dict[str, Affixes] = {}  # quality: allow QD004 (bounded: one per ATS platform)
 
     def add(self, platform: str, raw: str) -> None:
         raw = " ".join(raw.split())

@@ -6,9 +6,16 @@ they mean the same thing on a 12-core dev box and a 1-core CI runner.
 """
 from __future__ import annotations
 
+import math
+import sys
+from pathlib import Path
+
 import pytest
 
 from services import capacity
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from quality import properties as P  # noqa: E402
 
 
 @pytest.fixture(autouse=True)
@@ -38,29 +45,6 @@ def test_reference_hardware_leaves_tuned_values_untouched(monkeypatch):
         assert capacity.workers(nominal, minimum=2) == nominal
 
 
-def test_small_vps_scales_pools_down_hard(monkeypatch):
-    _fake_hardware(monkeypatch, 1, 1.0)  # 1 core, 1 GB
-
-    assert capacity.workers(50, minimum=4) < 12
-    assert capacity.workers(30, minimum=4) < 8
-    # The caller's floor is still honoured -- I/O-bound pools stay usable.
-    assert capacity.workers(50, minimum=4) >= 4
-
-
-def test_memory_constrains_even_when_cpu_is_plentiful(monkeypatch):
-    """A 32-core box with 1 GB must not open 50 connections: memory is the
-    binding constraint and the scale factor takes the *minimum* of the two."""
-    _fake_hardware(monkeypatch, 32, 1.0)
-
-    generous_cpu_only = 50
-    assert capacity.workers(50, minimum=2) < generous_cpu_only // 2
-
-
-def test_cpu_constrains_even_when_memory_is_plentiful(monkeypatch):
-    _fake_hardware(monkeypatch, 1, 128.0)
-
-    assert capacity.workers(50, minimum=2) < 12
-
 
 def test_upward_scaling_requires_an_explicit_maximum(monkeypatch):
     """Big hardware must not silently increase load on third-party sites."""
@@ -71,30 +55,6 @@ def test_upward_scaling_requires_an_explicit_maximum(monkeypatch):
     # Local-resource pool: opts in, so it grows.
     assert capacity.workers(6, minimum=2, maximum=12) == 12
 
-
-def test_upward_scaling_is_bounded_by_max_scale(monkeypatch):
-    """An enormous box should not produce an unbounded pool."""
-    _fake_hardware(monkeypatch, 4096, 8192.0)
-
-    assert capacity.workers(6, minimum=2, maximum=1000) <= int(6 * capacity.MAX_SCALE)
-
-
-def test_scale_factor_never_collapses_below_min_scale(monkeypatch):
-    _fake_hardware(monkeypatch, 0.1, 0.1)
-    assert capacity.scale_factor() == capacity.MIN_SCALE
-
-
-def test_workers_never_returns_less_than_one(monkeypatch):
-    _fake_hardware(monkeypatch, 0.1, 0.1)
-    assert capacity.workers(1) >= 1
-    assert capacity.workers(2, minimum=1) >= 1
-
-
-def test_minimum_above_nominal_does_not_invert_the_range(monkeypatch):
-    """A caller floor larger than the tuned value must not produce a pool
-    smaller than the floor, nor crash on an inverted clamp."""
-    _fake_hardware(monkeypatch, 1, 1.0)
-    assert capacity.workers(2, minimum=8) >= 2
 
 
 # ---------------------------------------------------------------------------
@@ -116,26 +76,6 @@ def test_worker_scale_override_can_scale_up(monkeypatch):
     assert capacity.scale_factor() == 2.0
     assert capacity.workers(6, minimum=2, maximum=20) == 12
 
-
-def test_invalid_overrides_fall_back_to_detection(monkeypatch):
-    _fake_hardware(monkeypatch, capacity.REFERENCE_CPUS, capacity.REFERENCE_MEMORY_GB)
-    for bad in ("abc", "", "-1", "0"):
-        monkeypatch.setenv("BOT_WORKER_SCALE", bad)
-        assert capacity.scale_factor() == pytest.approx(1.0)
-
-
-def test_max_workers_is_a_hard_ceiling_over_everything(monkeypatch):
-    _fake_hardware(monkeypatch, 64, 256.0)
-    monkeypatch.setenv("BOT_MAX_WORKERS", "3")
-
-    assert capacity.workers(50, minimum=8) == 3
-    assert capacity.workers(6, minimum=2, maximum=100) == 3
-
-
-def test_invalid_max_workers_is_ignored(monkeypatch):
-    _fake_hardware(monkeypatch, capacity.REFERENCE_CPUS, capacity.REFERENCE_MEMORY_GB)
-    monkeypatch.setenv("BOT_MAX_WORKERS", "not-a-number")
-    assert capacity.workers(30, minimum=2) == 30
 
 
 # ---------------------------------------------------------------------------
@@ -281,32 +221,11 @@ def test_timeouts_are_unchanged_on_reference_hardware(monkeypatch):
     assert capacity.latency_multiplier() == pytest.approx(1.0, rel=0.02)
 
 
-def test_timeouts_never_tighten_on_fast_hardware(monkeypatch):
-    """Shortening budgets on a big box would invent failures that do not
-    currently happen, for no gain."""
-    _fake_hardware(monkeypatch, 128, 512.0)
-
-    assert capacity.timeout(90) == 90
-    assert capacity.latency_multiplier() == 1.0
-
-
-def test_timeout_stretch_is_bounded(monkeypatch):
-    """A mis-detected host must not turn a 90s budget into an hour."""
-    _fake_hardware(monkeypatch, 0.1, 0.1)
-
-    assert capacity.timeout(90) <= 90 * capacity.MAX_TIMEOUT_STRETCH
-    assert capacity.latency_multiplier() <= capacity.MAX_TIMEOUT_STRETCH
-
 
 def test_timeout_respects_a_caller_supplied_stretch_cap(monkeypatch):
     _fake_hardware(monkeypatch, 1, 1.0)
     assert capacity.timeout(90, maximum_multiplier=1.5) == pytest.approx(135)
 
-
-def test_timeout_caller_cap_below_one_is_ignored(monkeypatch):
-    """A cap under 1.0 would mean 'shorten', which this API must never do."""
-    _fake_hardware(monkeypatch, 1, 1.0)
-    assert capacity.timeout(90, maximum_multiplier=0.1) == 90
 
 
 def test_scrape_cache_ttl_stays_under_the_stretched_subprocess_budget(monkeypatch):
@@ -315,3 +234,120 @@ def test_scrape_cache_ttl_stays_under_the_stretched_subprocess_budget(monkeypatc
     for cpus, gb in ((1, 1.0), (4, 8.0), (12, 16.0), (64, 256.0)):
         _fake_hardware(monkeypatch, cpus, gb)
         assert capacity.timeout(55.0) < capacity.timeout(90)
+
+
+# ── templates ────────────────────────────────────────────────────────────────
+
+def _log(rng, lo, hi):
+    return math.exp(rng.uniform(math.log(lo), math.log(hi)))
+
+
+def _hosts(rng):
+    """Any host from a Pi to a 4,096-core box, memory detected or not, with the
+    env overrides set, unset or mistyped."""
+    scale_env = rng.choice([None, None, "abc", "", "-1", "0", f"{rng.uniform(0.01, 12):.2f}"])
+    cap_env = rng.choice([None, None, None, "x", "0", "-3", str(rng.randint(1, 60))])
+    return (_log(rng, 0.05, 4096), rng.choice([None, _log(rng, 0.05, 8192)]), scale_env, cap_env)
+
+
+def _on(monkeypatch, host):
+    cpus, memory_gb, scale_env, cap_env = host
+    _fake_hardware(monkeypatch, cpus, memory_gb)
+    for name, value in (("BOT_WORKER_SCALE", scale_env), ("BOT_MAX_WORKERS", cap_env)):
+        if value is None:
+            monkeypatch.delenv(name, raising=False)
+        else:
+            monkeypatch.setenv(name, value)
+
+
+def _positive(text, kind):
+    try:
+        value = kind(text)
+    except (TypeError, ValueError):
+        return None
+    return value if value > 0 else None
+
+
+def test_the_scale_is_the_scarcer_resource_kept_in_range(monkeypatch):
+    """CPU and memory both constrain concurrent scrapes, so the scarcer one
+    sets the scale; a valid override replaces detection, a mistyped one is
+    ignored. Either way it stays between MIN_SCALE and MAX_SCALE."""
+    def by_the_rule(host):
+        cpus, memory_gb, scale_env, _ = host
+        forced = _positive((scale_env or "").strip() or None, float)
+        if forced:
+            return min(forced, capacity.MAX_SCALE)
+        ratios = [cpus / capacity.REFERENCE_CPUS]
+        if memory_gb:
+            ratios.append(int(memory_gb * 1024 ** 3) / 1024 ** 3 / capacity.REFERENCE_MEMORY_GB)
+        return max(capacity.MIN_SCALE, min(capacity.MAX_SCALE, min(ratios)))
+
+    def scale(host):
+        _on(monkeypatch, host)
+        return capacity.scale_factor()
+
+    P.matches_reference(scale, by_the_rule, _hosts, eq=lambda a, b: a == pytest.approx(b))
+
+
+def _pools(rng):
+    nominal = rng.randint(1, 80)
+    return _hosts(rng), nominal, rng.randint(1, 100), rng.choice([None, rng.randint(1, 200)])
+
+
+def test_a_pool_stays_inside_its_floor_ceiling_and_hard_cap(monkeypatch):
+    """Down-only unless the caller names a maximum (more hardware must not mean
+    more load on someone else's site); never under the caller's floor except
+    where BOT_MAX_WORKERS says less; never under one."""
+    def ceiling(case):
+        _, nominal, minimum, maximum = case
+        return nominal if maximum is None else max(maximum, minimum)
+
+    def cap(case):
+        return _positive((case[0][3] or "").strip() or None, int)
+
+    def lo(case):
+        floor = max(1, min(case[2], ceiling(case)))
+        return max(1, min(floor, cap(case) or floor))
+
+    def hi(case):
+        return min(ceiling(case), cap(case) or ceiling(case))
+
+    def pool(case):
+        _on(monkeypatch, case[0])
+        return capacity.workers(*case[1:])
+
+    P.bounded(pool, _pools, lo=lo, hi=hi)
+
+
+def test_a_timeout_only_ever_stretches_and_never_past_its_cap(monkeypatch):
+    """Shortening a budget on a fast box would invent failures; stretching one
+    without limit on a mis-detected box would hang a cycle for an hour."""
+    def cases(rng):
+        return _hosts(rng), _log(rng, 0.5, 600), rng.choice([capacity.MAX_TIMEOUT_STRETCH, rng.uniform(0, 5)])
+
+    def stretched(case):
+        _on(monkeypatch, case[0])
+        return capacity.timeout(case[1], maximum_multiplier=case[2])
+
+    P.bounded(stretched, cases, lo=lambda c: c[1] * (1 - 1e-12),
+              hi=lambda c: c[1] * min(capacity.MAX_TIMEOUT_STRETCH, max(1.0, c[2])) * (1 + 1e-12))
+
+
+def test_more_hardware_never_shrinks_a_pool_or_stretches_a_timeout(monkeypatch):
+    def bigger(rng):
+        small = (_log(rng, 0.05, 512), _log(rng, 0.05, 1024), None, None)
+        large = (small[0] * _log(rng, 1, 8), small[1] * _log(rng, 1, 8), None, None)
+        return small, large
+
+    nominal, minimum, maximum = 30, 2, 120
+
+    def pool(host):
+        _on(monkeypatch, host)
+        return capacity.workers(nominal, minimum, maximum)
+
+    def slack(host):                    # a shorter timeout is "more", so negate
+        _on(monkeypatch, host)
+        return -capacity.timeout(90)
+
+    P.monotonic(pool, bigger)
+    P.monotonic(slack, bigger)

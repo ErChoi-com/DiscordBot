@@ -143,7 +143,7 @@ def test_a_quiet_shard_is_not_reported_as_silent_every_minute():
                              "outstanding": 1.0 if gap == 0 else 0.0,
                              "interval": interval})
     assert lines == [], f"a quiet but healthy shard produced {lines}"
-    assert watch.silences == []
+    assert list(watch.silences) == []
 
 
 def test_a_healthy_cycle_read_from_real_stamps_leaves_no_beat_outstanding():
@@ -220,7 +220,7 @@ def test_a_silence_that_ends_is_measured_from_when_it_started():
     watch.step(150.0, {"recv_gap": 50.0, "outstanding": 49.0, "interval": interval})  # quiet since 100.0
     watch.step(180.0, {"recv_gap": 80.0, "outstanding": 79.0, "interval": interval})  # still quiet
     watch.step(181.0, {"recv_gap": 0.5, "outstanding": 0.0, "interval": interval})    # spoke at 180.5
-    assert watch.silences == [(pytest.approx(80.5), pytest.approx(49.0))]
+    assert list(watch.silences) == [(pytest.approx(80.5), pytest.approx(49.0))]
     assert "talking again after 80.5s of silence" in lines[-1]
 
 

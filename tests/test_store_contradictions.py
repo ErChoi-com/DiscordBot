@@ -164,7 +164,7 @@ def test_the_monitor_reads_the_same_store_ats_service_writes():
     from services import ats_service
 
     assert mon.DEAD_DIR.name == "dead_slugs"
-    assert mon.DEAD_DIR.resolve() == Path(ats_service._DEAD_SLUG_DIR).resolve()
+    assert mon.DEAD_DIR.resolve() == Path(ats_service._dead_book.folder).resolve()
     # And the same one the validator repairs, or the two halves of the fix
     # would be maintaining different files.
     assert mon.DEAD_DIR.resolve() == Path(v.DEAD_DIR).resolve()

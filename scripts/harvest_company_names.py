@@ -68,6 +68,9 @@ def fetch_text(url: str) -> str | None:
             if resp.status != 200 or not same_board(url, resp.geturl()):
                 return None
             return resp.read(MAX_BYTES).decode("utf-8", "replace")
+    except urllib.error.HTTPError as exc:
+        exc.close()  # a refusal still holds its response open until closed
+        return None
     except (urllib.error.URLError, OSError, ValueError):
         return None
 

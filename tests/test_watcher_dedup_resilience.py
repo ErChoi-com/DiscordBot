@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import shutil
 import sys
 import time
@@ -159,8 +160,8 @@ def test_restore_enabled_watchers_purges_missing_job_channel(tmp_path: Path, mon
         222: {"enabled": True},
     }
     store.channel_job_seen = {
-        111: {"https://example.invalid/a"},
-        222: {"https://example.invalid/b"},
+        111: {"https://example.invalid/a": None},
+        222: {"https://example.invalid/b": None},
     }
 
     manager = WatcherManager(client=_DummyClient(), config=_make_config(tmp_path), store=store, health=_health())
@@ -179,6 +180,75 @@ def test_restore_enabled_watchers_purges_missing_job_channel(tmp_path: Path, mon
     assert 222 in store.channel_job_settings
 
 
+def test_watchers_that_wake_together_scrape_a_gap_apart_and_a_lone_one_starts_at_once(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """The real _run_job_watcher loops, started together the way a restart
+    starts them. Only the board search is replaced; it records when it ran."""
+    together = [101, 202, 303]
+    late = 404
+    store = RuntimeStore(tmp_path / ".bot_state.json")
+    store.channel_job_settings = {
+        cid: {
+            "enabled": True, "sites": ["linkedin"], "keywords": f"kw {cid}", "location": "Canada",
+            "hours_old": 24, "results_wanted": 10, "radius_miles": 25, "role_filters": [],
+            "exclusion_terms": [], "semantic_threshold": 0.1, "refresh_seconds": 900,
+        }
+        for cid in [*together, late]
+    }
+    manager = WatcherManager(client=_DummyClient(), config=_make_config(tmp_path), store=store, health=_health())
+    gap = 0.4
+    slack = 0.1   # scheduler-thread pickup and Windows timer resolution
+    # The sizing has its own tests (test_scrape_stagger.py); here it is held
+    # at a test-sized gap so the turns themselves can be timed.
+    monkeypatch.setattr(manager, "job_scrape_gap", lambda: gap)
+
+    started: dict[int, float] = {}
+
+    def _fake_scrape(sites, keywords, *args, **kwargs):
+        started[int(keywords.split()[-1])] = time.monotonic()
+        return []
+
+    async def _exists(channel_id: int) -> bool:
+        return True
+
+    monkeypatch.setattr(manager, "_channel_exists", _exists)
+    monkeypatch.setattr(job_service, "scrape_job_postings", _fake_scrape)
+    monkeypatch.setattr(job_service, "semantic_filter_items", lambda items, *a, **k: list(items))
+
+    async def _wait_for(count: int) -> None:
+        deadline = time.monotonic() + 10
+        while len(started) < count and time.monotonic() < deadline:
+            await asyncio.sleep(0.01)
+
+    async def _scenario() -> tuple[float, float]:
+        launched = time.monotonic()
+        tasks = [asyncio.create_task(manager._run_job_watcher(cid)) for cid in together]
+        await _wait_for(len(together))
+        # Quiet for longer than a gap: the next watcher has nobody ahead of it.
+        await asyncio.sleep(gap + slack)
+        late_launch = time.monotonic()
+        tasks.append(asyncio.create_task(manager._run_job_watcher(late)))
+        await _wait_for(len(together) + 1)
+        for task in tasks:   # each is in its 900 s refresh sleep by now
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        return launched, late_launch
+
+    launched, late_launch = asyncio.run(_scenario())
+
+    assert set(started) == {*together, late}, f"only {sorted(started)} scraped"
+    order = sorted(together, key=started.__getitem__)
+    assert order == together, "turns go in arrival order"
+    starts = [started[cid] for cid in order]
+    assert starts[0] - launched < slack, "the first watcher must not wait"
+    for earlier, later in zip(starts, starts[1:]):
+        assert later - earlier >= gap - slack, f"scrapes {later - earlier:.3f}s apart, gap is {gap}s"
+    # Spaced by the gap, not queued behind anything else.
+    assert starts[-1] - starts[0] < 2 * gap + 4 * slack
+    assert started[late] - late_launch < slack, "a watcher with an empty queue starts at once"
+
+
 def test_restore_keeps_missing_disabled_job_channel(tmp_path: Path, monkeypatch) -> None:
     state_path = tmp_path / ".bot_state.json"
     store = RuntimeStore(state_path)
@@ -187,8 +257,8 @@ def test_restore_keeps_missing_disabled_job_channel(tmp_path: Path, monkeypatch)
         222: {"enabled": True},
     }
     store.channel_job_seen = {
-        111: {"https://example.invalid/stale"},
-        222: {"https://example.invalid/live"},
+        111: {"https://example.invalid/stale": None},
+        222: {"https://example.invalid/live": None},
     }
 
     manager = WatcherManager(client=_DummyClient(), config=_make_config(tmp_path), store=store, health=_health())
@@ -247,7 +317,7 @@ def test_purge_deleted_job_channel_removes_dedup_directory(tmp_path: Path) -> No
     state_path = tmp_path / ".bot_state.json"
     store = RuntimeStore(state_path)
     store.channel_job_settings = {333: {"enabled": True}}
-    store.channel_job_seen = {333: {"https://example.invalid/job"}}
+    store.channel_job_seen = {333: {"https://example.invalid/job": None}}
 
     manager = WatcherManager(client=_DummyClient(), config=_make_config(tmp_path), store=store, health=_health())
     listing_file = manager._dedup_listing_file(333, "job")
@@ -669,6 +739,44 @@ def test_job_watcher_records_seen_and_dedup_only_after_successful_send(tmp_path:
 
     listing_file = manager._dedup_listing_file(channel_id, "job")
     assert job_service.is_message_duplicate(channel.sent[0], listing_file, months_threshold=2) is True
+
+
+def test_a_full_seen_list_forgets_its_oldest_links_and_keeps_the_new_one(tmp_path: Path, monkeypatch) -> None:
+    # A set trimmed with pop() dropped arbitrary links, the one just sent
+    # included, so that posting could be sent again on the next scrape.
+    store = RuntimeStore(tmp_path / ".bot_state.json")
+    channel_id = 345678
+    store.channel_job_settings = {
+        channel_id: {
+            "enabled": True, "sites": ["all"], "keywords": "electrical intern", "location": "Canada",
+            "hours_old": 24, "results_wanted": 10, "radius_miles": 25, "role_filters": ["internship"],
+            "exclusion_terms": [], "semantic_threshold": 0.1, "refresh_seconds": 60,
+        }
+    }
+    old = [f"https://example.invalid/old/{n}" for n in range(1, 6)]
+    store.channel_job_seen = {channel_id: dict.fromkeys(old)}
+    new = "https://example.invalid/job/new"
+
+    channel = _SendableChannel(fail_send=False)
+    manager = WatcherManager(client=_ChannelClient(channel), config=_make_config(tmp_path), store=store, health=_health())
+
+    async def _noop_channel_exists(channel_id: int) -> bool:
+        return True
+
+    monkeypatch.setattr(manager, "_channel_exists", _noop_channel_exists)
+    monkeypatch.setattr(job_service, "scrape_job_postings", lambda *a, **k: [{
+        "site_label": "Glassdoor", "title": "Intern - Controls Engineer (Human Computer Lab, Toronto, ON)",
+        "link": new, "company": "Human Computer Lab", "location": "Toronto, ON",
+    }])
+    monkeypatch.setattr(job_service, "semantic_filter_items", lambda items, *args, **kwargs: list(items))
+    monkeypatch.setattr(job_service, "DEDUP_SEEN_LINKS_CAP", 3)
+
+    asyncio.run(_drive_one_job_watcher_iteration(manager, store, channel_id))
+
+    assert channel.sent, "the new posting must go out"
+    assert list(store.channel_job_seen[channel_id]) == [old[3], old[4], new]
+    saved = json.loads((tmp_path / ".bot_state.json").read_text(encoding="utf-8"))
+    assert saved["channel_job_seen"][str(channel_id)] == [old[3], old[4], new], "the order survives a save"
 
 
 def test_job_watcher_does_not_record_seen_or_dedup_when_send_fails(tmp_path: Path, monkeypatch) -> None:

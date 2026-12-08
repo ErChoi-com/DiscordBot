@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow">
+<meta name="referrer" content="no-referrer">
+<title>Apply queue</title>
+<style>
+  body { font: 16px/1.5 system-ui, sans-serif; max-width: 640px; margin: 48px auto; padding: 0 16px; }
+  code { word-break: break-all; }
+</style>
+</head>
+<body>
+<h1>Apply queue</h1>
+<p id="msg">Finding the queue's current address…</p>
+<script>
+// The permanent address of a job watcher's apply queue: /apply/#<key>.
+// The key stays after the "#", which browsers never send to any server, so it
+// is in neither this site's repository nor its logs. The queue's host is a
+// Cloudflare quick tunnel that changes whenever the bot restarts; the bot
+// writes the current one to a gist, read here through GitHub's API (uncached).
+(async () => {
+  const GIST = "__GIST_ID__";
+  const FILE = "apply-endpoint.json";
+  const msg = document.getElementById("msg");
+  const key = location.hash.slice(1);
+  if (!/^[A-Za-z0-9_-]{20,100}$/.test(key)) {
+    msg.textContent = "This address is missing its key.";
+    return;
+  }
+  try {
+    const res = await fetch(`https://api.github.com/gists/${GIST}`, { cache: "no-store" });
+    const raw = (await res.json()).files[FILE].content;
+    const host = JSON.parse(raw).host;
+    if (!host || !/^https:\/\/[a-z0-9-]+\.trycloudflare\.com$/.test(host)) {
+      msg.textContent = "The queue is offline right now (the bot is stopped or its endpoint is off). Try again later.";
+      return;
+    }
+    const target = `${host}/q/${key}/`;
+    msg.innerHTML = "Opening the queue: <a></a>";
+    msg.querySelector("a").href = target;
+    msg.querySelector("a").textContent = target;
+    location.replace(target);
+  } catch (e) {
+    msg.textContent = "Could not look up the queue's address: " + e;
+  }
+})();
+</script>
+</body>
+</html>

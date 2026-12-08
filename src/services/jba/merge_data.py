@@ -1044,25 +1044,88 @@ def iter_daily_log(date_str: str) -> Iterator[dict[str, Any]]:
     A day in the DB is 50-60k postings, ~800MB once parsed. A caller that keeps
     a few of them should filter this stream instead of building that list.
     """
-    conn = _get_conn()
+    for _row_id, record in iter_day_rows(date_str):
+        yield record
+
+
+def iter_day_rows(
+    date_str: str, conn: sqlite3.Connection | None = None,
+) -> Iterator[tuple[int | None, dict[str, Any]]]:
+    """iter_daily_log with each job's jobs.db id (None for a zipped day).
+
+    `conn` lets a reader outside the bot pass its own read-only connection
+    (`file:...?mode=ro`); the default is this thread's writable one."""
+    conn = conn or _get_conn()
     cursor = conn.execute(
-        "SELECT data FROM jobs WHERE date_key = ? ORDER BY scraped_at",
+        "SELECT id, data FROM jobs WHERE date_key = ? ORDER BY scraped_at",
         (date_str,),
     )
     found = False
     try:
-        for (blob,) in cursor:
+        for row_id, blob in cursor:
             found = True
             try:
                 record = json.loads(blob)
             except Exception:
                 continue
-            yield record
+            yield row_id, record
     finally:
         # An abandoned stream must not leave its read transaction open.
         cursor.close()
     if not found:
-        yield from _load_zipped_day(date_str)
+        for record in _load_zipped_day(date_str):
+            yield None, record
+
+
+def iter_db_day_rows_after(
+    date_str: str, after_id: int, conn: sqlite3.Connection | None = None,
+) -> Iterator[tuple[int, str]]:
+    """One day's jobs.db rows with an id above `after_id`, as (id, raw json).
+
+    Rows are only ever inserted, under an AUTOINCREMENT id, so `id > after_id`
+    is exactly what was logged since a reader last looked. Never falls back
+    to a zipped day: a caller that indexes the live DB asks for that itself.
+    The payload stays raw so the caller decides what it is worth parsing.
+    """
+    conn = conn or _get_conn()
+    cursor = conn.execute(
+        "SELECT id, data FROM jobs WHERE date_key = ? AND id > ? ORDER BY id",
+        (date_str, after_id),
+    )
+    try:
+        yield from cursor
+    finally:
+        cursor.close()
+
+
+def day_in_db(date_str: str, conn: sqlite3.Connection | None = None) -> bool:
+    """Whether jobs.db still holds any row for the day (the weekly archive
+    moves whole days out to a zip)."""
+    conn = conn or _get_conn()
+    return conn.execute("SELECT 1 FROM jobs WHERE date_key = ? LIMIT 1", (date_str,)).fetchone() is not None
+
+
+def load_rows_by_id(row_ids: list[int], conn: sqlite3.Connection | None = None) -> list[dict[str, Any]]:
+    """The jobs with these jobs.db ids, parsed, in the order asked for.
+
+    Ids that are gone (a week archived since they were indexed) are skipped.
+    """
+    if not row_ids:
+        return []
+    conn = conn or _get_conn()
+    found: dict[int, dict[str, Any]] = {}
+    chunk = 500  # well under SQLite's bound-parameter limit
+    for start in range(0, len(row_ids), chunk):
+        part = row_ids[start:start + chunk]
+        marks = ",".join("?" for _ in part)
+        for row_id, blob in conn.execute(f"SELECT id, data FROM jobs WHERE id IN ({marks})", part):
+            try:
+                record = json.loads(blob)
+            except (json.JSONDecodeError, TypeError):
+                continue
+            if isinstance(record, dict):
+                found[row_id] = record
+    return [found[i] for i in row_ids if i in found]
 
 
 def _load_zipped_day(date_str: str) -> list[dict[str, Any]]:
@@ -1105,21 +1168,24 @@ def _load_zipped_day(date_str: str) -> list[dict[str, Any]]:
     return []
 
 
-def daily_log_count(date_str: str | None = None) -> int:
+def daily_log_count(date_str: str | None = None, conn: sqlite3.Connection | None = None) -> int:
+    """`conn` as in iter_day_rows."""
     date_str = date_str or _today_str()
-    conn = _get_conn()
+    conn = conn or _get_conn()
     row = conn.execute(
         "SELECT COUNT(*) FROM jobs WHERE date_key = ?", (date_str,),
     ).fetchone()
     count = row[0] if row else 0
     if count > 0:
         return count
-    return len(load_daily_log(date_str))
+    return len(_load_zipped_day(date_str))
 
 
-def list_log_dates() -> list[str]:
-    """Return available log dates (DB + weekly/monthly zip archives), most recent first."""
-    conn = _get_conn()
+def list_log_dates(conn: sqlite3.Connection | None = None) -> list[str]:
+    """Return available log dates (DB + weekly/monthly zip archives), most recent first.
+
+    `conn` as in iter_day_rows."""
+    conn = conn or _get_conn()
     dates: set[str] = {
         r[0] for r in conn.execute("SELECT DISTINCT date_key FROM jobs")
     }

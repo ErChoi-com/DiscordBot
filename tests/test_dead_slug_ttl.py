@@ -11,6 +11,7 @@ from datetime import date, timedelta
 
 import pytest
 
+from services import ats_dead_slugs
 from services import ats_service
 
 
@@ -22,12 +23,12 @@ def _is_recorded(platform: str, slug: str) -> bool:
     DEAD_SLUG_RECHECK_DAYS. These TTL tests are about retention of the record.
     """
     ats_service._is_dead(platform, slug)   # force the lazy file load
-    return slug in ats_service._dead_slug_dates.get(platform, {})
+    return slug in ats_service._dead_book.dates.get(platform, {})
 
 
 @pytest.fixture(autouse=True)
 def _isolated_dead_slugs(tmp_path, monkeypatch):
-    monkeypatch.setattr(ats_service, "_DEAD_SLUG_DIR", tmp_path)
+    monkeypatch.setattr(ats_service._dead_book, "folder", tmp_path)
     ats_service.clear_dead_slugs()
     yield
     ats_service.clear_dead_slugs()
@@ -49,12 +50,12 @@ def test_expired_slug_is_repurged_even_when_no_new_deaths_occurred(tmp_path):
     fresh deaths was never purged -- its expired entries survived forever and
     those companies were never re-probed.
     """
-    stale = _days_ago(ats_service.DEAD_SLUG_TTL_DAYS + 10)
+    stale = _days_ago(ats_dead_slugs.DEAD_SLUG_TTL_DAYS + 10)
     _write_dead_file(tmp_path, ats_service.GREENHOUSE, {"revived-co": stale})
 
     # Load the file (as a scrape would) without marking anything newly dead.
     assert _is_recorded(ats_service.GREENHOUSE, "revived-co") is True
-    assert ats_service._dead_slugs_dirty == set(), "no new deaths were recorded"
+    assert ats_service._dead_book.dirty == set(), "no new deaths were recorded"
 
     ats_service.flush_dead_slugs()
 
@@ -66,7 +67,7 @@ def test_expired_slug_is_repurged_even_when_no_new_deaths_occurred(tmp_path):
 def test_expired_slug_removal_is_persisted_to_disk(tmp_path):
     """Purging in memory but not writing the file would resurrect the slug on
     the next process start."""
-    stale = _days_ago(ats_service.DEAD_SLUG_TTL_DAYS + 10)
+    stale = _days_ago(ats_dead_slugs.DEAD_SLUG_TTL_DAYS + 10)
     _write_dead_file(tmp_path, ats_service.LEVER, {"revived-co": stale})
 
     ats_service._is_dead(ats_service.LEVER, "revived-co")
@@ -78,7 +79,7 @@ def test_expired_slug_removal_is_persisted_to_disk(tmp_path):
 
 def test_unexpired_slug_is_kept(tmp_path):
     """The TTL must not evict entries that are still within their window."""
-    fresh = _days_ago(max(1, ats_service.DEAD_SLUG_TTL_DAYS - 10))
+    fresh = _days_ago(max(1, ats_dead_slugs.DEAD_SLUG_TTL_DAYS - 10))
     _write_dead_file(tmp_path, ats_service.GREENHOUSE, {"still-dead": fresh})
 
     ats_service._is_dead(ats_service.GREENHOUSE, "still-dead")
@@ -97,12 +98,12 @@ def test_newly_marked_slug_is_saved(tmp_path):
 
 
 def test_flush_survives_a_platform_with_no_lookup_set(tmp_path):
-    """_purge_expired_dead_slugs indexes the fast-lookup dict. If a platform is
+    """DeadSlugBook._purge_expired indexes the fast-lookup dict. If a platform is
     present in the date map but absent from that dict, a bare index would raise
     and abort the whole flush -- losing every save queued behind it."""
-    stale = _days_ago(ats_service.DEAD_SLUG_TTL_DAYS + 10)
-    ats_service._dead_slug_dates[ats_service.ICIMS] = {"orphan-co": stale}
-    ats_service._dead_slugs.pop(ats_service.ICIMS, None)   # lookup set missing
+    stale = _days_ago(ats_dead_slugs.DEAD_SLUG_TTL_DAYS + 10)
+    ats_service._dead_book.dates[ats_service.ICIMS] = {"orphan-co": stale}
+    ats_service._dead_book.slugs.pop(ats_service.ICIMS, None)   # lookup set missing
 
     ats_service._mark_dead(ats_service.WORKDAY, "gone-co")  # queued behind it
 
@@ -114,10 +115,10 @@ def test_flush_survives_a_platform_with_no_lookup_set(tmp_path):
 
 def test_flush_clears_the_dirty_set(tmp_path):
     ats_service._mark_dead(ats_service.GREENHOUSE, "gone-co")
-    assert ats_service._dead_slugs_dirty
+    assert ats_service._dead_book.dirty
 
     ats_service.flush_dead_slugs()
-    assert ats_service._dead_slugs_dirty == set()
+    assert ats_service._dead_book.dirty == set()
 
 
 # ---------------------------------------------------------------------------

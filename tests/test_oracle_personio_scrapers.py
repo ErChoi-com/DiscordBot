@@ -332,7 +332,7 @@ def test_a_slow_careers_page_costs_the_fan_out_neither_rows_nor_time(_fanout, mo
     finally:
         release.set()
     assert len(rows) == 1
-    assert A.LAST_FANOUT["oracle"] == {"submitted": 1, "completed": 1}
+    assert A.LAST_FANOUT["oracle"].items() >= {"submitted": 1, "completed": 1}.items()  # plus its stamp
     assert elapsed < 5, f"waited out the careers page: {elapsed:.1f}s"
 
 

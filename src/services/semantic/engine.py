@@ -135,11 +135,11 @@ class SemanticEngine:
         self._max_cache_entries: int = 4096
 
         # Anchors are embedded once at 768 and sliced + renormalised per width.
-        self._master_anchors: dict[str, tuple[np.ndarray, list[str]]] = {}
-        self._cached_anchor_slices: dict[tuple[str, int], tuple[np.ndarray, list[str]]] = {}
+        self._master_anchors: dict[str, tuple[np.ndarray, list[str]]] = {}  # quality: allow QD004 (bounded: one per anchor set)
+        self._cached_anchor_slices: dict[tuple[str, int], tuple[np.ndarray, list[str]]] = {}  # quality: allow QD004 (bounded: anchor sets x embedding dims)
 
         # Trained Matryoshka heads: task -> W in R^{C x 768}, b in R^C, labels
-        self._task_weights: dict[str, dict[str, Any]] = {}
+        self._task_weights: dict[str, dict[str, Any]] = {}  # quality: allow QD004 (bounded: one per head task)
         self._sliced_task_weights_cache: dict[tuple[str, int], tuple[np.ndarray, np.ndarray, list[str]]] = {}
 
         self._load_default_task_weights()

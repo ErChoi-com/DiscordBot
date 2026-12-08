@@ -11,7 +11,7 @@ from dataclasses import replace
 
 import pytest
 
-from services.resumes import listing
+from services.resumes import providers, resume_writer
 from services.resumes.configkey import GeminiSettings
 from services.resumes.structured import (
     StructuredSelection,
@@ -135,7 +135,7 @@ def test_prompt_carries_listing_owned_skills_labels_and_bullets(catalog) -> None
 def test_prompt_omits_bullets_block_when_no_bullet_text(catalog) -> None:
     prompt = build_skills_rewrite_prompt(catalog, "Backend Engineer", "Build APIs.", "", [])
     assert prompt is not None
-    assert "Resume content this Skills section supports" not in prompt
+    assert "<resume_content>\n" not in prompt
 
 
 def test_prompt_trims_long_job_description_instead_of_sending_it_whole(catalog) -> None:
@@ -258,13 +258,13 @@ def test_prompt_includes_jd_inject_tools_block_when_present(catalog) -> None:
     )
     assert prompt is not None
     assert "Kubernetes" in prompt
-    assert "NOT in\nthe candidate's owned list" in prompt
+    assert "<listing_tools>\nKubernetes\n</listing_tools>" in prompt
 
 
 def test_prompt_omits_jd_inject_tools_block_when_absent(catalog) -> None:
     prompt = build_skills_rewrite_prompt(catalog, "Backend Engineer", "Build APIs.", "", [])
     assert prompt is not None
-    assert "NOT in\nthe candidate's owned list" not in prompt
+    assert "<listing_tools>\n" not in prompt
 
 
 def test_apply_rewrite_drops_invented_skill_not_in_owned_list() -> None:
@@ -421,7 +421,7 @@ def test_render_llm_rewrite_lets_llm_place_a_jd_injected_tool_directly(catalog) 
     assert "Terraform" in tools
 
 
-# ── listing._llm_rewrite_skills (provider loop) ──────────────────────────────
+# ── resume_writer._llm_rewrite_skills (provider loop) ────────────────────────
 
 
 def test_llm_rewrite_skills_success_via_fake_provider(catalog, monkeypatch) -> None:
@@ -431,8 +431,8 @@ def test_llm_rewrite_skills_success_via_fake_provider(catalog, monkeypatch) -> N
         seen_prompts.append(prompt)
         return json.dumps({"skills": {"Languages:": ["Python", "SQL"], "Tools:": ["Docker", "Git"]}})
 
-    monkeypatch.setattr(listing, "_generate_with_gemini", fake_gemini)
-    status, skills = listing._llm_rewrite_skills(
+    monkeypatch.setattr(providers, "_generate_with_gemini", fake_gemini)
+    status, skills = resume_writer._llm_rewrite_skills(
         _settings(), catalog, "Backend Engineer", "Build APIs with Python.",
         "Built REST APIs in Python.", ["python"], None,
     )
@@ -451,8 +451,8 @@ def test_llm_rewrite_skills_skipped_when_no_skill_anchors(catalog, monkeypatch) 
         called = True
         return "{}"
 
-    monkeypatch.setattr(listing, "_generate_with_gemini", fake_gemini)
-    status, skills = listing._llm_rewrite_skills(
+    monkeypatch.setattr(providers, "_generate_with_gemini", fake_gemini)
+    status, skills = resume_writer._llm_rewrite_skills(
         _settings(), catalog, "Backend Engineer", "Build APIs.", "", [], None
     )
     assert status == "skipped"
@@ -464,8 +464,8 @@ def test_llm_rewrite_skills_fail_open_when_all_providers_fail(catalog, monkeypat
     def broken_gemini(*args, **kwargs):
         raise RuntimeError("provider down")
 
-    monkeypatch.setattr(listing, "_generate_with_gemini", broken_gemini)
-    status, skills = listing._llm_rewrite_skills(
+    monkeypatch.setattr(providers, "_generate_with_gemini", broken_gemini)
+    status, skills = resume_writer._llm_rewrite_skills(
         _settings(), catalog, "Backend Engineer", "Build APIs.", "", [], None
     )
     assert status.startswith("failed:")
@@ -474,9 +474,9 @@ def test_llm_rewrite_skills_fail_open_when_all_providers_fail(catalog, monkeypat
 
 def test_llm_rewrite_skills_malformed_response_fails_open(catalog, monkeypatch) -> None:
     monkeypatch.setattr(
-        listing, "_generate_with_gemini", lambda *a, **k: json.dumps({"keywords": ["alpha"]})
+        providers, "_generate_with_gemini", lambda *a, **k: json.dumps({"keywords": ["alpha"]})
     )
-    status, skills = listing._llm_rewrite_skills(
+    status, skills = resume_writer._llm_rewrite_skills(
         _settings(), catalog, "Backend Engineer", "Build APIs.", "", [], None
     )
     assert status.startswith("failed:")
@@ -505,8 +505,8 @@ def test_llm_rewrite_skills_accepts_listing_sourced_items_in_strong_aggressive(
             return json.dumps({"skills": {"Languages:": ["Rust", "Go"]}})  # entirely invented
         return json.dumps({"skills": {"Languages:": ["Python", "SQL"]}})  # valid, from gemini
 
-    monkeypatch.setattr(listing, "_generate_with_gemini", fake_gemini)
-    status, skills = listing._llm_rewrite_skills(
+    monkeypatch.setattr(providers, "_generate_with_gemini", fake_gemini)
+    status, skills = resume_writer._llm_rewrite_skills(
         _settings(), catalog, "Backend Engineer", "Build APIs.", "", [], None
     )
     assert status == "ok:gemini-flash"
@@ -519,10 +519,10 @@ def test_llm_rewrite_skills_all_providers_return_only_invented_items(catalog, mo
     # fully invented response is rejected by every provider and the call fails.
     catalog.render_config = replace(catalog.render_config, strong_aggressive=False)
     monkeypatch.setattr(
-        listing, "_generate_with_gemini",
+        providers, "_generate_with_gemini",
         lambda *a, **k: json.dumps({"skills": {"Languages:": ["Rust"]}}),
     )
-    status, skills = listing._llm_rewrite_skills(
+    status, skills = resume_writer._llm_rewrite_skills(
         _settings(), catalog, "Backend Engineer", "Build APIs.", "", [], None
     )
     assert status.startswith("failed:")
@@ -541,8 +541,8 @@ def test_llm_rewrite_skills_caches_validated_response_and_skips_next_call(
         call_count += 1
         return json.dumps({"skills": {"Languages:": ["Python", "SQL"]}})
 
-    monkeypatch.setattr(listing, "_generate_with_gemini", fake_gemini)
-    status1, skills1 = listing._llm_rewrite_skills(
+    monkeypatch.setattr(providers, "_generate_with_gemini", fake_gemini)
+    status1, skills1 = resume_writer._llm_rewrite_skills(
         _settings(), catalog, "Backend Engineer", "Build APIs.", "", [], None, cache_path=cache_path
     )
     assert status1 == "ok:gemini-flash"
@@ -553,8 +553,8 @@ def test_llm_rewrite_skills_caches_validated_response_and_skips_next_call(
     def unreachable_provider(*args, **kwargs):
         raise AssertionError("provider must not be called on a cache hit")
 
-    monkeypatch.setattr(listing, "_generate_with_gemini", unreachable_provider)
-    status2, skills2 = listing._llm_rewrite_skills(
+    monkeypatch.setattr(providers, "_generate_with_gemini", unreachable_provider)
+    status2, skills2 = resume_writer._llm_rewrite_skills(
         _settings(), catalog, "Backend Engineer", "Build APIs.", "", [], None, cache_path=cache_path
     )
     assert status2 == "ok:cache"
@@ -565,7 +565,7 @@ def test_llm_rewrite_skills_caches_validated_response_and_skips_next_call(
 def test_llm_rewrite_skills_ignores_cache_entry_with_no_valid_items(catalog, tmp_path, monkeypatch) -> None:
     """A cache poisoned by an old fully-invented response must not block a
     fresh, valid attempt — cache trust uses the same bar as live acceptance."""
-    from services.resumes.listing import _store_cached_selection
+    from services.resumes.resume_writer import _store_cached_selection
 
     # Non-strong-aggressive: cache trust uses the ownership bar, same as live.
     catalog.render_config = replace(catalog.render_config, strong_aggressive=False)
@@ -573,10 +573,10 @@ def test_llm_rewrite_skills_ignores_cache_entry_with_no_valid_items(catalog, tmp
     _store_cached_selection(cache_path, json.dumps({"skills": {"Languages:": ["Rust"]}}), "gemini")
 
     monkeypatch.setattr(
-        listing, "_generate_with_gemini",
+        providers, "_generate_with_gemini",
         lambda *a, **k: json.dumps({"skills": {"Languages:": ["Python"]}}),
     )
-    status, skills = listing._llm_rewrite_skills(
+    status, skills = resume_writer._llm_rewrite_skills(
         _settings(), catalog, "Backend Engineer", "Build APIs.", "", [], None, cache_path=cache_path
     )
     assert status == "ok:gemini-flash"

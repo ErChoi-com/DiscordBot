@@ -70,8 +70,12 @@ def test_an_exclusive_writer_is_what_the_retry_is_for(geo_file: Path):
     holder = sqlite3.connect(geo_file)
     holder.execute("BEGIN EXCLUSIVE")
     try:
-        with pytest.raises(sqlite3.OperationalError):
-            geo_db._open(geo_file).execute("SELECT COUNT(*) FROM geo_cities").fetchone()
+        blocked = geo_db._open(geo_file)
+        try:
+            with pytest.raises(sqlite3.OperationalError):
+                blocked.execute("SELECT COUNT(*) FROM geo_cities").fetchone()
+        finally:
+            blocked.close()
     finally:
         holder.rollback()
         holder.close()

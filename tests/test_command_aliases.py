@@ -4,6 +4,9 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+
+from quality import properties as P  # noqa: E402
 
 import commands.handlers as handlers_module
 from commands.handlers import (
@@ -69,75 +72,51 @@ def test_extract_command_payload_supports_resumebuild_aliases() -> None:
     assert _extract_command_payload("/ernestresume", CMD_RESUME) == ""
 
 
-def test_extract_aggressive_flag_detects_and_strips_trailing_flag() -> None:
-    content, aggressive, strong = _extract_aggressiveness_flags(".resumebuild --aggressive")
-    assert aggressive is True
-    assert strong is False
-    assert content == ".resumebuild"
+# Words a target can hold, including one that only looks like a flag.
+_TARGET_WORDS = ["ricky", "disappoints", "shane", "--aggressiveperson", "Ünï", "o'neil", "x-y", "strongly"]
+_FLAGS = {"": (False, False), "--aggressive": (True, False), "--strongaggressive": (True, True)}
+_STEERS = ["lead with the embedded work", "keep it  to\none page", "emphasise the tutoring",
+           "see https://en.wikipedia.org/wiki/Foo_(bar) for tone", "avoid sounding --aggressive in the summary"]
 
 
-def test_extract_aggressive_flag_preserves_target_before_flag() -> None:
-    content, aggressive, strong = _extract_aggressiveness_flags(".resumebuild ricky disappoints --aggressive")
-    assert aggressive is True
-    assert strong is False
-    assert content == ".resumebuild ricky disappoints"
+def _resume_command(rng):
+    """A .resumebuild line as people type it: a target of zero to three words,
+    at most one mode flag in any case, up to two (steers), each anywhere."""
+    words = rng.sample(_TARGET_WORDS, rng.randint(0, 3))
+    flag = rng.choice(sorted(_FLAGS))
+    tokens = list(words)
+    if flag:
+        tokens.insert(rng.randint(0, len(tokens)), rng.choice([str.lower, str.upper, str.title])(flag))
+    steers = rng.sample(_STEERS, rng.randint(0, 2))
+    for steer in steers:
+        tokens.insert(rng.randint(0, len(tokens)), f"({steer})")
+    in_order = [s for tok in tokens for s in steers if tok == f"({s})"]
+    return ".resumebuild " + " ".join(tokens), words, _FLAGS[flag], in_order
 
 
-def test_extract_aggressive_flag_preserves_target_after_flag() -> None:
-    content, aggressive, strong = _extract_aggressiveness_flags(".resumebuild --aggressive ricky disappoints")
-    assert aggressive is True
-    assert strong is False
-    assert content == ".resumebuild ricky disappoints"
+def test_a_resume_command_parses_into_its_target_mode_and_steers() -> None:
+    """Steers come out first (a flag inside one must not count), then the
+    flag; what is left is exactly the target, whatever order it was typed in.
+    One rule in place of the nine examples that each placed the flag or steer
+    somewhere else."""
+    def parse(raw):
+        content, directive = _extract_llm_directive(raw)
+        content, aggressive, strong = _extract_aggressiveness_flags(content)
+        return _extract_command_payload(content, CMD_RESUME), (aggressive, strong), directive
+
+    def holds(case, parsed):
+        _, words, flags, steers = case
+        target, got_flags, directive = parsed
+        assert target == " ".join(words)
+        assert got_flags == flags
+        assert directive == "; ".join(" ".join(s.split()) for s in steers)
+    P.postcondition(lambda case: parse(case[0]), _resume_command, holds, seeds=range(1500))
 
 
-def test_extract_aggressive_flag_case_insensitive() -> None:
-    content, aggressive, strong = _extract_aggressiveness_flags(".resumebuild --AGGRESSIVE")
-    assert aggressive is True
-    assert strong is False
-    assert content == ".resumebuild"
-
-
-def test_extract_aggressive_flag_absent_leaves_content_untouched() -> None:
-    content, aggressive, strong = _extract_aggressiveness_flags(".resumebuild ricky disappoints")
-    assert aggressive is False
-    assert strong is False
-    assert content == ".resumebuild ricky disappoints"
-
-
-def test_extract_aggressive_flag_does_not_match_as_substring_of_a_name() -> None:
-    content, aggressive, strong = _extract_aggressiveness_flags(".resumebuild --aggressiveperson")
-    assert aggressive is False
-    assert strong is False
-    assert content == ".resumebuild --aggressiveperson"
-
-
-def test_aggressive_flag_strip_composes_with_target_payload_extraction() -> None:
-    content, aggressive, strong = _extract_aggressiveness_flags(".resumebuild ricky disappoints --aggressive")
-    assert aggressive is True
-    assert strong is False
+def test_a_steer_cut_from_the_middle_of_a_name_leaves_the_name_whole() -> None:
+    content, directive = _extract_llm_directive(".resumebuild ricky (more figures) disappoints")
     assert _extract_command_payload(content, CMD_RESUME) == "ricky disappoints"
-
-
-def test_strong_aggressive_flag_detected_and_stripped() -> None:
-    content, aggressive, strong = _extract_aggressiveness_flags(".resumebuild --strongaggressive")
-    assert aggressive is True
-    assert strong is True
-    assert content == ".resumebuild"
-
-
-def test_strong_aggressive_does_not_collide_with_aggressive() -> None:
-    content, aggressive, strong = _extract_aggressiveness_flags(".resumebuild --strongaggressive")
-    assert strong is True
-    content2, aggressive2, strong2 = _extract_aggressiveness_flags(".resumebuild --aggressive")
-    assert strong2 is False
-    assert aggressive2 is True
-
-
-def test_strong_aggressive_preserves_target() -> None:
-    content, aggressive, strong = _extract_aggressiveness_flags(".resumebuild ricky --strongaggressive")
-    assert strong is True
-    assert aggressive is True
-    assert content == ".resumebuild ricky"
+    assert directive == "more figures"
 
 
 def test_extract_llm_directive_captures_and_strips_parenthesised_span() -> None:
@@ -154,33 +133,6 @@ def test_extract_llm_directive_absent_leaves_content_untouched() -> None:
     assert content == ".resumebuild ricky disappoints"
 
 
-def test_extract_llm_directive_preserves_target_on_either_side() -> None:
-    """The remaining text is read as a username, so it must survive intact."""
-    for raw in (
-        ".resumebuild ricky (emphasise the tutoring)",
-        ".resumebuild (emphasise the tutoring) ricky",
-    ):
-        content, directive = _extract_llm_directive(raw)
-        assert directive == "emphasise the tutoring"
-        assert _extract_command_payload(content, ".resumebuild") == "ricky"
-
-
-def test_extract_llm_directive_composes_with_aggressiveness_flags() -> None:
-    content, aggressive, strong = _extract_aggressiveness_flags(
-        ".resumebuild ricky --strongaggressive (keep it to one page)"
-    )
-    content, directive = _extract_llm_directive(content)
-    assert (aggressive, strong) == (True, True)
-    assert directive == "keep it to one page"
-    assert _extract_command_payload(content, ".resumebuild") == "ricky"
-
-
-def test_extract_llm_directive_collapses_whitespace_across_newlines() -> None:
-    content, directive = _extract_llm_directive(".resumebuild (first  steer\nhere)")
-    assert directive == "first steer here"
-    assert content.strip() == ".resumebuild"
-
-
 def test_extract_llm_directive_consumes_nested_parens_whole() -> None:
     """A parenthesised URL must not leave residue that becomes a username.
 
@@ -193,30 +145,11 @@ def test_extract_llm_directive_consumes_nested_parens_whole() -> None:
     assert _extract_command_payload(content, ".resumebuild") == ""
 
 
-def test_extract_llm_directive_takes_every_group_and_keeps_the_target() -> None:
-    content, directive = _extract_llm_directive(".resumebuild (emphasis) ricky (extra)")
-    assert directive == "emphasis; extra"
-    assert _extract_command_payload(content, ".resumebuild") == "ricky"
-
-
 def test_extract_llm_directive_treats_unclosed_paren_as_directive() -> None:
     """Silently ignoring an unclosed "(" left the whole span as a username."""
     content, directive = _extract_llm_directive(".resumebuild (lead with embedded")
     assert directive == "lead with embedded"
     assert _extract_command_payload(content, ".resumebuild") == ""
-
-
-def test_directive_extraction_runs_before_flag_stripping() -> None:
-    """A flag written INSIDE the steer must not switch the mode on.
-
-    The flag parser is a whole-message regex, so extraction order is the whole
-    guard here.
-    """
-    raw = ".resumebuild (avoid sounding --aggressive in the summary)"
-    content, directive = _extract_llm_directive(raw)
-    content, aggressive, strong = _extract_aggressiveness_flags(content)
-    assert directive == "avoid sounding --aggressive in the summary"
-    assert (aggressive, strong) == (False, False)
 
 
 def test_extract_llm_directive_is_length_bounded() -> None:
@@ -331,19 +264,32 @@ def test_best_jobs_payload_defaults_to_a_day_of_the_owner_profile() -> None:
     assert parse_best_jobs_payload("") == ("day", 10, None, True, None)
 
 
-def test_best_jobs_payload_reads_window_count_and_profile_in_any_order() -> None:
-    """Tokens are identified by shape, so the user need not remember an order."""
-    assert parse_best_jobs_payload("week 15") == ("week", 15, None, True, None)
-    assert parse_best_jobs_payload("15 week") == ("week", 15, None, True, None)
-    assert parse_best_jobs_payload("week 15 ricky") == ("week", 15, "ricky", True, None)
-    assert parse_best_jobs_payload("ricky 15 week") == ("week", 15, "ricky", True, None)
+def test_best_jobs_payload_reads_tokens_in_any_order() -> None:
+    """Tokens are identified by shape, so the user need not remember an order:
+    at most one window (any synonym), count, profile and --fast, shuffled."""
+    windows = {"day": "day", "today": "day", "d": "day", "24h": "day", "1d": "day",
+               "week": "week", "weekly": "week", "w": "week", "7d": "week"}
+
+    def tokens(rng):
+        return [tok for tok in (rng.choice([""] + sorted(windows)), rng.choice(["", str(rng.randint(1, 25))]),
+                                rng.choice(["", "ricky", "Ünï"]), rng.choice(["", "--fast"])) if tok]
+
+    P.order_independent(lambda toks: parse_best_jobs_payload(" ".join(toks)), tokens, seeds=range(400))
+
+    def holds(toks, parsed):
+        window, limit, profile, enrich, error = parsed
+        assert error is None
+        assert window == next((windows[t] for t in toks if t in windows), "day")
+        assert limit == next((int(t) for t in toks if t.isdigit()), 10)
+        assert profile == next((t for t in toks if t in ("ricky", "Ünï")), None)
+        assert enrich == ("--fast" not in toks)
+    P.postcondition(lambda toks: parse_best_jobs_payload(" ".join(toks)), tokens, holds, seeds=range(400))
 
 
-def test_best_jobs_payload_accepts_window_synonyms() -> None:
-    for token in ("day", "today", "d", "24h"):
-        assert parse_best_jobs_payload(token)[0] == "day"
-    for token in ("week", "weekly", "w", "7d"):
-        assert parse_best_jobs_payload(token)[0] == "week"
+def test_a_bare_seven_is_a_count_not_a_week() -> None:
+    """7 once also meant "week", so `.best day 7` read as a week of 10."""
+    assert parse_best_jobs_payload("day 7") == ("day", 7, None, True, None)
+    assert parse_best_jobs_payload("7 day") == ("day", 7, None, True, None)
 
 
 def test_best_jobs_payload_rejects_an_out_of_range_count() -> None:

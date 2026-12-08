@@ -77,7 +77,7 @@ def _deliver(future: asyncio.Future, result: Any, error: BaseException | None) -
 
 class CachingResolver(AbstractResolver):
     def __init__(self) -> None:
-        self._cache: dict[_Key, tuple[list[ResolveResult], float]] = {}
+        self._cache: dict[_Key, tuple[list[ResolveResult], float]] = {}  # quality: allow QD004 (bounded: one per host the bot connects to)
         self._in_flight: dict[_Key, asyncio.Future] = {}
         self._jobs: queue.SimpleQueue = queue.SimpleQueue()
         self._threads: list[threading.Thread] = []

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import signal
@@ -15,12 +16,14 @@ from config import load_config
 from services import job_service, platform_support
 from services.health import WatcherHealthTracker
 from services.priority_scheduler import PriorityWorkScheduler
+from services.resumes.ats_check import pypdf_missing_warning
 from services.resumes.resume import migrate_legacy_profile_keys_with_usernames
-from services import browser_service
+from services import apply_endpoint, browser_service
 from services import loop_executor, perf_flags
 from services.gateway_resolver import CachingResolver
 from state.store import RuntimeStore, init_store_defaults
 from watchers.manager import WatcherManager
+from watchers.queue_criteria import QueueCriteria
 
 
 class _Bot(commands.Bot):
@@ -100,8 +103,11 @@ def read_runtime_lock_owner(lock_path: Path) -> int | None:
         return payload
     if not isinstance(payload, dict):
         return None
+    pid = payload.get("pid")
+    if pid is None:
+        return None
     try:
-        return int(payload.get("pid"))
+        return int(pid)
     except (TypeError, ValueError):
         return None
 
@@ -177,6 +183,8 @@ def bind_client_events(
     force_sync_marker_path: Path | None = None,
 ) -> None:
     slash_synced = False
+    apply_endpoint_started = False
+    background: set[asyncio.Task[Any]] = set()
 
     async def _learn_usernames_from_history(max_messages_per_channel: int = 200) -> dict[int, str]:
         mapping: dict[int, str] = {}
@@ -348,9 +356,13 @@ def bind_client_events(
 
     @client.event
     async def on_ready() -> None:
-        nonlocal slash_synced
+        nonlocal slash_synced, apply_endpoint_started
         restored = await watcher_manager.restore_enabled_watchers()
         print("Restored scraper processes: " f"jobs={restored['job']}, reddit={restored['reddit']}")
+        # Beside the other startup status lines; repeats on reconnect, which
+        # is fine for a problem that persists until someone installs pypdf.
+        if pypdf_warning := pypdf_missing_warning():
+            print(pypdf_warning)
         watcher_manager.ensure_watchdog()
         if not slash_synced:
             try:
@@ -387,7 +399,26 @@ def bind_client_events(
         except Exception as exc:
             print(f"History-based username migration skipped: {exc}")
 
+        # Reactions given while the bot was down are not replayed by Discord.
+        watcher_manager.feedback.start_catch_up(watcher_manager.job_channel_ids())
+        if not apply_endpoint_started:
+            apply_endpoint_started = True
+            # Each watcher's apply-queue address that was left on (job panel > Advanced).
+            apply_endpoint.endpoints().use_scheduler(watcher_manager.scheduler)
+            # A queued posting leaves once the watcher would no longer post it.
+            apply_endpoint.endpoints().use_criteria(QueueCriteria(watcher_manager.store.get_job_settings))
+            task = asyncio.create_task(apply_endpoint.endpoints().resume_enabled())
+            background.add(task)
+            task.add_done_callback(background.discard)
         print("Logged in as {0.user}".format(client))
+
+    @client.event
+    async def on_raw_reaction_add(payload: discord.RawReactionActionEvent) -> None:
+        await watcher_manager.feedback.on_reaction(payload, added=True)
+
+    @client.event
+    async def on_raw_reaction_remove(payload: discord.RawReactionActionEvent) -> None:
+        await watcher_manager.feedback.on_reaction(payload, added=False)
 
     @client.event
     async def on_message(message: discord.Message) -> None:

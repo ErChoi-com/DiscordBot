@@ -1,4 +1,21 @@
-"""Watcher match thresholds on the nomic scale, and the one-time move off MiniLM's.
+"""Watcher match thresholds, and the one-time moves between the scales they were stored on.
+
+Three scales, oldest first:
+  MiniLM cosines (state with no "semantic_scale" key);
+  nomic @768 against the composite query "keywords | location | role"
+    (NOMIC_COMPOSITE_SCALE);
+  nomic @768 against the channel's field alone (SEMANTIC_SCALE, from
+    2026-11-09; job_service.semantic_query_text).
+
+The second move has no map. The composite query put location and level
+words in every comparison, so its scores moved with them, and a bar tuned on
+it says nothing about the field-only score: over one week of archive rows
+the same channel's good postings scored 0.53-0.77 against one and 0.52-0.65
+against the other, with the order changed. A stored threshold on the
+composite scale is set aside under "<key>_prev" and the channel falls back
+to the field-scale default until someone sets it again.
+
+The MiniLM move, kept for state that old:
 
 The two models score on different scales. Over 1,500 archived postings
 against the six enabled channels' queries (2026-09-22), MiniLM cosines ran
@@ -21,8 +38,9 @@ from __future__ import annotations
 from bisect import bisect_right
 
 # The scale the stored thresholds are on. Written into .bot_state.json so
-# the migration runs once.
-SEMANTIC_SCALE = "nomic-embed-text-v1.5@768"
+# each migration runs once.
+NOMIC_COMPOSITE_SCALE = "nomic-embed-text-v1.5@768"
+SEMANTIC_SCALE = "nomic-embed-text-v1.5@768/field-query"
 
 # (MiniLM threshold, nomic @768 threshold at equal keep rate)
 _MINILM_TO_NOMIC: tuple[tuple[float, float], ...] = (
@@ -42,9 +60,17 @@ _MINILM_TO_NOMIC: tuple[tuple[float, float], ...] = (
     (1.00, 1.000),
 )
 
-# The old MiniLM defaults (0.30 general, 0.20 ATS) carried across.
-DEFAULT_SEMANTIC_THRESHOLD = 0.55
-DEFAULT_ATS_SEMANTIC_THRESHOLD = 0.49
+# The composite-scale defaults, MiniLM's 0.30 general / 0.20 ATS carried across.
+COMPOSITE_DEFAULT_SEMANTIC_THRESHOLD = 0.55
+COMPOSITE_DEFAULT_ATS_SEMANTIC_THRESHOLD = 0.49
+# Field-query defaults. ATS rows and board rows are judged on the same texts
+# now (title and description), so one bar serves both. 0.60 is where, over
+# a day of live rows for seven channels, off-field postings that share the
+# channel's level (franchise students, marketing interns) stop: they score
+# 0.50-0.60. Raw separation is weak (benchmark AUC ~0.92 per query, no one
+# bar above macro F 0.61), so busy channels want their own value.
+DEFAULT_SEMANTIC_THRESHOLD = 0.60
+DEFAULT_ATS_SEMANTIC_THRESHOLD = 0.60
 # settings.toml semantic.threshold for single-item callers (MiniLM 0.55).
 DEFAULT_PLUGIN_THRESHOLD = 0.69
 
@@ -94,10 +120,11 @@ def minilm_to_nomic(value: float) -> float:
 
 
 def migrate_channel_thresholds(settings: dict) -> dict[str, tuple[float, float]]:
-    """Rewrite one channel's stored thresholds in place and return {key: (old, new)}.
+    """MiniLM -> composite nomic: rewrite one channel's stored thresholds in
+    place and return {key: (old, new)}.
 
     Only keys the channel actually stored are touched. An absent key already
-    means "the default", and the defaults are on the new scale.
+    means "the default".
     """
     changed: dict[str, tuple[float, float]] = {}
     for key in THRESHOLD_KEYS:
@@ -111,3 +138,41 @@ def migrate_channel_thresholds(settings: dict) -> dict[str, tuple[float, float]]
         settings[key] = new
         changed[key] = (old, new)
     return changed
+
+
+def retire_composite_thresholds(settings: dict) -> dict[str, float]:
+    """Composite nomic -> field query: set aside one channel's stored
+    thresholds and return {key: old}.
+
+    Each stored value moves to "<key>_prev", so it can be read back or
+    restored by hand, and the channel uses the field-scale default until a
+    threshold is set again.
+    """
+    retired: dict[str, float] = {}
+    for key in THRESHOLD_KEYS:
+        if settings.get(key) is None:
+            continue
+        try:
+            old = float(settings[key])
+        except (TypeError, ValueError):
+            continue
+        settings[f"{key}_prev"] = old
+        del settings[key]
+        retired[key] = old
+    return retired
+
+
+def migrate_to_current_scale(settings: dict, stored_scale: str | None) -> list[str]:
+    """Bring one channel's thresholds from `stored_scale` to SEMANTIC_SCALE
+    in place, one move after another; return a log line per change."""
+    lines: list[str] = []
+    if stored_scale == SEMANTIC_SCALE:
+        return lines
+    if stored_scale is None:
+        for key, (old, new) in migrate_channel_thresholds(settings).items():
+            lines.append(f"{key}: {old} (MiniLM) -> {new} (nomic composite)")
+        stored_scale = NOMIC_COMPOSITE_SCALE
+    if stored_scale == NOMIC_COMPOSITE_SCALE:
+        for key, old in retire_composite_thresholds(settings).items():
+            lines.append(f"{key}: {old} (nomic composite) -> default {_DISPLAY_DEFAULTS[key]} (field query), old value kept as {key}_prev")
+    return lines

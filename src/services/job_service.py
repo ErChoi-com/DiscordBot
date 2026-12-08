@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import difflib
 import json
+from array import array
 import math
 import os
 import re
@@ -165,13 +166,20 @@ TRACKING_QUERY_KEYS = {
 }
 SPACE_PATTERN = re.compile(r"\s+")
 NON_ALNUM_PATTERN = re.compile(r"[^a-z0-9]+")
-_TITLE_CHUNK_RE = re.compile(r"\s+[-–/]\s+")
 # ── Semantic plugin (overridden at startup from settings.toml via configure_job_service) ──
 SEMANTIC_PLUGIN_ENABLED: bool = True
 SEMANTIC_PLUGIN_MODEL_NAME: str = "nomic-ai/nomic-embed-text-v1.5"
 SEMANTIC_PLUGIN_THRESHOLD: float = 0.55
 SEMANTIC_MATCH_TARGET: str = "description"
 SEMANTIC_DESCRIPTION_CHAR_LIMIT: int = 2200
+#: Item key holding a description already reduced to its duty and requirement
+#: pieces (board_descriptions.attach_content sets it); the gate judges it
+#: instead of the description. The gate cuts neither.
+SEMANTIC_CONTENT_KEY = "semantic_content"
+#: Item key holding a kept posting's vector, normalize(title + content), set
+#: by semantic_filter_items; the watcher records it with the sent post and
+#: removes it before the item is archived.
+SEMANTIC_VECTOR_KEY = "_semantic_vector"
 # Process-default Matryoshka width for engine callers that name none
 # (settings: semantic.dimension / SEMANTIC_DIMENSION).
 SEMANTIC_DEFAULT_DIMENSION: int = 384
@@ -532,7 +540,7 @@ def _row_timestamp(row: str) -> int:
 
 
 _dedup_global_lock = threading.Lock()
-_dedup_namespace_locks: dict[str, threading.RLock] = {}
+_dedup_namespace_locks: dict[str, threading.RLock] = {}  # quality: allow QD004 (bounded: one per listing namespace)
 
 def _get_dedup_lock(listing_file: Path) -> threading.RLock:
     namespace = dedup_namespace_from_listing_file(listing_file)
@@ -966,7 +974,11 @@ def _posting_age_ok(row: dict[str, Any], hours_old: int, now: datetime | None = 
     reposts whose date had just been reset. The day D spans UTC D-14h (UTC+14)
     to D+36h (UTC-12); the row passes if any of that overlaps the window.
     """
-    posted = str(row.get("date_posted") or "").strip()
+    return _date_posted_ok(str(row.get("date_posted") or "").strip(), hours_old, now)
+
+
+def _date_posted_ok(posted: str, hours_old: int, now: datetime | None = None) -> bool:
+    """_posting_age_ok on the date_posted string alone."""
     if not posted:
         return True
     now = now or datetime.now(timezone.utc)
@@ -990,6 +1002,7 @@ def _posting_age_ok(row: dict[str, Any], hours_old: int, now: datetime | None = 
 def filter_rows_by_region(
     rows: list[dict[str, Any]],
     location: str = "",
+    radius_miles: float = 0,
 ) -> list[dict[str, Any]]:
     """Filter rows based on what was typed in as the target location.
 
@@ -1000,12 +1013,15 @@ def filter_rows_by_region(
         return []
     clean_loc = str(location or "").strip()
     if clean_loc:
-        return [row for row in rows if matches_channel_location(str(row.get("location") or ""), clean_loc)]
+        return [
+            row for row in rows
+            if matches_channel_location(str(row.get("location") or ""), clean_loc, radius_miles)
+        ]
     return rows
 
 
 def matches_channel_location(
-    item_location: str, target_location: str
+    item_location: str, target_location: str, radius_miles: float = 0
 ) -> bool:
     """Check if a job posting's location satisfies the channel's target location.
 
@@ -1019,7 +1035,7 @@ def matches_channel_location(
         return False
 
     from services.ats_service import _matches_location
-    return _matches_location(clean_item, clean_target)
+    return _matches_location(clean_item, clean_target, radius_miles)
 
 
 
@@ -1144,6 +1160,9 @@ def normalize_company_name(name: Any) -> str:
     while previous != current:
         previous = current
         current = re.sub(r"\s+", " ", _COMPANY_SUFFIX_RE.sub(" ", current)).strip()
+        # Inside the loop: removing a suffix can expose an article ('LP A Fund'),
+        # and stripping it only once made the result change on a second pass.
+        current = _COMPANY_PREFIX_RE.sub("", current).strip()
     return current or base
 
 
@@ -1209,7 +1228,13 @@ def canonicalize_job_link(url: str) -> str:
     if not raw_url:
         return ""
 
-    parsed = urlparse(raw_url)
+    try:
+        parsed = urlparse(raw_url)
+    except ValueError:
+        # "Invalid IPv6 URL" for a stray "[" in the host. One such link must
+        # not take down the dedupe or archive search it sits in; unparseable,
+        # it is its own identity.
+        return raw_url
     if not parsed.scheme and not parsed.netloc:
         return raw_url
 
@@ -1231,7 +1256,7 @@ def canonicalize_job_link(url: str) -> str:
             urlencode(sorted(filtered_query), doseq=True),
             "",
         )
-    )
+    ).strip()  # dropping a fragment can leave a space that a second pass would strip
 
 
 def fix_text_encoding(value: Any) -> str:
@@ -1489,6 +1514,18 @@ def all_supported_job_sites(configured_python_exe: str | None = None) -> list[st
 
 
 def normalize_description_text(raw_value: Any, max_chars: int = SEMANTIC_DESCRIPTION_CHAR_LIMIT) -> str:
+    """Plain text of a description, capped at *max_chars*: markup and spacing only.
+
+    No model runs here, and none should. This sits on every scrape's path, for
+    every archived ATS row, every cycle, so its cost grows with the archive
+    rather than with new postings. A model-based boilerplate cut here (tried
+    2026-11-08) cost ~96 ms a description, left seven watchers computing for
+    40+ minutes without posting, and did not move the semantic gate's AUC
+    (0.811 with and without). It also rewrote the stored text, which no later
+    cleaner could undo. Callers that want boilerplate gone ask for it where
+    they use the text: the resume path calls retain_resume_relevant_text
+    itself (resumes/structured/), with its own options.
+    """
     text = str(raw_value or "").strip()
     if not text:
         return ""
@@ -1501,6 +1538,9 @@ def normalize_description_text(raw_value: Any, max_chars: int = SEMANTIC_DESCRIP
             pass
 
     text = SPACE_PATTERN.sub(" ", text).strip()
+    if not text:
+        return ""
+
     if len(text) <= max_chars:
         return text
     return f"{text[:max_chars].rstrip()}..."
@@ -1896,9 +1936,10 @@ def shape_job_item(row: dict[str, Any], source: str) -> dict[str, Any]:
     posted = str(row.get("date_posted") or "").strip()
     if posted:
         item["date_posted"] = posted
-    description = normalize_description_text(
-        row.get("description") or row.get("snippet") or row.get("summary") or row.get("job_description")
-    )
+    raw_description = str(row.get("description") or row.get("snippet") or row.get("summary") or row.get("job_description") or "")
+    # Whole: the gate judges the posting's content pieces (SEMANTIC_CONTENT_KEY),
+    # and a 2200-character head of a posting is mostly its company intro.
+    description = normalize_description_text(raw_description, max_chars=len(raw_description))
     if description:
         item["description"] = description
     contact_emails = [str(value).strip() for value in row.get("contact_emails", []) if str(value).strip()]
@@ -2129,10 +2170,10 @@ def clear_job_scrape_cache() -> None:
 
 def archived_ats_rows(
     requested_ats: set[str],
-    keywords: str,
     location: str,
     hours_old: int | None,
     today: date | None = None,
+    radius_miles: float = 0,
 ) -> tuple[list[dict[str, Any]], int, int]:
     """ATS postings the fleet already archived that suit one channel's search.
 
@@ -2142,9 +2183,17 @@ def archived_ats_rows(
     50-60k postings, ~800MB once parsed, and this keeps a handful of them.
     Loading first held two whole days (~1.6GB) per channel scrape, several
     scrapes at once, and left the bot committed at 12GB.
+
+    Only age and location are checked here. The field is the semantic
+    filter's job (channel_semantic_filter): a title-word gate kept
+    "Marketing Intern" out of a civil feed but also "Mechanical Intern" out
+    of a mechanical one and "Analytical Chemist" out of chemistry. After the
+    role filter a channel has tens of rows per cycle (measured 2026-11-09:
+    0-65), so the model can afford to judge them all.
     """
-    from services.ats_service import _matches_keywords, _matches_location
-    from services.jba.merge_data import iter_daily_log
+    from services.ats_service import _matches_location
+    from services.jba import day_index
+    from services.jba.merge_data import iter_daily_log, load_rows_by_id
 
     # The archive files a posting under its UTC date (merge_data's
     # _today_str). The local date skipped the newest UTC day every evening
@@ -2158,20 +2207,49 @@ def archived_ats_rows(
     # between a job being posted and the cycle that scrapes it writing that
     # day's log.
     span = max(2, -(-int(hours_old or 0) // 24) + 1)
-    seen_keys: set[str] = set()
+    now = datetime.now(timezone.utc)
+    seen_keys: set[int] = set()
     rows: list[dict[str, Any]] = []
+    location_ok: dict[str, bool] = {}
+
+    def _keep(key: int | None, site: Any, row_location: str, posted: str) -> bool:
+        if key is None or key in seen_keys:
+            return False
+        seen_keys.add(key)
+        if site not in requested_ats:
+            return False
+        # Cheapest first: age is a date compare; location costs ~120us a
+        # row, so each distinct location string is resolved once.
+        # No window (None) keeps every age, as _posting_age_ok always did.
+        if hours_old is not None and not _date_posted_ok(posted, hours_old, now):
+            return False
+        if row_location not in location_ok:
+            location_ok[row_location] = _matches_location(row_location, location, radius_miles)
+        return location_ok[row_location]
+
     for delta in range(span):
         day = (today - timedelta(days=delta)).strftime("%Y-%m-%d")
+        # The live week: filter the shared slim index, then parse only the
+        # rows this channel keeps (see services.jba.day_index for why).
+        entries = day_index.day_entries(day, today)
+        if entries is not None:
+            wanted = [
+                row_id for row_id, key, site, row_location, posted in entries
+                if _keep(key, site, row_location, posted)
+            ]
+            # Back into the day's scraped_at order, the order the stream gave
+            # and the one dedupe_job_rows downstream was written against.
+            kept = load_rows_by_id(wanted)
+            kept.sort(key=lambda row: str(row.get("scraped_at") or ""))
+            rows.extend(kept)
+            continue
+        # A zipped day: stream it as before.
         for row in iter_daily_log(day):
-            key = row.get("job_url") or row.get("_dedup_key") or ""
-            if not key or key in seen_keys:
-                continue
-            seen_keys.add(key)
-            if (
-                row.get("_source_site") in requested_ats
-                and _matches_keywords(str(row.get("title") or ""), keywords)
-                and _matches_location(str(row.get("location") or ""), location)
-                and _posting_age_ok(row, hours_old)
+            if _keep(
+                day_index.row_key(row),
+                row.get("_source_site"),
+                str(row.get("location") or ""),
+                str(row.get("date_posted") or "").strip(),
             ):
                 rows.append(row)
     return rows, span, len(seen_keys)
@@ -2301,7 +2379,8 @@ def _scrape_filtered_rows_uncached(
     requested_ats = {s for s in normalized_sites if s in _ATS_PLATFORMS}
     if requested_ats:
         try:
-            cached_rows, span, scanned = archived_ats_rows(requested_ats, keywords, location, hours_old)
+            cached_rows, span, scanned = archived_ats_rows(
+                requested_ats, location, hours_old, radius_miles=radius_miles)
             if cached_rows:
                 raw.extend(cached_rows)
                 print(f"[jba-log] {len(cached_rows)} ATS jobs from {span}-day window ({scanned} total)")
@@ -2366,7 +2445,7 @@ def _scrape_filtered_rows_uncached(
         return []
 
     deduped_rows = dedupe_job_rows(raw, allow_repeats=allow_repeats)
-    return filter_rows_by_region(deduped_rows, location=location)
+    return filter_rows_by_region(deduped_rows, location=location, radius_miles=radius_miles)
 
 
 def scrape_job_descriptions_from_all_sites(
@@ -2471,6 +2550,32 @@ def scrape_jobs_from_board_url(url: str, configured_python_exe: str | None = Non
     )
 
 
+_IMPLIED_INTERN_TERMS = frozenset({"intern", "interns", "internship", "internships", "co-op", "co-ops", "coop", "coops"})
+_IMPLIED_NEW_GRAD = re.compile(r"\bnew\s+grad(?:uate)?s?\b")
+
+
+def effective_role_filters(keywords: str, role_filters: list[str]) -> list[str]:
+    """The channel's role filters, or the level its keywords name when it set none.
+
+    "physics intern" with no role filter means internships: the title gate
+    treats level words as no evidence of the field, so the level has to be
+    held somewhere. Only unambiguous words count -- "senior" (senior living),
+    "lead" (lead generation), "entry" (data entry), "junior" (Junior
+    Kindergarten), "staff" (Staff Accountant) would all misfire. A quoted
+    phrase is a field term, never a level.
+    """
+    if role_filters:
+        return list(role_filters)
+    text = str(keywords or "").lower()
+    unquoted = re.sub(r'"[^"]*"', " ", text)
+    implied: list[str] = []
+    if any(tok in _IMPLIED_INTERN_TERMS for tok in unquoted.split()):
+        implied.append("internship")
+    if _IMPLIED_NEW_GRAD.search(unquoted):
+        implied.append("entry")
+    return implied
+
+
 def matches_role_filters(
     title: str, role_filters: list[str], description: str = "", employment_type: str = ""
 ) -> bool:
@@ -2552,13 +2657,15 @@ def matches_exclusion_terms(job_data: dict[str, Any], exclusion_terms: list[str]
             continue
 
         body = re.sub(r"(?<!\\)\+", r"\\+", term)
-        try:
-            re.compile(body)
-        except re.error:
-            body = re.escape(term)
         # Lookarounds, not \b: \b needs a word character at the term's edge,
-        # so "c++" or "(contract)" could never match under it.
-        if re.search(rf"(?<!\w)(?:{body})(?!\w)", searchable, re.IGNORECASE):
+        # so "c++" or "(contract)" could never match under it. The validity
+        # check is on the wrapped pattern: a term can compile alone and not
+        # inside the wrapper ("(?i)ai", whose global flag is no longer first).
+        try:
+            pattern = re.compile(rf"(?<!\w)(?:{body})(?!\w)", re.IGNORECASE)
+        except re.error:
+            pattern = re.compile(rf"(?<!\w)(?:{re.escape(term)})(?!\w)", re.IGNORECASE)
+        if pattern.search(searchable):
             return True
 
     return False
@@ -2729,46 +2836,38 @@ def _encode_query_and_docs(model: Any, query: str, docs: list[str], batch_size: 
     return list(model.encode([query, *docs], normalize_embeddings=True, batch_size=batch_size))
 
 
-def listing_text_for_semantic_match(job_data: dict[str, Any]) -> str:
+def semantic_title_text(job_data: dict[str, Any]) -> str:
+    """The posting's own title, without the " (Company, Location)" shape_job_item appends.
+
+    The suffix is the same for every job at one employer or in one city, so it
+    pulls unrelated postings together and says nothing about the field."""
     title = str(job_data.get("title") or "").strip()
-    company = str(job_data.get("company") or "").strip()
-    location_text = str(job_data.get("location") or "").strip()
-    site_label = str(job_data.get("site_label") or job_data.get("site") or "").strip()
-    description = normalize_description_text(
-        job_data.get("description") or job_data.get("snippet") or job_data.get("summary") or job_data.get("job_description")
-    )
-    return " | ".join(part for part in [title, company, location_text, site_label, description] if part)
+    location = str(job_data.get("location") or "").strip()
+    m = re.search(r"\s*\(([^()]*)\)\s*$", title)
+    if m and location and m.group(1).strip().endswith(location):
+        title = title[:m.start()].strip()
+    return title
 
 
-def title_text_for_semantic_match(job_data: dict[str, Any]) -> str:
-    return " | ".join(
-        part for part in [str(job_data.get("title") or "").strip(), str(job_data.get("company") or "").strip(), str(job_data.get("location") or "").strip()] if part
-    )
+def semantic_query_text(keywords: str) -> str:
+    """What the semantic filter compares postings against: the channel's field, nothing else.
 
-
-def search_text_for_semantic_match(keywords: str, location: str, role_filters: list[str]) -> str:
-    role_text = " ".join(str(value).strip() for value in role_filters if str(value).strip())
-    return " | ".join(part for part in [str(keywords).strip(), str(location).strip(), role_text] if part)
-
-
-def _title_chunk_texts(title_text: str) -> list[str]:
-    """Return title_text plus variants with the title portion split on common delimiters.
-
-    e.g. 'Fall Co-op - Mechanical Engineering Technician | Lockheed Martin | Ottawa' yields:
-        ['Fall Co-op - Mechanical Engineering Technician | Lockheed Martin | Ottawa',
-         'Fall Co-op | Lockheed Martin | Ottawa',
-         'Mechanical Engineering Technician | Lockheed Martin | Ottawa']
-    Company/location context is preserved in each chunk so the embedder has full signal.
+    The old query was "keywords | location | role", e.g. '"civil engineer"
+    intern | Canada | internship'. Three of its four parts are the same for
+    every posting the channel sees -- the location and level filters already
+    passed them -- so they dominated the embedding: "UX Designer Intern"
+    scored 0.72 against it and "Engineering Co-op - Water" 0.63. Without them
+    (and without level words in the keywords) the same channel's good and
+    junk posts separate (hand-judged posts, 2026-11-09: AUC 0.37 -> 1.00).
+    Level words are kept only when the keywords are nothing else.
     """
-    sep_idx = title_text.find(" | ")
-    title_part = title_text[:sep_idx] if sep_idx != -1 else title_text
-    context = title_text[sep_idx:] if sep_idx != -1 else ""
-    result = [title_text]
-    for sub in _TITLE_CHUNK_RE.split(title_part):
-        sub = sub.strip()
-        if sub and sub != title_part and len(sub) >= 4:
-            result.append(sub + context)
-    return result
+    from services.ats_service import _KEYWORD_LEVEL_WORDS
+
+    tokens = [(q or u).strip() for q, u in re.findall(r'"([^"]+)"|(\S+)', str(keywords or ""))]
+    tokens = [t for t in tokens if t]
+    field = [t for t in tokens if t.lower() not in _KEYWORD_LEVEL_WORDS]
+    return ", ".join(dict.fromkeys(field or tokens))
+
 
 
 def semantic_similarity_score(text_a: str, text_b: str) -> float:
@@ -2796,62 +2895,52 @@ def semantic_similarity_score_max(texts: list[str], search_text: str) -> float:
 
 
 def _semantic_candidate_texts(job_data: dict[str, Any]) -> list[str] | None:
-    """The texts an item is judged on; None when it carries nothing to judge.
+    """The texts an item is judged on, the best one counting; None when it carries nothing to judge.
 
-    Includes title chunks (with company and location context) AND the description,
-    so that postings with detailed technical descriptions retain their title and location
-    signals during embedding and scoring.
+    The title, without the company and location, and the description.
+    Splitting the title on " - " into extra candidates helped the old
+    composite query; against the field alone it scored slightly worse
+    (benchmark 2026-11-09, mean per-query AUC 0.918 -> 0.919 without it)
+    for twice the encodes. "title | description" as a third text gained
+    nothing either.
     """
-    listing_text = listing_text_for_semantic_match(job_data)
-    if not listing_text:
-        return None
-    title_text = title_text_for_semantic_match(job_data)
-    if SEMANTIC_MATCH_TARGET == "title" and title_text:
-        return _title_chunk_texts(title_text)
-
-    texts: list[str] = []
-    if title_text:
-        texts.extend(_title_chunk_texts(title_text))
-
-    description_text = normalize_description_text(
-        job_data.get("description") or job_data.get("snippet") or job_data.get("summary") or job_data.get("job_description")
-    )
-    if description_text:
-        texts.append(description_text)
-        if title_text and title_text not in description_text:
-            texts.append(f"{title_text} | {description_text}")
-
-    if not texts and listing_text:
-        texts.append(listing_text)
+    title = semantic_title_text(job_data)
+    texts = [title] if title else []
+    if SEMANTIC_MATCH_TARGET != "title":
+        # The duty/requirement pieces when a caller reduced the posting to them
+        # (the watcher does, board_descriptions.attach_content); else the
+        # posting as it came. Whole either way: no character cap.
+        text = str(
+            job_data.get(SEMANTIC_CONTENT_KEY)
+            or job_data.get("description") or job_data.get("snippet") or job_data.get("summary") or job_data.get("job_description")
+            or ""
+        )
+        description = normalize_description_text(text, max_chars=len(text))
+        if description:
+            texts.append(description)
     return texts or None
 
 
 def matches_search_parameters_semantic(
     job_data: dict[str, Any],
     keywords: str,
-    location: str,
-    role_filters: list[str],
     threshold: float | None = None,
 ) -> bool:
     """One item's verdict. The watcher judges a whole batch at once through
     semantic_filter_items; this remains for callers with a single item."""
-    search_text = search_text_for_semantic_match(keywords, location, role_filters)
-    texts = _semantic_candidate_texts(job_data)
-    if not texts or not search_text:
-        return True
-    effective_threshold = SEMANTIC_PLUGIN_THRESHOLD if threshold is None else float(threshold)
-    return semantic_similarity_score_max(texts, search_text) >= effective_threshold
+    return bool(semantic_filter_items([job_data], keywords, threshold=threshold))
 
 
 def semantic_filter_items(
     items: list[dict[str, Any]],
     keywords: str,
-    location: str,
-    role_filters: list[str],
+    *,
     threshold: float | Callable[[dict[str, Any]], float] | None = None,
 ) -> list[dict[str, Any]]:
     """The items whose best candidate text scores at least their threshold
-    against the search text -- judged in one model call for the whole batch.
+    against the channel's field (semantic_query_text) -- judged in one model
+    call for the whole batch. Location and level are not part of the query:
+    the cheap filters already settled them.
 
     Per item, the old path encoded the search text again and the item's
     texts with it: for thirty candidates, thirty model calls, thirty
@@ -2866,7 +2955,7 @@ def semantic_filter_items(
     kept item gets its score under "semantic_score" for anyone ranking later.
     """
     items = list(items)
-    search_text = search_text_for_semantic_match(keywords, location, role_filters)
+    search_text = semantic_query_text(keywords)
     if not items or not search_text:
         return items
 
@@ -2915,8 +3004,25 @@ def semantic_filter_items(
             bar = SEMANTIC_PLUGIN_THRESHOLD if threshold is None else float(threshold)
         item["semantic_score"] = round(best, 4)
         if best >= bar:
+            item[SEMANTIC_VECTOR_KEY] = _posting_vector(embeddings[span[0]:span[1]])
             kept.append(item)
     return kept
+
+
+def _posting_vector(rows: Any) -> array:
+    """normalize(title + content): the one vector a kept posting is remembered
+    by (services.feedback compares it with the posts people reacted to)."""
+    total = [0.0] * len(rows[0])
+    for row in rows:
+        for i, x in enumerate(row):
+            total[i] += float(x)
+    norm = math.sqrt(sum(x * x for x in total)) or 1.0
+    return array("f", (x / norm for x in total))
+
+
+def semantic_vector_space(model: Any) -> str:
+    """The space SEMANTIC_VECTOR_KEY vectors live in: vectors of two spaces never mix."""
+    return f"{'nomic-embed-text-v1.5' if _is_engine(model) else 'legacy-minilm'}@{SEMANTIC_WATCHER_DIM}"
 
 
 # ---------------------------------------------------------------------------
@@ -2939,10 +3045,15 @@ def channel_prefilter(
 ) -> tuple[list[dict[str, Any]], dict[str, int]]:
     """A channel's cheap filters in the watcher's order: role filters,
     exclusion terms, then location. Returns the survivors and how many
-    each stage dropped, keyed "role", "exclusion" and "location"."""
-    role_filters = list(settings.get("role_filters") or [])
+    each stage dropped, keyed "role", "exclusion" and "location".
+
+    None of them asks about the field; channel_semantic_filter does, for
+    ATS rows and board results alike."""
+    keywords = str(settings.get("keywords") or "")
+    role_filters = effective_role_filters(keywords, list(settings.get("role_filters") or []))
     exclusion_terms = list(settings.get("exclusion_terms") or [])
     target_loc = str(settings.get("location") or "")
+    radius_miles = int(settings.get("radius_miles") or 0)
     dropped: dict[str, int] = {}
 
     kept = [
@@ -2962,9 +3073,28 @@ def channel_prefilter(
 
     before = len(kept)
     if target_loc:
-        kept = [item for item in kept if matches_channel_location(str(item.get("location") or ""), target_loc)]
+        kept = [
+            item for item in kept
+            if matches_channel_location(str(item.get("location") or ""), target_loc, radius_miles)
+        ]
     dropped["location"] = before - len(kept)
     return kept, dropped
+
+
+def channel_misfit(job: dict[str, Any], settings: dict[str, Any], now: datetime | None = None) -> str:
+    """Why a job the channel already posted no longer fits it under its
+    current settings, "" while it still does: past the posting-age window
+    (hours_old, read as the watcher reads it), or outside the role, exclusion
+    or location filters (channel_prefilter). The semantic gate is not asked
+    again: it costs a model call, and the posting it passed has not changed."""
+    hours_old = int(settings.get("hours_old") or 72)
+    if not _posting_age_ok(job, hours_old, now):
+        return f"older than the watcher's {hours_old}h window"
+    _, dropped = channel_prefilter([job], settings)
+    for stage, label in (("role", "role filters"), ("exclusion", "exclusion terms"), ("location", "location")):
+        if dropped.get(stage):
+            return f"outside the watcher's {label}"
+    return ""
 
 
 def channel_semantic_thresholds(settings: dict[str, Any]) -> tuple[float, float]:
@@ -2986,8 +3116,6 @@ def channel_semantic_filter(items: list[dict[str, Any]], settings: dict[str, Any
     return semantic_filter_items(
         items,
         str(settings.get("keywords") or ""),
-        str(settings.get("location") or ""),
-        list(settings.get("role_filters") or []),
         threshold=lambda item: ats if ats_set.intersection(item.get("sites") or []) else board,
     )
 

@@ -76,7 +76,7 @@ COMPANY_FILES = {p: f"{p}_companies.json" for p in PLATFORMS}
 # objects rather than a flat list of identifiers.
 COMPANY_FILES["paylocity"] = "paylocity_companies_clean.json"
 
-# Mirrors ats_service.DEAD_SLUG_RECHECK_DAYS. A slug marked dead more recently
+# Mirrors ats_dead_slugs.DEAD_SLUG_RECHECK_DAYS. A slug marked dead more recently
 # than this is not re-probed, so repeated runs cost nothing for known-dead
 # companies while still letting them back in eventually.
 RECHECK_DAYS = 7
@@ -241,6 +241,7 @@ def _request(url: str, *, method: str = "GET", payload: dict | None = None,
         with opener(req, timeout=timeout) as resp:
             return resp.status, resp.read(read_bytes), resp.geturl()
     except urllib.error.HTTPError as exc:
+        exc.close()  # it holds the response open; only the code is wanted
         return exc.code, b"", url
     except Exception:
         return None, b"", url

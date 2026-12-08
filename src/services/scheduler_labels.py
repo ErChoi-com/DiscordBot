@@ -47,6 +47,10 @@ RESUME_REPAIR_LATEX = "resume_repair_latex"
 RESUME_CONDENSE_LATEX = "resume_condense_latex"
 RESUME_READ_TEMPLATE = "resume_read_template"
 RESUME_TEMPLATE_PREVIEW_COMPILE = "resume_template_preview_compile"
+# A whole posting resume (rewrite through condense) for the apply queue.
+APPLY_QUEUE_RESUME_BUILD = "apply_queue_resume_build"
+# An outside agent's own tailored LaTeX, compiled and checked (apply_kit).
+APPLY_QUEUE_LINT = "apply_queue_lint"
 
 # Cover letters get their own rewrite/compile buckets rather than sharing
 # RESUME_REWRITE/RESUME_COMPILE_LATEX: they're typically much shorter

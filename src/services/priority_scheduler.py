@@ -155,7 +155,7 @@ class PriorityWorkScheduler:
         # `active` alone cannot answer -- and the first question worth asking
         # when the pool is full.
         self._in_flight: dict[int, tuple[str | None, float]] = {}
-        self._history: dict[str, _DurationHistory] = {}
+        self._history: dict[str, _DurationHistory] = {}  # quality: allow QD004 (bounded: labels are per channel, platform or subreddit)
         self._history_lock = threading.Lock()
         self._workers: list[threading.Thread] = [
             threading.Thread(

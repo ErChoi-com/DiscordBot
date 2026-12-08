@@ -9,7 +9,7 @@ import json
 
 import pytest
 
-from services.resumes import listing
+from services.resumes import providers, resume_auditor
 from services.resumes.configkey import GeminiSettings
 from services.resumes.structured import (
     RenderConfig,
@@ -177,30 +177,44 @@ def test_render_config_reads_grounding_audit_flag(tmp_path) -> None:
     assert RenderConfig.from_file(path).grounding_audit is True  # non-bool ignored
 
 
-# ── _audit_selection_grounding (provider loop) ───────────────────────────────
+# ── the auditor's fabrication check (provider loop) ──────────────────────────
 
 
-def _audit_with_verdict(catalog, monkeypatch, bullet: str, phrase: str):
+FABRICATION_ONLY = resume_auditor.AuditPlan(fabrication=True, entry_fit=False, figures=False, filler=False)
+
+
+def _audit(catalog, selection) -> tuple[str, list[str]]:
+    audit = resume_auditor.run_resume_audit(_settings(), catalog, selection, FABRICATION_ONLY, "Engineer", "", None)
+    return audit.status, audit.grounding_flagged
+
+
+def _audit_with_verdict(catalog, monkeypatch, bullet: str, phrase: str, kind: str = "", fix: str = ""):
     selection = _selection(catalog, bullet)
     seen_prompts: list[str] = []
 
     def fake_gemini(settings, prompt, cache_name, client_factory, model_override=None, json_response=False, **_kwargs):
         seen_prompts.append(prompt)
-        return json.dumps({"verdicts": [{"id": 0, "fabricated": True, "phrase": phrase}]})
+        return json.dumps({"bullets": [{"id": 0, "fabricated": True, "phrase": phrase, "kind": kind, "fix": fix}]})
 
-    monkeypatch.setattr(listing, "_generate_with_gemini", fake_gemini)
-    status, flagged = listing._audit_selection_grounding(_settings(), catalog, selection, None)
+    monkeypatch.setattr(providers, "_generate_with_gemini", fake_gemini)
+    status, flagged = _audit(catalog, selection)
     assert status.startswith("ok:gemini-flash")
-    assert len(seen_prompts) == 1 and bullet in seen_prompts[0]
+    assert len(seen_prompts) == 1 and json.dumps(bullet)[1:-1] in seen_prompts[0]
     return selection, flagged
 
 
-def test_audit_reverts_an_invented_figure_via_fake_provider(catalog, monkeypatch) -> None:
+@pytest.mark.parametrize("kind", ["soft", "credential"])
+def test_a_flagged_phrase_with_latex_braces_does_not_crash(catalog, monkeypatch, kind) -> None:
+    """Live trial 2026-11-14: a phrase quoting \\textbf{AutoCAD} went through
+    str.format and the whole build died with KeyError('AutoCAD')."""
+    bullet = "Drafted plant layouts in \\textbf{AutoCAD} for the widget line."
+    selection, flagged = _audit_with_verdict(catalog, monkeypatch, bullet, "in \\textbf{AutoCAD}", kind)
+    assert all("AutoCAD" in note for note in flagged)
     """The check the owner kept (2026-10-01): an invented count still blanks
     the bullet so its canonical renders."""
     entry = catalog.entries[0]
     bullet = "Documented the widget pipeline across 12 plants for compliance audits."
-    selection, flagged = _audit_with_verdict(catalog, monkeypatch, bullet, "across 12 plants")
+    selection, flagged = _audit_with_verdict(catalog, monkeypatch, bullet, "across 12 plants", "figure")
     assert flagged == [f"{entry.entry_id}[1]: ungrounded domain claim 'across 12 plants'"]
     assert selection.bullets[entry.entry_id][1] == ""
 
@@ -209,9 +223,90 @@ def test_audit_keeps_a_soft_domain_claim_in_every_mode(catalog, monkeypatch) -> 
     """Lowercase domain wording is emphasis, not a false fact an interviewer
     can catch; normal mode used to revert it (the "puritanical" checks)."""
     entry = catalog.entries[0]
-    selection, flagged = _audit_with_verdict(catalog, monkeypatch, REWRITTEN, "industrial compliance")
+    for kind in ("soft", "named", "audience"):
+        selection, flagged = _audit_with_verdict(catalog, monkeypatch, REWRITTEN, "industrial compliance", kind)
+        assert flagged == []
+        assert selection.bullets[entry.entry_id][1] == REWRITTEN
+
+
+def test_audit_repairs_a_credential_claim_instead_of_reverting(catalog, monkeypatch) -> None:
+    """The auditor fixes rather than bans: its repaired bullet replaces the
+    rewrite, and the rest of the tailoring survives."""
+    entry = catalog.entries[0]
+    bullet = "Documented the widget pipeline as a certified ISO 9001 auditor for team onboarding."
+    fix = "Documented the widget pipeline for team onboarding."
+    selection, flagged = _audit_with_verdict(catalog, monkeypatch, bullet, "as a certified ISO 9001 auditor", "credential", fix)
     assert flagged == []
-    assert selection.bullets[entry.entry_id][1] == REWRITTEN
+    assert selection.bullets[entry.entry_id][1] == fix
+
+
+def test_nonsense_wording_is_repaired_even_in_a_light_mode(catalog, monkeypatch) -> None:
+    """Live trial 2026-11-14: "making recommendations to tooling requirements"
+    invents nothing, so it passed as light fabrication; it does not parse."""
+    entry = catalog.entries[0]
+    bullet = ("Documented the widget pipeline for team onboarding, making recommendations to tooling "
+              "requirements for fast interfaces.")
+    fix = "Documented the widget pipeline for team onboarding."
+    selection, flagged = _audit_with_verdict(
+        catalog, monkeypatch, bullet, "making recommendations to tooling requirements for fast interfaces", "nonsense", fix,
+    )
+    assert flagged == []
+    assert selection.bullets[entry.entry_id][1] == fix
+
+
+@pytest.mark.parametrize(("kind", "repaired"), [("nonsense", True), ("credential", False), ("named", False), ("figure", False)])
+def test_strong_mode_takes_out_only_nonsense(catalog, monkeypatch, kind, repaired) -> None:
+    """Strong mode fabricates on purpose; the auditor still runs there and
+    takes out only what does not make sense (owner, 2026-11-14)."""
+    from dataclasses import replace
+
+    strong = replace(catalog, render_config=replace(catalog.render_config, strong_aggressive=True))
+    plan = resume_auditor.plan_for(strong, lambda _feature: True)
+    assert plan.fabrication and plan.repaired_kinds == frozenset({"nonsense"})
+
+    entry = catalog.entries[0]
+    bullet = "Documented the widget pipeline as a certified ISO 9001 auditor, making recommendations to tooling requirements."
+    phrase = "making recommendations to tooling requirements"
+    fix = "Documented the widget pipeline as a certified ISO 9001 auditor."
+    selection = _selection(catalog, bullet)
+
+    def fake_gemini(settings, prompt, cache_name, client_factory, model_override=None, json_response=False, **_kwargs):
+        return json.dumps({"bullets": [{"id": 0, "fabricated": True, "phrase": phrase, "kind": kind, "fix": fix}]})
+
+    monkeypatch.setattr(providers, "_generate_with_gemini", fake_gemini)
+    only_fabrication = replace(plan, entry_fit=False, figures=False, filler=False)
+    resume_auditor.run_resume_audit(_settings(), catalog, selection, only_fabrication, "Engineer", "", None)
+    assert selection.bullets[entry.entry_id][1] == (fix if repaired else bullet)
+
+
+def test_a_fix_that_writes_a_new_bullet_is_refused(catalog, monkeypatch) -> None:
+    """A repair keeps the bullet's words; a "fix" that is a different bullet
+    is a second writer, so the claim reverts instead."""
+    entry = catalog.entries[0]
+    bullet = "Documented the widget pipeline as a certified ISO 9001 auditor for team onboarding."
+    rewrite = "Led cross-functional quality reviews spanning procurement, vendors and manufacturing partners."
+    selection, flagged = _audit_with_verdict(catalog, monkeypatch, bullet, "as a certified ISO 9001 auditor", "credential", rewrite)
+    assert flagged == [f"{entry.entry_id}[1]: ungrounded domain claim 'as a certified ISO 9001 auditor'"]
+    assert selection.bullets[entry.entry_id][1] == ""
+
+
+def test_a_flag_with_no_kind_is_taken_out(catalog, monkeypatch) -> None:
+    """A claim the auditor would not classify is not waved through."""
+    entry = catalog.entries[0]
+    selection, flagged = _audit_with_verdict(catalog, monkeypatch, REWRITTEN, "industrial compliance")
+    assert selection.bullets[entry.entry_id][1] != REWRITTEN
+
+
+def test_an_invented_figure_stays_when_invented_metrics_are_allowed(catalog, monkeypatch) -> None:
+    from services.resumes.structured import apply_grounding_verdicts
+
+    entry = catalog.entries[0]
+    bullet = "Documented the widget pipeline across 12 plants for compliance audits."
+    selection = _selection(catalog, bullet)
+    _, id_map = build_grounding_audit_items(catalog, selection)
+    verdicts = [{"id": 0, "fabricated": True, "phrase": "across 12 plants", "kind": "figure"}]
+    assert apply_grounding_verdicts(selection, id_map, verdicts, revert_only_high_risk=True, keep_figures=True) == []
+    assert selection.bullets[entry.entry_id][1] == bullet
 
 
 def test_audit_fail_open_when_all_providers_fail(catalog, monkeypatch) -> None:
@@ -221,10 +316,8 @@ def test_audit_fail_open_when_all_providers_fail(catalog, monkeypatch) -> None:
     def broken_gemini(*args, **kwargs):
         raise RuntimeError("provider down")
 
-    monkeypatch.setattr(listing, "_generate_with_gemini", broken_gemini)
-    status, flagged = listing._audit_selection_grounding(
-        _settings(), catalog, selection, None
-    )
+    monkeypatch.setattr(providers, "_generate_with_gemini", broken_gemini)
+    status, flagged = _audit(catalog, selection)
     assert status.startswith("failed:")
     assert flagged == []
     # Fail-open: the rewrite survives untouched.
@@ -235,24 +328,20 @@ def test_audit_malformed_response_fails_open(catalog, monkeypatch) -> None:
     entry = catalog.entries[0]
     selection = _selection(catalog)
     monkeypatch.setattr(
-        listing,
+        providers,
         "_generate_with_gemini",
-        lambda *a, **k: json.dumps({"keywords": ["alpha"]}),  # no verdicts key
+        lambda *a, **k: json.dumps({"keywords": ["alpha"]}),  # no bullets key
     )
-    status, flagged = listing._audit_selection_grounding(
-        _settings(), catalog, selection, None
-    )
+    status, flagged = _audit(catalog, selection)
     assert status.startswith("failed:")
-    assert "no verdicts" in status
+    assert "no bullets" in status
     assert flagged == []
     assert selection.bullets[entry.entry_id][1] == REWRITTEN
 
 
 def test_audit_skipped_when_nothing_tailored(catalog) -> None:
     selection = StructuredSelection()
-    status, flagged = listing._audit_selection_grounding(
-        _settings(), catalog, selection, None
-    )
+    status, flagged = _audit(catalog, selection)
     assert status == "skipped"
     assert flagged == []
 

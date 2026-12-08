@@ -23,11 +23,11 @@ PROFILE_ALLOWED_FILE_NAMES = ("baseinfo.txt", "instructions.txt", "template.tex"
 # seeded from the example profile, and never purged.
 PROFILE_OPTIONAL_FILE_NAMES = ("structured_config.json",)
 EXAMPLE_PROFILE_KEY = "example"
-# "gemini" is a reference, not one model: it expands to GEMINI_MODEL_FAMILY
-# (configured model first), and each model gets its own rate-limit cooldown,
-# so a quota 429 on one model falls to the next Gemini model before the chain
-# leaves Google for NVIDIA NIM, OpenRouter, the DeepSeek web chat, then Groq.
-LLM_PROVIDER_SWITCH_ORDER = ("gemini", "nvidia", "openrouter", "deepseek-web", "groq")
+# The paid DeepSeek API leads. "gemini" is a reference, not one model: it
+# expands to GEMINI_MODEL_FAMILY (configured model first), and each model gets
+# its own rate-limit cooldown, so a quota 429 on one model falls to the next
+# Gemini model before the chain leaves Google for NVIDIA NIM, OpenRouter, Groq.
+LLM_PROVIDER_SWITCH_ORDER = ("deepseek", "gemini", "nvidia", "openrouter", "groq")
 # Probed on the free-tier key 2026-09-17. The tested model leads; the newer
 # flashes are overflow capacity, then the older flash, then the lites.
 # gemini-2.5-flash-lite and gemini-2.5-pro now 404 for new users; the pro
@@ -133,11 +133,11 @@ PROVIDER_CAPABILITIES: dict[str, LLMProviderCapabilities] = {
 		max_prompt_chars=120_000,
 		request_timeout_seconds=45,
 	),
-	# DeepSeek web chat (chat.deepseek.com): 128 k token context, so 120 000
-	# chars as for OpenRouter. The timeout bounds the whole reply -- session,
-	# PoW, stream and any continue rounds -- and allows for queueing behind
-	# the one-in-flight pacing in deepseek_web.RateGovernor.
-	"deepseek-web": LLMProviderCapabilities(
+	# DeepSeek API (api.deepseek.com): 1 M token context on both models, but
+	# a longer prompt is paid input, so cap it as the other 120 000-char slots.
+	# The server caches repeated prefixes itself (cache-hit input is ~2% of
+	# the miss price), so there is no explicit context cache to manage.
+	"deepseek": LLMProviderCapabilities(
 		supports_context_cache=False,
 		max_prompt_chars=120_000,
 		request_timeout_seconds=180,
@@ -147,6 +147,10 @@ PROVIDER_CAPABILITIES: dict[str, LLMProviderCapabilities] = {
 		max_prompt_chars=24_000,
 		request_timeout_seconds=30,
 	),
+	"antigravity": LLMProviderCapabilities(  # agy CLI, trials only: ~5s per 40k-char prompt
+		supports_context_cache=False, max_prompt_chars=120_000, request_timeout_seconds=150),
+	"claude": LLMProviderCapabilities(  # claude -p CLI, trials only; startup adds a few seconds
+		supports_context_cache=False, max_prompt_chars=120_000, request_timeout_seconds=180),
 	# NVIDIA NIM free tier queues every request: a one-line prompt took
 	# 30-100s on kimi-k3/glm-5.3/deepseek-v4.1-flash (probed 2026-10-13).
 	"nvidia": LLMProviderCapabilities(
@@ -169,6 +173,17 @@ MODEL_CAPABILITY_OVERRIDES: tuple[tuple[str, LLMProviderCapabilities], ...] = (
 			# Observed live generations: 75-250s (mean ~150s). The 45s
 			# openrouter default was tuned for gpt-oss-120b and would time
 			# out nearly every nemotron call before it finished.
+			request_timeout_seconds=300,
+		),
+	),
+	(
+		# DeepSeek V4 Pro thinks before it answers: whole builds (two calls)
+		# took 200-240s, and 1 of 6 writer calls passed the 180s slot
+		# default and fell back to a cached selection (trial 2026-11-18).
+		"deepseek-v4-pro",
+		LLMProviderCapabilities(
+			supports_context_cache=False,
+			max_prompt_chars=120_000,
 			request_timeout_seconds=300,
 		),
 	),
@@ -1716,11 +1731,11 @@ def _strip_font_packages_for_failed_font(
 
 PDFMAPFILE_PATTERN = re.compile(r"\\pdfmapfile\s*\{\s*[+=]?\s*([^}\s]+)\s*\}")
 #: font file -> installed map that declares it (None: looked, no map).
-_FONT_MAP_LOOKUPS: dict[str, str | None] = {}
+_FONT_MAP_LOOKUPS: dict[str, str | None] = {}  # quality: allow QD004 (bounded: one per font file)
 #: font-package match key -> map file, learned from a compile that needed it,
 #: so later compiles of the same template load it up front instead of paying
 #: for a failed attempt (MiKTeX tries to build PK bitmaps first, ~3 s) again.
-_LEARNED_FONT_MAPS: dict[str, str] = {}
+_LEARNED_FONT_MAPS: dict[str, str] = {}  # quality: allow QD004 (bounded: one per font file)
 
 
 def _installed_map_for_font(font_file: str) -> str | None:
@@ -2303,6 +2318,9 @@ def compile_latex_to_pdf(
 					# the status is recorded and logged, never used to reject a
 					# PDF, so this cannot regress a build that works today.
 					ats_audit = audit_pdf_ats(pdf_bytes)
+					# Page fit and condense both skip a result without a page
+					# count, so a missed stdout parse shipped it unfilled.
+					page_count = page_count or ats_audit.page_count or None
 					if ats_audit.status != "unknown":
 						attempt_logs.append(f"[{engine_name}:ats] {ats_audit.summary()}")
 

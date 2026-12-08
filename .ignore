@@ -1,0 +1,3 @@
+# Read by ripgrep (and the agents' search tools built on it), not by git.
+# Retired models: nothing loads them; see models/_shelved/README.md.
+models/_shelved/

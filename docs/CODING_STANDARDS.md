@@ -181,6 +181,67 @@ about the code being wrong:
   `dict[str, object]` of options fails against every parameter, whatever keys
   it really holds.
 
+## Tests: property templates, changed-line coverage, mutation
+
+These are not ratcheted and have no baseline. They answer questions a static
+check cannot: does the rule hold for every input, did any test run the line
+I changed, would any test notice if that line were wrong.
+
+### Property templates (`scripts/quality/properties.py`)
+
+A property test states a rule and checks it on a few hundred generated cases
+instead of three hand-picked ones. The templates are the common shapes of such
+rules; a test fills one in with the real function and a case generator
+(`gen(rng) -> case`, `rng` a seeded `random.Random`). A failure names the
+template, the seed and the case, so `seeds=[that seed]` replays it.
+
+| Template | The rule |
+|---|---|
+| `idempotent(f, gen)` | doing it twice is the same as once: `f(f(x)) == f(x)` |
+| `round_trip(enc, dec, gen)` | what goes in comes back: `dec(enc(x)) == x` |
+| `bounded(f, gen, lo=, hi=)` | the result stays within limits that depend on the input |
+| `monotonic(f, pairs)` | a larger input never gives a smaller result |
+| `order_independent(f, gen)` | shuffling the input changes nothing |
+| `deterministic(f, gen)` | the same input gives the same result every time |
+| `nothing_lost(f, gen)` | the output is the input rearranged: nothing dropped, invented or repeated |
+| `postcondition(f, gen, holds)` | every answer passes a check that is easier than computing it |
+| `metamorphic(f, gen, change=, expect=)` | changing the input a known way changes the result a known way |
+| `undoes(do, undo, gen)` | the undo puts the state back exactly |
+| `matches_reference(f, ref, gen)` | the fast version agrees with an obviously right slow one |
+| `never_crashes(f, gen, allowed=)` | hostile input raises nothing but the allowed errors |
+| `stateful(make_real, make_model, steps)` | random sequences of operations: the real object agrees with a simple model after every step; a failure lists the steps |
+| `for_all(gen, check)` | anything else; `check_in_order` and `check_nothing_lost` are the walk and multiset checks |
+
+A generator may return `SKIP` for a case that does not apply; `min_cases`
+fails a test whose generator skips nearly everything, so a property cannot
+pass by checking nothing. Write the generator to produce the hard cases
+(cut-offs, restarts, empty and duplicate inputs), not only typical ones:
+`tests/test_ats_walk_properties.py` is the worked example, and its walk test
+found a cursor that skipped companies after a failed fan-out.
+
+### Changed-line coverage (`code_quality.py coverage`)
+
+Runs the tests for the files you changed and lists every changed line no test
+ran. Changed means changed since HEAD (`git diff -U0`); an untracked file
+counts whole. Tracing is stdlib (`sys.monitoring`), a few percent slower than
+a plain run.
+
+### Mutation testing (`code_quality.py mutate`)
+
+Makes small wrong versions of the changed lines (`>=` to `>`, `and` to `or`,
+`+` to `-`, a constant plus one, `return x` to `return None`) and runs the
+tests against each in a scratch copy. A mutant no test fails on is a
+*survivor*: either the tests do not check that line's behaviour, or the
+change makes no difference (an equivalent mutant, such as a buffer size).
+Read each survivor and decide which; do not add a test only to kill one.
+Lines no test runs are listed apart, not mutated. A run refuses to start if
+the tests already fail. It costs one test run per mutant, so give it the
+module's own tests (`--tests`) and run it in the background.
+
+Without `--tests`, both commands pick the test files that import the target
+module, or, when none does, the ones that name its top-level functions or
+classes.
+
 ## Commands
 
 ```
@@ -191,10 +252,25 @@ python scripts/code_quality.py --only lint,dead
 python scripts/code_quality.py --no-types      skip mypy
 python scripts/code_quality.py --update        lower the baseline to today's counts
 python scripts/code_quality.py --list-rules    every rule and what it checks
+python scripts/code_quality.py coverage        changed lines no test ran (changed src files, their tests)
+python scripts/code_quality.py coverage src/x.py --tests tests/test_x.py
+python scripts/code_quality.py mutate src/x.py --tests tests/test_x.py [--all-lines] [--max-mutants N]
+python scripts/code_quality.py mutate src/x.py --tests tests/test_x.py --all-lines --lines 81,179,303-311
+                                               re-check only the last run's survivors
+python scripts/code_quality.py handoff         before handing a change back: the ratchet, the tests
+                                               the change touches, and its untested changed lines;
+                                               exits 1 on a regression or a failing test
+python scripts/code_quality.py mutate-any FILE --cmd "node --test \"tests/js/*.test.mjs\"" [--root DIR]
+                                               mutate and coverage for any language: any test command,
+python scripts/code_quality.py coverage-any FILE --cmd "..." --lcov lcov.info
+                                               LCOV coverage, token-level text mutants
+                                               (scripts/quality/agnostic.py; Python keeps the AST ones)
 ```
 
-From an MCP client: `check_code_quality` (the same check, read-only) and
-`code_structure_report` (design, complexity and rule summaries).
+From an MCP client: `check_code_quality` (the same check, read-only),
+`code_structure_report` (design, complexity and rule summaries), `test_coverage`
+and `mutation_test` (the `coverage` and `mutate` commands; keep `max_mutants`
+small or narrow `lines`, since each mutant reruns the tests).
 
 The tools are pinned in `requirements-dev.txt`
 (`pip install -r requirements-dev.txt`). A different version can change what a

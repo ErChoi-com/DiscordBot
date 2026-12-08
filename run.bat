@@ -44,11 +44,23 @@ if "%ARG_FORCERUN%"=="1" if exist "%START_LOCK_DIR%" (
   rmdir "%START_LOCK_DIR%" >nul 2>nul
 )
 
+rem A launcher that dies mid-run, from a reboot or a hard kill, never reaches
+rem :release_lock, and the folder it leaves would make every later run skip.
+rem The lock only covers the checks, syncs and launch, which take seconds, so
+rem one older than 10 minutes has no owner.
+powershell -NoProfile -ExecutionPolicy Bypass -Command ^
+  "if ((Test-Path $env:START_LOCK_DIR) -and ([IO.Directory]::GetLastWriteTime($env:START_LOCK_DIR) -lt (Get-Date).AddMinutes(-10))) { exit 40 }; exit 0"
+if errorlevel 40 (
+  echo [run.bat] Removing a start lock older than 10 minutes.
+  rmdir "%START_LOCK_DIR%" >nul 2>nul
+)
+
 2>nul mkdir "%START_LOCK_DIR%"
 if errorlevel 1 (
   echo [run.bat] Another launcher is already evaluating startup. Skipping.
   exit /b 0
 )
+set "LOCK_HELD=1"
 
 if "%ARG_FORCERUN%"=="1" (
   echo [run.bat] forcerun: killing any existing bot process...
@@ -116,6 +128,9 @@ if defined PYTHON_EXE (
   echo [run.bat] Starting bot with: "%PYTHON_EXE%" src\app.py
   if "%ARG_SCHEDULER%"=="1" (
     echo [run.bat] Scheduler mode: running bot in foreground so Task Scheduler can enforce single instance.
+    rem Release now, not when the bot exits: a reboot would leave the lock behind.
+    call :release_lock
+    set "LOCK_HELD=0"
     "%PYTHON_EXE%" src\app.py >> "%~dp0logs\bot_console.log" 2>&1
   ) else (
     rem The detached window's stdout/stderr previously went nowhere, hiding
@@ -124,7 +139,9 @@ if defined PYTHON_EXE (
     rem console, and on Windows 11 the default terminal application draws that
     rem as a visible window. The command travels in an environment variable so
     rem its nested quotes and >> redirection survive intact.
-    set "BOT_LAUNCH_CMD=cmd /c ""%PYTHON_EXE%" src\app.py >> "%~dp0logs\bot_console.log" 2>&1"
+    rem The carets and the doubled closing quote are required: without them cmd
+    rem takes >> as a redirect of "set" itself and the stored command is cut off.
+    set "BOT_LAUNCH_CMD=cmd /c ""%PYTHON_EXE%" src\app.py ^>^> "%~dp0logs\bot_console.log" 2^>^&1""
     call :launch_hidden
     timeout /t 1 /nobreak >nul
   )
@@ -132,15 +149,19 @@ if defined PYTHON_EXE (
   echo [run.bat] Starting bot with: py -3 src\app.py
   if "%ARG_SCHEDULER%"=="1" (
     echo [run.bat] Scheduler mode: running bot in foreground so Task Scheduler can enforce single instance.
+    call :release_lock
+    set "LOCK_HELD=0"
     py -3 src\app.py >> "%~dp0logs\bot_console.log" 2>&1
   ) else (
-    set "BOT_LAUNCH_CMD=cmd /c "py -3 src\app.py >> "%~dp0logs\bot_console.log" 2>&1"
+    set "BOT_LAUNCH_CMD=cmd /c "py -3 src\app.py ^>^> "%~dp0logs\bot_console.log" 2^>^&1""
     call :launch_hidden
     timeout /t 1 /nobreak >nul
   )
 )
 
-call :release_lock
+rem Skipped after a scheduler-mode run: the lock there now would be another
+rem launcher's.
+if "%LOCK_HELD%"=="1" call :release_lock
 
 echo [run.bat] Done.
 endlocal

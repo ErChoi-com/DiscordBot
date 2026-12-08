@@ -124,7 +124,7 @@ core.[0-9]*
 .e2e_output/
 
 # Local ML models / weights
-models/sentence-transformers_all-MiniLM-L6-v2/
+models/_shelved/sentence-transformers_all-MiniLM-L6-v2/
 models/**/pytorch_model.bin
 models/**/*.safetensors
 models/**/*.onnx
@@ -185,9 +185,20 @@ data/jba/jobs/archive_index.db
 data/jba/jobs/archive_index.db-shm
 data/jba/jobs/archive_index.db-wal
 
+# The user's ✅/❌ verdicts (scripts/export_reaction_examples.py). The repo is
+# public: kept out until the user decides how the nightly training gets them.
+data/feedback/export/
+
 # Resume-quality lab: harness, frozen JD corpus, scored build outputs and PDFs.
 # Contains scraped posting text and generated resumes — working data, not source.
 .resume_lab/
 
 # ATS validation run reports (baseline in data/ats_baseline.json is tracked)
 .ats_validation/
+# netautomate browser profile and applicant answers (personal data)
+.netautomate/
+# Muse (the applying agent) briefs: queue address and applicant profile (personal data)
+.muse/
+# Go ATS fleet: the built binary, and its validator store
+ats_fleet/bin/
+data/ats_fleet/

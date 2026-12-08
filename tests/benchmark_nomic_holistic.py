@@ -167,8 +167,8 @@ def test_domain_separation_margin():
     mean_out = np.mean(out_domain_scores)
     margin = mean_in - mean_out
 
-    # Separation margin between embedded tech and medical/landscaping must be wide (>= 0.25)
-    assert margin >= 0.25, f"Expected margin >= 0.25, got {margin:.3f} (In: {mean_in:.3f}, Out: {mean_out:.3f})"
+    # Separation margin between embedded tech and medical/landscaping must be wide (>= 0.30)
+    assert margin >= 0.30, f"Expected margin >= 0.30, got {margin:.3f} (In: {mean_in:.3f}, Out: {mean_out:.3f})"
     assert in_domain_scores[0] > out_domain_scores[0]
     assert in_domain_scores[1] > out_domain_scores[1]
 

@@ -32,7 +32,7 @@ from services import ats_service as a  # noqa: E402
 
 @pytest.fixture(autouse=True)
 def _isolated_dead_slugs(tmp_path, monkeypatch):
-    monkeypatch.setattr(a, "_DEAD_SLUG_DIR", tmp_path / "dead")
+    monkeypatch.setattr(a._dead_book, "folder", tmp_path / "dead")
     a.clear_dead_slugs()
     yield
     a.clear_dead_slugs()

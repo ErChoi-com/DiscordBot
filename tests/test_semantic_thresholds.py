@@ -1,6 +1,10 @@
-"""Watcher thresholds: the MiniLM -> nomic migration and the 0.5-centred display scale.
+"""Watcher thresholds: the scale migrations and the 0.5-centred display scale.
 
-Stored thresholds are raw cosines on the nomic @768 scale. The panel shows
+Stored thresholds are raw cosines on the field-query scale (nomic @768,
+judged against the channel's field alone). Older states are migrated on
+load: MiniLM values are mapped onto the composite-query scale, and
+composite-query values are retired to `<key>_prev` because no map carries
+them across. The panel shows
 and accepts a rescaled number where each field's default reads 0.5; nothing
 downstream of the modal ever sees that number.
 """
@@ -15,7 +19,9 @@ from types import SimpleNamespace
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
+from quality import properties as P  # noqa: E402
 from services.semantic import thresholds as th  # noqa: E402
 from services.semantic.legacy import LEGACY_MINILM_ENV, legacy_minilm_enabled  # noqa: E402
 from state.store import JOB_DEFAULTS, RuntimeStore  # noqa: E402
@@ -26,21 +32,33 @@ KEYS = th.THRESHOLD_KEYS
 # ---------------------------------------------------------------- mapping
 
 
+def _ordered_pair(rng, lo=0.0, hi=1.0):
+    a, b = rng.uniform(lo, hi), rng.uniform(lo, hi)
+    return (a, b) if a <= b else (b, a)
+
+
 def test_minilm_map_hits_its_calibration_points_and_is_monotonic():
     for minilm, nomic in th._MINILM_TO_NOMIC:
         assert th.minilm_to_nomic(minilm) == pytest.approx(nomic, abs=1e-3)
-    grid = [i / 200 for i in range(201)]
-    mapped = [th.minilm_to_nomic(x) for x in grid]
-    assert all(b >= a for a, b in zip(mapped, mapped[1:]))
+    # A stricter old threshold never maps to a looser new one, anywhere,
+    # including past either end of the calibration.
+    P.monotonic(th.minilm_to_nomic, lambda rng: _ordered_pair(rng, -0.5, 1.5), seeds=range(2000))
+    P.bounded(th.minilm_to_nomic, lambda rng: rng.uniform(-2, 3), lo=lambda x: 0.0, hi=lambda x: 1.0, seeds=range(500))
     assert th.minilm_to_nomic(-1) == th.minilm_to_nomic(0)
     assert th.minilm_to_nomic(2) == 1.0
 
 
-def test_defaults_are_the_old_defaults_carried_across():
-    # The defaults are the mapped values rounded to two places.
-    assert th.minilm_to_nomic(0.30) == pytest.approx(th.DEFAULT_SEMANTIC_THRESHOLD, abs=0.005)
-    assert th.minilm_to_nomic(0.20) == pytest.approx(th.DEFAULT_ATS_SEMANTIC_THRESHOLD, abs=0.005)
+def test_composite_defaults_are_the_minilm_defaults_carried_across():
+    # The composite-scale defaults are the mapped values rounded to two places.
+    assert th.minilm_to_nomic(0.30) == pytest.approx(th.COMPOSITE_DEFAULT_SEMANTIC_THRESHOLD, abs=0.005)
+    assert th.minilm_to_nomic(0.20) == pytest.approx(th.COMPOSITE_DEFAULT_ATS_SEMANTIC_THRESHOLD, abs=0.005)
     assert th.minilm_to_nomic(0.55) == pytest.approx(th.DEFAULT_PLUGIN_THRESHOLD, abs=0.005)
+
+
+def test_field_defaults_are_shared_by_boards_and_ats():
+    # One query and one candidate shape for both sources now, so one bar.
+    assert th.DEFAULT_SEMANTIC_THRESHOLD == th.DEFAULT_ATS_SEMANTIC_THRESHOLD
+    assert 0.0 < th.DEFAULT_SEMANTIC_THRESHOLD < 1.0
     assert JOB_DEFAULTS["semantic_threshold"] == th.DEFAULT_SEMANTIC_THRESHOLD
     assert JOB_DEFAULTS["ats_semantic_threshold"] == th.DEFAULT_ATS_SEMANTIC_THRESHOLD
 
@@ -71,22 +89,21 @@ def test_default_displays_as_one_half_and_ends_are_fixed(key):
 
 @pytest.mark.parametrize("key", KEYS)
 def test_display_is_monotonic_and_inverts(key):
-    grid = [i / 1000 for i in range(1001)]
-    shown = [th.to_display(r, key) for r in grid]
-    assert all(b >= a for a, b in zip(shown, shown[1:]))
-    for raw in grid:
-        # to_display rounds to 3 places; the inverse is exact up to that.
-        assert th.from_display(th.to_display(raw, key), key) == pytest.approx(raw, abs=2e-3)
+    P.monotonic(lambda raw: th.to_display(raw, key), _ordered_pair, seeds=range(2000))
+    # to_display rounds to 3 places; the inverse is exact up to that.
+    P.round_trip(lambda raw: th.to_display(raw, key), lambda shown: th.from_display(shown, key),
+                 lambda rng: rng.random(), eq=lambda back, raw: abs(back - raw) <= 2e-3, seeds=range(2000))
 
 
 @pytest.mark.parametrize("key", KEYS)
 def test_reopening_and_resubmitting_the_modal_does_not_drift(key):
-    # A user who opens the panel and presses Submit without editing must not
-    # nudge the stored value on every round trip.
-    raw = 0.5731
-    once = th.from_display(float(th.format_display(raw, key)), key)
-    twice = th.from_display(float(th.format_display(once, key)), key)
-    assert twice == once
+    """A user who opens the panel and presses Submit without editing must not
+    nudge the stored value: the first submit settles it, and every later one
+    leaves it where it is -- for any stored value, typed or migrated."""
+    def submit(raw):
+        return th.from_display(float(th.format_display(raw, key)), key)
+    P.idempotent(submit, lambda rng: rng.random() if rng.random() < 0.6 else round(rng.random(), rng.randint(1, 4)),
+                 seeds=range(3000))
 
 
 def test_format_strips_trailing_zeros():
@@ -104,7 +121,19 @@ def _state(tmp_path: Path, payload: dict) -> Path:
     return path
 
 
-def test_store_migrates_minilm_thresholds_once(tmp_path, capsys):
+def test_retire_moves_numbers_aside_and_leaves_the_rest():
+    settings = {"semantic_threshold": 0.595, "ats_semantic_threshold": "junk", "hours_old": 24}
+    assert th.retire_composite_thresholds(settings) == {"semantic_threshold": 0.595}
+    assert "semantic_threshold" not in settings
+    assert settings["semantic_threshold_prev"] == 0.595
+    assert settings["ats_semantic_threshold"] == "junk"
+    assert settings["hours_old"] == 24
+
+
+def test_a_minilm_state_is_mapped_then_retired_once(tmp_path, capsys):
+    """MiniLM values pass through the composite scale -- the map they were
+    calibrated against -- and are then retired like any composite value.
+    The map must never be applied to a nomic number."""
     path = _state(tmp_path, {
         "channel_job_settings": {
             "1": {"semantic_threshold": 0.3, "ats_semantic_threshold": 0.2},
@@ -114,20 +143,53 @@ def test_store_migrates_minilm_thresholds_once(tmp_path, capsys):
     store = RuntimeStore(path)
     store.load()
     s1 = store.get_job_settings(1)
-    assert s1["semantic_threshold"] == th.minilm_to_nomic(0.3)
-    assert s1["ats_semantic_threshold"] == th.minilm_to_nomic(0.2)
+    assert s1["semantic_threshold"] == th.DEFAULT_SEMANTIC_THRESHOLD
+    assert s1["ats_semantic_threshold"] == th.DEFAULT_ATS_SEMANTIC_THRESHOLD
+    raw = store.channel_job_settings[1]
+    assert raw["semantic_threshold_prev"] == th.minilm_to_nomic(0.3)
+    assert raw["ats_semantic_threshold_prev"] == th.minilm_to_nomic(0.2)
     assert store.get_job_settings(2)["semantic_threshold"] == th.DEFAULT_SEMANTIC_THRESHOLD
-    assert "(MiniLM) ->" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "(MiniLM) ->" in out and "(nomic composite) -> default" in out
 
     on_disk = json.loads(path.read_text(encoding="utf-8"))
     assert on_disk["semantic_scale"] == th.SEMANTIC_SCALE
-    assert on_disk["channel_job_settings"]["1"]["semantic_threshold"] == th.minilm_to_nomic(0.3)
+    assert "semantic_threshold" not in on_disk["channel_job_settings"]["1"]
 
-    # A second load must not map the already-migrated value again.
     again = RuntimeStore(path)
     again.load()
-    assert again.get_job_settings(1)["semantic_threshold"] == th.minilm_to_nomic(0.3)
-    assert "(MiniLM) ->" not in capsys.readouterr().out
+    assert again.channel_job_settings[1]["semantic_threshold_prev"] == th.minilm_to_nomic(0.3)
+    assert "->" not in capsys.readouterr().out
+
+
+def test_a_composite_state_is_retired_not_mapped(tmp_path, capsys):
+    path = _state(tmp_path, {
+        "semantic_scale": th.NOMIC_COMPOSITE_SCALE,
+        "channel_job_settings": {"1": {"semantic_threshold": 0.595, "ats_semantic_threshold": 0.694}},
+    })
+    store = RuntimeStore(path)
+    store.load()
+    raw = store.channel_job_settings[1]
+    assert raw["semantic_threshold_prev"] == 0.595
+    assert raw["ats_semantic_threshold_prev"] == 0.694
+    assert store.get_job_settings(1)["semantic_threshold"] == th.DEFAULT_SEMANTIC_THRESHOLD
+    out = capsys.readouterr().out
+    assert "(MiniLM)" not in out and "(nomic composite) -> default" in out
+
+
+def test_a_reader_migrates_in_memory_without_writing(tmp_path):
+    """Scripts and the MCP server load the live bot's state; writing the
+    migration back while the old bot runs would let it remap the values."""
+    path = _state(tmp_path, {
+        "semantic_scale": th.NOMIC_COMPOSITE_SCALE,
+        "channel_job_settings": {"1": {"semantic_threshold": 0.595}},
+    })
+    before = path.read_text(encoding="utf-8")
+    store = RuntimeStore(path)
+    store.load(persist_migration=False)
+    assert store.get_job_settings(1)["semantic_threshold"] == th.DEFAULT_SEMANTIC_THRESHOLD
+    assert store.disk_scale == th.NOMIC_COMPOSITE_SCALE
+    assert path.read_text(encoding="utf-8") == before
 
 
 def test_store_on_current_scale_is_left_alone(tmp_path):
@@ -139,6 +201,7 @@ def test_store_on_current_scale_is_left_alone(tmp_path):
     store = RuntimeStore(path)
     store.load()
     assert store.get_job_settings(1)["semantic_threshold"] == 0.61
+    assert store.disk_scale == th.SEMANTIC_SCALE
     assert path.read_text(encoding="utf-8") == before
 
 

@@ -22,22 +22,22 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .configkey import GeminiSettings
-from . import listing as _listing
+from . import resume_writer, writer_auditor
 from .listing import (
     JobContext,
     ScrapedJobPosting,
-    STRUCTURED_CACHE_ROOT,
-    _iter_provider_responses,
-    _provider_switch_candidates,
     scrape_job_posting,
 )
+from .resume_writer import STRUCTURED_CACHE_ROOT
 from .structured import (
     StructuredSelection,
+    _effective_render_config,
     _build_user_request_block,
     TemplateCatalog,
     extract_json_object,
     _LISTING_STOPWORDS,
     extract_listing_keywords,
+    accept_fix,
     grounding_audit_prompt,
     load_structured_profile,
     parse_structured_response,
@@ -115,12 +115,18 @@ def latex_escape(text: str) -> str:
 def latex_to_plain(bullet: str) -> str:
     """Flatten a template bullet's LaTeX markup into plain prose."""
     text = str(bullet or "")
+    # Escaped braces are text, not grouping: hold them aside so the group
+    # braces can go below without leaving their backslashes behind.
+    # A line break (\\) is set aside first, or the "\\{" of "\\{x}" would read
+    # as an escaped brace.
+    text = text.replace("\\\\", "\x02").replace(r"\{", "\x00").replace(r"\}", "\x01")
     text = re.sub(r"\\(textbf|textit|emph|texttt)\{([^{}]*)\}", r"\2", text)
     text = re.sub(r"\\(textbf|textit|emph|texttt)\{([^{}]*)\}", r"\2", text)  # nested pass
     text = text.replace(r"\%", "%").replace(r"\&", "&").replace(r"\$", "$")
     text = text.replace(r"\_", "_").replace(r"\#", "#")
     text = re.sub(r"\\[a-zA-Z@]+\*?(?:\[[^\]]*\])?", " ", text)
-    text = text.replace("{", "").replace("}", "").replace("\\\\", " ")
+    text = text.replace("{", "").replace("}", "")
+    text = text.replace("\x00", "{").replace("\x01", "}").replace("\x02", " ")
     return re.sub(r"\s+", " ", text).strip()
 
 
@@ -158,10 +164,10 @@ def _reproduce_resume_selection(
     canonical selection with extracted listing keywords.
     """
     job_text = f"{job.title}\n{scraped_job.title}\n{scraped_job.description}"
-    cache_path = _listing._selection_cache_path(
+    cache_path = resume_writer._selection_cache_path(
         job.posting_url, catalog.header_block, scraped_job.description
     )
-    cached_raw = _listing._load_cached_selection(cache_path)
+    cached_raw = resume_writer._load_cached_selection(cache_path)
     if cached_raw:
         cached_selection = parse_structured_response(cached_raw, catalog)
         if cached_selection is not None:
@@ -385,13 +391,14 @@ def _audit_cover_paragraphs(
     skill_anchors: tuple[str, ...],
     client_factory: Callable[[str], Any] | None,
 ) -> tuple[set[int], list[str]]:
-    """LLM judge pass over cover-letter paragraphs, mirroring the resume
-    pipeline's grounding audit — the replacement for the old static
-    forbidden-terms list. Flags any paragraph making a concrete claim
-    (domain, named platform/technology, equipment, function substitution)
-    the candidate's real background does not support.
+    """The cover letter's auditor: finds any paragraph making a concrete claim
+    (domain, named platform/technology, equipment, function substitution) the
+    candidate's real background does not support, under the same rules as the
+    resume auditor's fabrication check, and repairs it in place
+    (`paragraphs` is changed) when its fix passes accept_fix. Only a paragraph
+    with no usable fix is flagged to be dropped.
 
-    Fail-open: a judge outage returns no flags, so paragraphs are never
+    Fail-open: an auditor outage returns no flags, so paragraphs are never
     dropped just because every provider was unavailable. Returns
     (flagged_indices, reasons).
     """
@@ -401,24 +408,15 @@ def _audit_cover_paragraphs(
         {"id": i, "section": "Cover Letter", "grounding": grounding, "bullet": text}
         for i, text in enumerate(paragraphs)
     ]
-    prompt = grounding_audit_prompt(items, skill_anchors)
-    candidates = sorted(
-        _provider_switch_candidates(settings),
-        key=lambda c: 0 if c.name == "gemini-flash" else 1,
-    )
-    for _provider_name, text in _iter_provider_responses(
-        settings,
-        prompt,
-        client_factory,
-        json_response=True,
-        candidates=candidates,
-    ):
-        payload = extract_json_object(text)
-        verdicts = payload.get("verdicts") if isinstance(payload, dict) else None
-        if not isinstance(verdicts, list):
-            continue
+    flagged: set[int] = set()
+    repairs: dict[int, str] = {}
 
-        flagged: set[int] = set()
+    def apply(payload: dict) -> list[str]:
+        verdicts = payload.get("verdicts")
+        if not isinstance(verdicts, list):
+            raise writer_auditor.AuditRejected("no verdicts in response")
+        flagged.clear()
+        repairs.clear()
         reasons: list[str] = []
         for verdict in verdicts:
             if not isinstance(verdict, dict) or not verdict.get("fabricated"):
@@ -427,14 +425,25 @@ def _audit_cover_paragraphs(
                 vid = int(verdict.get("id", ""))
             except (TypeError, ValueError):
                 continue
-            if 0 <= vid < len(paragraphs):
-                flagged.add(vid)
-                phrase = " ".join(str(verdict.get("phrase") or "").split())[:60]
-                detail = f" {phrase!r}" if phrase else ""
-                reasons.append(f"paragraph {vid}: ungrounded claim{detail}")
-        return flagged, reasons
+            if not 0 <= vid < len(paragraphs):
+                continue
+            phrase = " ".join(str(verdict.get("phrase") or "").split())
+            detail = f" {phrase[:60]!r}" if phrase else ""
+            fixed = accept_fix(paragraphs[vid], phrase, verdict.get("fix"), MAX_PARAGRAPH_CHARS)
+            if fixed is not None:
+                repairs[vid] = fixed
+                reasons.append(f"paragraph {vid}: repaired ungrounded claim{detail}")
+                continue
+            flagged.add(vid)
+            reasons.append(f"paragraph {vid}: ungrounded claim{detail}")
+        return reasons
 
-    return set(), []
+    outcome = writer_auditor.audit(settings, grounding_audit_prompt(items, skill_anchors), apply, client_factory)
+    if not outcome.ok:
+        return set(), []
+    for index, text in repairs.items():
+        paragraphs[index] = text
+    return set(flagged), outcome.notes
 
 
 #: Self-regard openers that assert enthusiasm instead of evidence. Every LLM
@@ -451,6 +460,7 @@ _SELF_REGARD_REPLACEMENT = "I would welcome the chance to"
 def validate_cover_paragraph(
     text: str,
     grounding: str,
+    allow_invented_metrics: bool = False,
 ) -> tuple[str | None, str]:
     """Returns (cleaned paragraph, "") or (None, reason).
 
@@ -472,10 +482,13 @@ def validate_cover_paragraph(
     if "**" in candidate or candidate.lstrip().startswith(("#", "-", "*")):
         return None, "contains markdown"
 
-    grounding_digits = set(_NUMBER_TOKEN_PATTERN.findall(grounding.replace(",", "")))
-    for token in _NUMBER_TOKEN_PATTERN.findall(candidate.replace(",", "")):
-        if token not in grounding_digits:
-            return None, f"ungrounded number {token!r}"
+    # Same rule as resume bullets: a figure the background never states is
+    # refused only while the profile does not allow invented metrics.
+    if not allow_invented_metrics:
+        grounding_digits = set(_NUMBER_TOKEN_PATTERN.findall(grounding.replace(",", "")))
+        for token in _NUMBER_TOKEN_PATTERN.findall(candidate.replace(",", "")):
+            if token not in grounding_digits:
+                return None, f"ungrounded number {token!r}"
 
     return candidate, ""
 
@@ -673,6 +686,7 @@ def generate_cover_letter(
         job, scraped_job, inventory, identity, listing_points, user_directive
     )
     grounding = _grounding_text(inventory, scraped_job, identity)
+    invented_metrics = catalog is not None and bool(_effective_render_config(catalog.render_config).allow_invented_metrics)
     candidate_grounding = _candidate_grounding_text(inventory, identity)
 
     provider_errors: list[str] = []
@@ -680,61 +694,54 @@ def generate_cover_letter(
     paragraphs: list[str] = []
     closing_sentence = ""
     dropped: list[str] = []
+    repaired: list[str] = []
 
-    for provider_name, text in _iter_provider_responses(
-        settings,
-        prompt,
-        client_factory,
-        json_response=True,
-        errors=provider_errors,
-    ):
+    def accept(provider_name: str, text: str) -> tuple[list[str], str] | None:
+        """Validate one writer reply, then have the auditor check it."""
         parsed = _parse_cover_response(text)
         if parsed is None:
             provider_errors.append(f"{provider_name}: response contained no valid JSON paragraphs")
-            continue
+            return None
 
-        candidate_paragraphs, closing_sentence = parsed
+        candidate_paragraphs, closing = parsed
         validated: list[str] = []
         for raw_paragraph in candidate_paragraphs:
-            cleaned, reason = validate_cover_paragraph(raw_paragraph, grounding)
+            cleaned, reason = validate_cover_paragraph(raw_paragraph, grounding, invented_metrics)
             if cleaned is None:
                 dropped.append(reason)
                 continue
             validated.append(cleaned)
-        if closing_sentence:
-            cleaned_closing, reason = validate_cover_paragraph(closing_sentence, grounding)
-            closing_sentence = cleaned_closing or ""
+        if closing:
+            cleaned_closing, reason = validate_cover_paragraph(closing, grounding, invented_metrics)
+            closing = cleaned_closing or ""
             if cleaned_closing is None:
                 dropped.append(f"closing: {reason}")
 
-        # LLM grounding audit: the plausibility arbiter for domain/tool claims
-        # (replaces the old static forbidden-terms list). Audited together in
-        # one call; the closing sentence rides along as the last item.
-        audit_input = list(validated)
-        closing_index = len(audit_input) if closing_sentence else None
-        if closing_sentence:
-            audit_input.append(closing_sentence)
-        # The paragraph audit is an extra model call, so a reduced quota share
-        # drops it the same way the resume pipeline drops its own audits. The
-        # deterministic grounding checks around it still run.
+        # The auditor is the plausibility arbiter for domain/tool claims.
+        # Audited together in one call; the closing sentence rides along as
+        # the last item. It is an extra model call, so a reduced quota share
+        # drops it the same way the resume pipeline drops its own; the
+        # deterministic grounding checks above still run.
+        audit_input = validated + ([closing] if closing else [])
         if audit_input and (allowance is None or allowance.permits("grounding_audit")):
             flagged, audit_reasons = _audit_cover_paragraphs(
                 settings, audit_input, candidate_grounding, inventory.skill_anchors, client_factory
             )
-            dropped.extend(audit_reasons)
-            if closing_index is not None and closing_index in flagged:
-                closing_sentence = ""
-            validated = [p for i, p in enumerate(validated) if i not in flagged]
+            # A repaired paragraph comes back in audit_input, edited in place.
+            repaired.extend(reason for reason in audit_reasons if "repaired" in reason)
+            dropped.extend(reason for reason in audit_reasons if "repaired" not in reason)
+            if closing:
+                closing = "" if len(validated) in flagged else audit_input[len(validated)]
+            validated = [p for i, p in enumerate(audit_input[: len(validated)]) if i not in flagged]
 
         if len(validated) < MIN_BODY_PARAGRAPHS:
-            provider_errors.append(
-                f"{provider_name}: only {len(validated)} paragraph(s) survived validation"
-            )
-            continue
+            provider_errors.append(f"{provider_name}: only {len(validated)} paragraph(s) survived validation")
+            return None
+        return validated, closing
 
-        paragraphs = validated
-        used_provider = provider_name
-        break
+    draft = writer_auditor.write(settings, prompt, accept, client_factory, errors=provider_errors)
+    if draft is not None:
+        (paragraphs, closing_sentence), used_provider = draft.value, draft.provider
 
     deterministic = False
     if not paragraphs:
@@ -779,6 +786,7 @@ def generate_cover_letter(
         "listing_points": listing_points,
         "paragraphs": len(paragraphs),
         "dropped_paragraphs": dropped,
+        "repaired_paragraphs": repaired,
         "deterministic": deterministic,
         "provider_errors": provider_errors,
     }

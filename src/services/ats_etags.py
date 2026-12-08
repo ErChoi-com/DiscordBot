@@ -58,6 +58,7 @@ from __future__ import annotations
 import sqlite3
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -102,6 +103,35 @@ _staged: dict[str, dict[str, tuple[str, str, str]]] = {}
 _pending: dict[str, dict[str, tuple[str, str, str]]] = {}
 # platform -> boards this fan-out skipped because the server said 304.
 _unchanged: dict[str, int] = {}
+
+
+class _ExternalRuns:
+    """Commits for fan-outs run outside this process (the Go fleet, which
+    keeps its own validator store). Same two-phase rule as the buffers above:
+    commit() calls one only after the rows are logged, and reset() drops it
+    uncalled. Callers hold _lock."""
+
+    def __init__(self) -> None:
+        self._by_platform: dict[str, Callable[[], int]] = {}
+
+    def adopt(self, platform: str, committer: Callable[[], int]) -> None:
+        self._by_platform[platform] = committer
+
+    def take(self, platform: str) -> Callable[[], int] | None:
+        return self._by_platform.pop(platform, None)
+
+    def clear(self) -> None:
+        self._by_platform.clear()
+
+
+_external = _ExternalRuns()
+
+
+def adopt_external(platform: str, unchanged: int, committer: Callable[[], int]) -> None:
+    """Record a fan-out whose validators live elsewhere, for commit() to finish."""
+    with _lock:
+        _unchanged[platform] = int(unchanged)
+        _external.adopt(platform, committer)
 
 
 def _connect() -> sqlite3.Connection | None:
@@ -175,6 +205,7 @@ def reset(platform: str) -> None:
         _pending.pop(platform, None)
         _unchanged.pop(platform, None)
         _snapshot.pop(platform, None)
+        _external.take(platform)
     if not ENABLED:
         return
     conn = _connect()
@@ -294,6 +325,9 @@ def commit(platform: str) -> int:
     """
     with _lock:
         pending = _pending.pop(platform, None) or {}
+        external = _external.take(platform)
+    if external is not None:
+        return external() if ENABLED else 0
     if not ENABLED or not pending:
         return 0
     conn = _connect()
@@ -345,3 +379,4 @@ def clear_all() -> None:
         _staged.clear()
         _pending.clear()
         _unchanged.clear()
+        _external.clear()

@@ -227,17 +227,28 @@ def sample_pairs(corpus: list[dict], profiles: list[str], n: int, seed: int) -> 
     return [(item, prof[k % len(prof)]) for k, item in enumerate(picked)]
 
 
+_SANDBOX_LOCK = threading.Lock()
+
+
 def sandbox_profile(profile: str) -> Path:
     """A copy of the profile folder to build from. Loading a profile can rewrite
     its files (auto-tagging, repairs), and trials must never edit a real user's
-    resume. Copied once per profile; delete trials/sandbox to refresh."""
+    resume. Re-copied whenever the real profile changed since the last copy:
+    a copy kept from 2026-09-11 had trials judging a resume two months out of
+    date (2026-11-19). Locked, since parallel builds share one copy."""
     import shutil
 
     from services.resumes.resume import RESUMES_CACHE_ROOT
 
+    src = RESUMES_CACHE_ROOT / profile
     dest = TRIALS / "sandbox" / profile
-    if not dest.exists():
-        shutil.copytree(RESUMES_CACHE_ROOT / profile, dest)
+    stamp = dest / ".copied_from_mtime"
+    newest = str(max(p.stat().st_mtime_ns for p in src.iterdir() if p.is_file()))
+    with _SANDBOX_LOCK:
+        if not stamp.exists() or stamp.read_text(encoding="utf-8") != newest:
+            shutil.rmtree(dest, ignore_errors=True)
+            shutil.copytree(src, dest)
+            stamp.write_text(newest, encoding="utf-8")
     return dest
 
 
@@ -273,6 +284,7 @@ def cmd_run(args) -> int:
     from config import load_config
     from services.resumes.configkey import load_gemini_settings
     import services.resumes.listing as listing
+    import services.resumes.providers as providers
     from services.resumes.listing import JobContext, ScrapedJobPosting, generate_resume_rewrite
 
     # Record the exact render inputs (catalog, LLM selection, JD tools) of each
@@ -291,7 +303,7 @@ def cmd_run(args) -> int:
     listing.structured_refit = recording_refit
 
     # Context cost: every LLM call a build makes, and its prompt size.
-    real_iter = listing._iter_provider_responses
+    real_iter = providers._iter_provider_responses
 
     def recording_iter(settings_, prompt, *i_args, **i_kwargs):
         if not captured.prompts:  # the first call is the main rewrite prompt
@@ -299,17 +311,20 @@ def cmd_run(args) -> int:
         captured.prompts.append(len(prompt))
         return real_iter(settings_, prompt, *i_args, **i_kwargs)
 
-    listing._iter_provider_responses = recording_iter
+    providers._iter_provider_responses = recording_iter
 
-    # The selection as the model returned it, before the grounding audit blanks
-    # flagged bullets -- so an audit change can be replayed without a new build.
-    real_audit = listing._audit_selection_grounding
+    # The selection as the writer returned it, before the auditor reverts,
+    # cuts or adds figures -- so an audit change can be replayed without a new
+    # build.
+    import services.resumes.resume_auditor as resume_auditor
+
+    real_audit = resume_auditor.run_resume_audit
 
     def recording_audit(settings_, catalog_, selection_, *a_args, **a_kwargs):
         captured.pre_audit = copy.deepcopy(selection_)
         return real_audit(settings_, catalog_, selection_, *a_args, **a_kwargs)
 
-    listing._audit_selection_grounding = recording_audit
+    resume_auditor.run_resume_audit = recording_audit
 
     # What the nomic engine decided on each build: posting pieces the
     # boilerplate head cut, JD keyword margins, owned-skill cosines. Without
@@ -334,22 +349,24 @@ def cmd_run(args) -> int:
         return mask
 
     posting_classifier._nomic_boilerplate_mask = recording_mask
-    real_terms = structured.score_skill_terms
+    # Patched where each is looked up: the structured package's submodules.
+    real_terms = structured.listing_keywords.score_skill_terms
 
     def recording_terms(terms):
         margins = real_terms(terms)
         _trace("skill_terms", margins and {t: round(m, 3) for t, m in margins.items()})
         return margins
 
-    structured.score_skill_terms = recording_terms
-    real_skill_scores = structured._semantic_skill_scores
+    structured.listing_keywords.score_skill_terms = recording_terms
+    real_skill_scores = structured.skills._semantic_skill_scores
 
     def recording_skill_scores(items, jd_text):
         scores = real_skill_scores(items, jd_text)
         _trace("owned_skills", scores and {t: round(s, 3) for t, s in scores.items()})
         return scores
 
-    structured._semantic_skill_scores = recording_skill_scores
+    structured.skills._semantic_skill_scores = recording_skill_scores
+    structured.skills_section._semantic_skill_scores = recording_skill_scores
 
     corpus = json.loads(CORPUS.read_text(encoding="utf-8"))
     out = TRIALS / "runs" / args.tag
@@ -457,7 +474,7 @@ def cmd_boilerplate(args) -> int:
     corpus = corpus[:args.n]
     engine = get_semantic_engine()
     weight, bias, classes = engine.get_task_weights("posting", dim=NOMIC_DIM)
-    structured.retain_resume_relevant_text = lambda text: text  # score, don't cut
+    structured.jd_text.retain_resume_relevant_text = lambda text: text  # score, don't cut
 
     out = TRIALS / "boilerplate" / f"{args.tag}.jsonl"
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -554,7 +571,7 @@ def cmd_boilerplate_diff(args) -> int:
             kept = {}
             for name, (ctx_head, t) in configs.items():
                 posting_classifier._context_head = lambda h=ctx_head: h
-                structured.retain_resume_relevant_text = functools.partial(real_retain, nomic_threshold=t)
+                structured.jd_text.retain_resume_relevant_text = functools.partial(real_retain, nomic_threshold=t)
                 text = structured.strip_listing_plumbing(item["description"])
                 chars[name] += len(text)
                 bullet_chars[name] += len(structured.strip_listing_plumbing(item["description"], drop_company_context=True))
@@ -569,7 +586,7 @@ def cmd_boilerplate_diff(args) -> int:
             if index % 25 == 0:
                 print(f"{index}/{len(corpus)}")
     finally:
-        structured.retain_resume_relevant_text = real_retain
+        structured.jd_text.retain_resume_relevant_text = real_retain
         posting_classifier._context_head = real_head
     print(f"\nprompt text chars: {chars[base]} {base} -> {chars[cand]} {cand}")
     print(f"bullet prompt chars (company copy dropped too): {bullet_chars[base]} -> {bullet_chars[cand]}")
@@ -607,8 +624,13 @@ def parse_rendered(latex: str) -> dict[str, list[tuple[str, list[str]]]]:
             continue
         if current is None:
             continue
-        if line.startswith("\\begin{itemize}"):
+        # Two list conventions: itemize/\item, and Jake-style
+        # \resumeItemListStart/\resumeItem{...} (rickydisappoints), which this
+        # read as one bullet a resume until 2026-11-19.
+        if line.startswith(("\\begin{itemize}", "\\resumeItemListStart")):
             current.append((last_line, []))
+        elif line.startswith("\\resumeItem{") and line.endswith("}") and current:
+            current[-1][1].append(line[len("\\resumeItem{"):-1].strip())
         elif line.startswith("\\item") and current:
             current[-1][1].append(line[len("\\item"):].strip())
         elif not line.startswith(("\\end{", "\\smallskip", "\\vspace", "\\resumeItemListEnd")):
@@ -860,6 +882,105 @@ def cmd_rerender(args) -> int:
         _write_json(out / pkl.with_suffix("").with_suffix(".json").name, rec)
         count += 1
     print(f"re-rendered {count} builds from {args.source} -> {out}")
+    return 0
+
+
+# ---------------------------------------------------------------- bolds
+
+_THIN_POSTING_CHARS = 300
+
+
+def bold_verdicts(latex: str, jd_text: str) -> dict:
+    """Each experience/project bullet bold judged against the posting.
+
+    listing: the bold, or a recognised skill inside it, is in the posting text.
+    adjacent: same skill family as a skill the posting names.
+    off: neither. A posting-named skill left unbolded in a bullet is a miss.
+    Template label lines ("\\textbf{Coursework:} ...") are not bullets here.
+    """
+    from services.resumes.structured.bullet_text import _whole_token_search
+    from services.resumes.structured.skills import _SKILL_FAMILIES, posting_names_skill, skill_family
+
+    # Vocabulary families only, no role cues: a bold the gate keeps for a
+    # role ("data scientist" -> TensorFlow) shows up here as off, so this
+    # stays a check on the gate rather than a copy of it.
+    vocab = sorted({t for terms in _SKILL_FAMILIES.values() for t in terms}, key=len, reverse=True)
+    posting_terms = {t for t in vocab if posting_names_skill(jd_text, t)}
+    posting_families = {skill_family(t) for t in posting_terms}
+    out: dict = {"listing": [], "adjacent": [], "off": [], "missed": [], "missed_adjacent": [],
+                 "bullets": 0}
+    for name, entries in parse_rendered(latex).items():
+        if name.lower().startswith(("education", "technical skills", "skills")):
+            continue
+        for _header, bullets in entries:
+            for bullet in bullets:
+                if re.match(r"\s*\\textbf\{[^}]*:\}", bullet):
+                    continue
+                out["bullets"] += 1
+                bolds = re.findall(r"\\textbf\{([^{}]*)\}", bullet)
+                for bold in bolds:
+                    core = bold.strip()
+                    inner = [t for t in vocab if _whole_token_search(core, t)]
+                    if _whole_token_search(jd_text, core) or any(t in posting_terms for t in inner):
+                        out["listing"].append(core)
+                    elif any(skill_family(t) in posting_families for t in (core, *inner) if skill_family(t)):
+                        out["adjacent"].append(core)
+                    else:
+                        out["off"].append(core)
+                plain = re.sub(r"\\textbf\{[^{}]*\}", " ", bullet)
+                for term in vocab:
+                    if len(term) < 2 or not posting_names_skill(plain, term) or any(
+                            _whole_token_search(b, term) for b in bolds):
+                        continue
+                    if term in posting_terms:
+                        out["missed"].append(term)
+                    elif skill_family(term) in posting_families:
+                        out["missed_adjacent"].append(term)
+    return out
+
+
+def cmd_bolds(args) -> int:
+    """Bold precision (listing + adjacent over all bolds) and misses per build."""
+    run_dir = TRIALS / "runs" / args.tag
+    totals = {"listing": 0, "adjacent": 0, "off": 0, "missed": 0, "missed_adjacent": 0, "bullets": 0}
+    for path in sorted(run_dir.glob("0*.json")):
+        if path.name.endswith(".preaudit.json"):
+            continue
+        rec = json.loads(path.read_text(encoding="utf-8"))
+        source = rec.get("rerendered_from")
+        pkl = (TRIALS / "runs" / source if source else run_dir) / (path.stem + ".render.pkl")
+        if not rec.get("latex") or not pkl.exists():
+            continue
+        jd_text = _load_render_inputs(pkl)[1].get("jd_text") or ""
+        if len(jd_text) < _THIN_POSTING_CHARS:
+            print(f"{path.stem[:48]:48} skipped: posting text {len(jd_text)} chars")
+            continue
+        v = bold_verdicts(rec["latex"], jd_text)
+        for key in totals:
+            totals[key] += v[key] if key == "bullets" else len(v[key])
+        print(f"{path.stem[:48]:48} bullets={v['bullets']:2} listing={len(v['listing']):2} "
+              f"adjacent={len(v['adjacent']):2} off={len(v['off']):2} missed={len(v['missed']):2} "
+              f"missed_adj={len(v['missed_adjacent']):2}")
+        if args.show:
+            for key in ("adjacent", "off", "missed", "missed_adjacent"):
+                if v[key]:
+                    print(f"    {key}: {', '.join(v[key])}")
+        if args.bullets:
+            # The whole posting and every bullet, so a person can judge the
+            # bolds by what the posting asks for, not by the vocabulary.
+            print("  POSTING: " + re.sub(r"\s+", " ", jd_text)[:args.bullets])
+            for name, entries in parse_rendered(rec["latex"]).items():
+                if name.lower().startswith(("education", "technical skills", "skills")):
+                    continue
+                for _header, bullets in entries:
+                    for bullet in bullets:
+                        print("   - " + re.sub(r"\\textbf\{([^{}]*)\}", r"**\1**", bullet))
+    bolded = totals["listing"] + totals["adjacent"] + totals["off"]
+    precision = (bolded - totals["off"]) / bolded if bolded else 1.0
+    print(f"TOTAL bullets={totals['bullets']} bolds={bolded} listing={totals['listing']} "
+          f"adjacent={totals['adjacent']} off={totals['off']} missed={totals['missed']} "
+          f"missed_adj={totals['missed_adjacent']} precision={precision:.2f} "
+          f"bolds/bullet={bolded / max(totals['bullets'], 1):.2f}")
     return 0
 
 
@@ -1256,6 +1377,11 @@ def main() -> int:
     rr = sub.add_parser("rerender", help="replay recorded render inputs through current code")
     rr.add_argument("source")
     rr.add_argument("tag")
+    bo = sub.add_parser("bolds", help="judge each bullet bold against the posting's skills")
+    bo.add_argument("tag")
+    bo.add_argument("--show", action="store_true", help="print the adjacent, off and missed terms")
+    bo.add_argument("--bullets", type=int, nargs="?", const=2500, default=0,
+                    help="print the posting (first N chars) and every bullet")
     p = sub.add_parser("report")
     p.add_argument("tag")
     p.add_argument("--png", action="store_true")
@@ -1289,7 +1415,7 @@ def main() -> int:
         if not get_semantic_engine().load_task_weights("posting", args.posting_head):
             sys.exit(f"could not load posting head {args.posting_head}")
         print(f"posting head: {args.posting_head}", flush=True)
-    return {"layout": cmd_layout, "harvest": cmd_harvest, "run": cmd_run, "prompt": cmd_prompt, "rerender": cmd_rerender,
+    return {"layout": cmd_layout, "harvest": cmd_harvest, "run": cmd_run, "prompt": cmd_prompt, "rerender": cmd_rerender, "bolds": cmd_bolds,
             "report": cmd_report, "boilerplate": cmd_boilerplate,
             "boilerplate-diff": cmd_boilerplate_diff, "argcheck": cmd_argcheck}[args.cmd](args)
 

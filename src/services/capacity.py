@@ -65,7 +65,7 @@ _SYSTEM_PATHS = frozenset(
     (_CGROUP_V2_CPU, _CGROUP_V1_QUOTA, _CGROUP_V1_PERIOD,
      _CGROUP_V2_MEM, _CGROUP_V1_MEM, _MEMINFO)
 )
-_ABSENT: set[Path] = set()
+_ABSENT: set[Path] = set()  # quality: allow QD004 (bounded: a few fixed system paths)
 
 
 def _read_text(path: Path) -> str | None:

@@ -318,6 +318,7 @@ def main() -> int:
     ap.add_argument("--encoder", type=Path, help="embed with this fine-tuned checkpoint instead of frozen nomic")
     ap.add_argument("--device", default=None, help="cpu or cuda (default: cuda when available)")
     ap.add_argument("--save", action="store_true", help="train and write the ctx+mlp ensemble artifact")
+    ap.add_argument("--save-dir", type=Path, default=SAVE_DIR, help="destination directory for saved ensemble")
     ap.add_argument("--budget", type=float, default=0.005, help="--save: val content-char loss allowed per drop class")
     args = ap.parse_args()
     device = args.device or ("cuda" if torch.cuda.is_available() else "cpu")
@@ -436,7 +437,9 @@ def save_ensemble(args, rows, x, y_all, lengths, splits, w_tr, w_va, report, sco
                "budget": args.budget, "seeds": args.seeds, "prescrub": bool(args.prescrub),
                "pieces": str(args.pieces)}
     report["results"]["ctx+mlp ensemble"] = metrics
-    path = SAVE_DIR / ARTIFACT_NAME
+    save_dir = args.save_dir or SAVE_DIR
+    save_dir.mkdir(parents=True, exist_ok=True)
+    path = save_dir / ARTIFACT_NAME
     save_context_head(path, states, thresholds, {k: v for k, v in metrics.items() if k != "test"})
     print(json.dumps({"val": calib, "test": at_test}), flush=True)
     print("ensemble", json.dumps(metrics["test"]["all"]), flush=True)

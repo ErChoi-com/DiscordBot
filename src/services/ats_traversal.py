@@ -42,7 +42,7 @@ Two decisions carry this module.
 
 **Order by digest, not by name.** Sorting on blake2b(slug) is uncorrelated with
 the first letter, so any prefix of that order is a cross-section of the whole
-fleet rather than the A's. It generalises the trick `ats_service._recheck_days_for`
+fleet rather than the A's. It generalises the trick `ats_dead_slugs.recheck_days_for`
 already uses to stop dead-slug re-probes coming due all at once.
 
 **Resume from a digest, not an index.** The fleet is not stable -- the harvest
