@@ -566,7 +566,7 @@ matters.
 
 ## Reddit login
 
-`setup_reddit_browser.py` needs a graphical session, so run it on the host and
+`scripts/setup_reddit_browser.py` needs a graphical session, so run it on the host and
 let the container pick up the resulting `chrome_profile/` through the bind
 mount. The Reddit bypass ladder degrades on its own without it.
 

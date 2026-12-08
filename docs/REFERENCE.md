@@ -172,7 +172,7 @@ Install it into the **same interpreter the bot actually runs under**, which unde
 One-time Reddit session setup (optional, improves Reddit reliability a lot):
 
 ```bash
-python setup_reddit_browser.py
+python scripts/setup_reddit_browser.py
 ```
 
 It logs into Reddit in the bot's Chrome profile, optionally copying an existing
@@ -314,7 +314,7 @@ python sync_geonames.py                        # pulls the GeoNames export, buil
 install -m 600 -o botuser -g botuser /dev/null /opt/discordbot/.env
 echo 'discordtoken=YOUR_TOKEN' | sudo tee -a /opt/discordbot/.env
 
-python setup_reddit_browser.py                 # optional; needs a graphical session
+python scripts/setup_reddit_browser.py                 # optional; needs a graphical session
 
 sudo cp deploy/discordbot.service /etc/systemd/system/   # EDIT the paths in it first
 sudo systemctl daemon-reload
@@ -433,7 +433,7 @@ throttling compounds the timeout pressure above.
 `/health` prints the detected values (`Hardware: cpu=… mem=… scale=…`) — the
 quickest way to confirm a new host sized itself the way you expected.
 
-`setup_reddit_browser.py` needs a real display and refuses early when
+`scripts/setup_reddit_browser.py` needs a real display and refuses early when
 `DISPLAY`/`WAYLAND_DISPLAY` are unset — on a headless server, run it on a desktop
 and copy the resulting `chrome_profile/` across.
 
@@ -1297,9 +1297,9 @@ dropping everything. Then `.health` for that channel's error history.
 job settings, or set `[semantic] match_target = "title"`, or set
 `enabled = false` to fall back to keyword matching.
 
-**Reddit returns nothing.** Run `python verify_reddit.py`, which reports which
+**Reddit returns nothing.** Run `python scripts/verify_reddit.py`, which reports which
 bypass layers are active (SOCKS5 proxy / curl_cffi) and what each rung returns.
-If the browser rung is the problem, re-run `setup_reddit_browser.py` with the bot
+If the browser rung is the problem, re-run `scripts/setup_reddit_browser.py` with the bot
 stopped.
 
 **Chrome profile lock errors that will not clear.** The lock owner is almost
@@ -1326,7 +1326,7 @@ whether the problem is the template/TeX install or the generated content.
 
 **Debug scripts and utilities** live in `scripts/`: `bootstrap_profile.py`,
 diagnostic tools (`validate_ats.py`, `compute_metrics.py`), and several
-targeted `test_*.py` probes in `tests/`. `.e2e_pipeline.py` in the root runs a full
+targeted `test_*.py` probes in `tests/`. `scripts/e2e_pipeline.py` in the root runs a full
 channel-settings → scrape → resume → PDF pass outside Discord.
 
 ---
@@ -1404,9 +1404,9 @@ deploy/docker_smoke.py      proves the container can launch Chromium and compile
 .github/workflows/docker-image.yml  builds the image and runs the smoke test in CI
 sync_ats_companies.py       sparse git sync of ATS company lists
 sync_geonames.py            pulls the GeoNames export and rebuilds data/geo.db
-setup_reddit_browser.py     one-time Reddit login into the bot's Chrome profile
-verify_reddit.py            diagnostic for the Reddit bypass ladder
-.e2e_pipeline.py            end-to-end scrape -> resume -> PDF outside Discord
+scripts/setup_reddit_browser.py     one-time Reddit login into the bot's Chrome profile
+scripts/verify_reddit.py            diagnostic for the Reddit bypass ladder
+scripts/e2e_pipeline.py            end-to-end scrape -> resume -> PDF outside Discord
 ```
 
 ---

@@ -16,7 +16,7 @@ from .consistency import MAX_BOLD_TERM_BULLETS
 
 
 # Hard ceiling on a free-form directive at the prompt layer. The Discord
-# handler already clamps, but CLI entry points (.e2e_pipeline.py) pass argv
+# handler already clamps, but CLI entry points (scripts/e2e_pipeline.py) pass argv
 # straight through, so the guarantee has to live where the prompt is actually assembled.
 MAX_USER_DIRECTIVE_CHARS = 600
 

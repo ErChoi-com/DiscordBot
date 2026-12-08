@@ -19,7 +19,7 @@ extend-exclude = [
     "data",
     "models",
     "resumes",
-    "future_work",
+    "docs/future_work",
     ".e2e_output",
 ]
 

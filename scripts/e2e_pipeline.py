@@ -1,9 +1,9 @@
 """e2e pipeline: read jobs-goon channel settings -> scrape listing -> resume -> PDF + listing txt.
 
 Usage:
-  python .e2e_pipeline.py                    # auto-picks first enabled job channel
-  python .e2e_pipeline.py <channel_id>       # targets a specific channel's saved settings
-  python .e2e_pipeline.py "(use the ABB one)"  # steers listing choice AND the model
+  python scripts/e2e_pipeline.py                    # auto-picks first enabled job channel
+  python scripts/e2e_pipeline.py <channel_id>       # targets a specific channel's saved settings
+  python scripts/e2e_pipeline.py "(use the ABB one)"  # steers listing choice AND the model
 
 Args are order-free: an integer is a channel id, a "(...)" span is a free-form
 directive, anything else is a profile key.
@@ -15,7 +15,7 @@ import sys
 import time
 from pathlib import Path
 
-ROOT = Path(__file__).parent
+ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from config import load_config
@@ -57,7 +57,7 @@ def pick_listing(items: list[dict], directive: str) -> dict:
     Without a directive the first item carrying a description wins (the LLM
     needs real content). With one, prefer a listing whose title/company/site
     matches the directive's words — this is what makes
-    ``python .e2e_pipeline.py "(use the ABB listing)"`` select ABB instead of
+    ``python scripts/e2e_pipeline.py "(use the ABB listing)"`` select ABB instead of
     whatever the scraper happened to return first.
     """
     if not items:
@@ -156,7 +156,7 @@ def main() -> None:
     if profile_key is None:
         available = [p.name for p in sorted(RESUMES_CACHE_ROOT.iterdir()) if p.is_dir() and p.name != EXAMPLE_PROFILE_KEY and profile_cache_seed_ready(p)]
         print(f"\nERROR: Cannot infer owner profile. Available: {available}")
-        print(f"  Pass a profile name as an arg: python .e2e_pipeline.py xboxsignout._")
+        print("  Pass a profile name as an arg: python scripts/e2e_pipeline.py xboxsignout._")
         sys.exit(1)
     profile_dir   = RESUMES_CACHE_ROOT / profile_key
     template_path = profile_dir / "template.tex"
@@ -190,10 +190,10 @@ def main() -> None:
     item = pick_listing(items, directive)
     if directive:
         print(f"\n  Directive      : {directive}")
-    print(f"\n--- listing ---")
+    print("\n--- listing ---")
     for key, value in item.items():
         print(f"  {key}: {value}")
-    print(f"--- end listing ---")
+    print("--- end listing ---")
 
     # ── STEP 2: Parse job context ─────────────────────────────────────────────
     print(f"\n{SEP}")

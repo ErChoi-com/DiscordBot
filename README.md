@@ -51,7 +51,7 @@ Optional extras:
 
 ```bash
 pip install -r requirements-semantic.txt   # semantic filter (installs torch, about 2 GB)
-python setup_reddit_browser.py             # one-time Reddit login; run it while the bot is stopped
+python scripts/setup_reddit_browser.py             # one-time Reddit login; run it while the bot is stopped
 ```
 
 ### Deploying
@@ -136,7 +136,7 @@ Discord ─► CommandRouter ─► PriorityWorkScheduler ─┬─ WatcherManag
 | ATS finds zero jobs | Run `python sync_ats_companies.py` |
 | "Another runtime owner is active" | Run `python run.py --forcerun` |
 | Resume won't compile | Run `.resumecheck`, then read `.resume_cache/compile_logs/<profile>.log` |
-| Reddit returns nothing | Run `python verify_reddit.py` |
+| Reddit returns nothing | Run `python scripts/verify_reddit.py` |
 
 More entries are in the [runbook](docs/REFERENCE.md#operational-runbook).
 

@@ -2,7 +2,7 @@
 Reddit bypass verification script.
 
 Run from the project root:
-    python verify_reddit.py
+    python scripts/verify_reddit.py
 
 What it checks:
   1. Which bypass layers are active (SOCKS5 proxy / curl_cffi)
@@ -16,7 +16,7 @@ import os
 from pathlib import Path
 
 # ── Bootstrap: load .env into os.environ (same logic as load_config) ─────────
-_env_path = Path(__file__).parent / ".env"
+_env_path = Path(__file__).resolve().parents[1] / ".env"
 if _env_path.exists():
     for _raw in _env_path.read_text(encoding="utf-8").splitlines():
         _line = _raw.strip()
@@ -25,7 +25,7 @@ if _env_path.exists():
         _k, _v = _line.split("=", 1)
         os.environ.setdefault(_k.strip(), _v.strip().strip('"').strip("'"))
 
-sys.path.insert(0, str(Path(__file__).parent / "src"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from services.reddit_service import (
     _CURL_CFFI_AVAILABLE,
@@ -132,10 +132,10 @@ def main() -> None:
             print("    1. Get SOCKS5 proxy credentials from your provider")
             print("    2. In .env set:")
             print("       REDDIT_PROXIES=socks5://USER:PASS@HOST:PORT")
-            print("    3. Re-run: python verify_reddit.py")
+            print("    3. Re-run: python scripts/verify_reddit.py")
         print()
         print("  Also check the Playwright/Chrome session layer (browser_service):")
-        print("    Run: python setup_reddit_browser.py")
+        print("    Run: python scripts/setup_reddit_browser.py")
 
 
 if __name__ == "__main__":

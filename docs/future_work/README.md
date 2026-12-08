@@ -30,11 +30,11 @@ list would have shrunk permanently.
 
 ```bash
 # Type ratchet (no runtime impact; gates CI once the patch below lands)
-mv future_work/mypy.ini .
+mv docs/future_work/mypy.ini .
 python -m pip install mypy && python -m mypy      # expect: Success
 
 # CI type-check step
-git apply future_work/02-ci-mypy-step.patch
+git apply docs/future_work/02-ci-mypy-step.patch
 ```
 
 Note before enabling `metrics.yml`: it commits from CI, and the archive commit

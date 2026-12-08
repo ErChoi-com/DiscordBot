@@ -7,7 +7,7 @@ Do NOT run this while the bot is running: validation launches the same runtime
 Chrome profile the bot uses, and two owners of that profile will conflict.
 
 Usage:
-    python setup_reddit_browser.py
+    python scripts/setup_reddit_browser.py
 """
 import json
 import os
@@ -17,7 +17,7 @@ import sys
 import time
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).parent / "src"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from services import platform_support
 
@@ -30,7 +30,7 @@ except ImportError:
 _SESSION_FILES = ["Cookies", "Preferences", "Login Data"]
 _SESSION_DIRS  = ["Network", "Local Storage", "Session Storage", "IndexedDB"]
 
-BOT_PROFILE = Path(__file__).parent / "chrome_profile"
+BOT_PROFILE = Path(__file__).resolve().parents[1] / "chrome_profile"
 
 
 def _find_profiles() -> list[tuple[str, str, Path]]:

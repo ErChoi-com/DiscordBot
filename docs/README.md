@@ -26,5 +26,6 @@ from the rest of the docs. Read the live one; treat the others as history.
 Docs that live next to the code they describe stay there rather than moving
 here: [`deploy/DOCKER.md`](../deploy/DOCKER.md) for the container,
 [`src/resumes/resume-system.md`](../src/resumes/resume-system.md) for the resume
-pipeline, and [`future_work/README.md`](../future_work/README.md) for work that
-is staged but not applied.
+pipeline. Work that is staged but not applied is in
+[`future_work/README.md`](future_work/README.md); competitor research is in
+[`research/`](research/).

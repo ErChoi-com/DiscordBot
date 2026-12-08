@@ -499,7 +499,7 @@ def _do_check_session() -> bool:
     expires = session_cookie.get("expires", -1)
     if expires > 0 and expires < now:
         days_ago = (now - expires) / 86400
-        _log(f"[browser] reddit_session expired {days_ago:.0f}d ago -- run setup_reddit_browser.py")
+        _log(f"[browser] reddit_session expired {days_ago:.0f}d ago -- run scripts/setup_reddit_browser.py")
         _session_valid = False
         return False
 
@@ -626,7 +626,7 @@ def _do_start(primary_path: str, runtime_path: str, *, skip_harvest: bool = Fals
             _log(f"[browser] Chrome ready -- Reddit session valid (profile: {runtime_path})")
         else:
             _log(f"[browser] Chrome ready -- no Reddit session (profile: {runtime_path})")
-            _log(f"[browser]   Gallery/NSFW scraping degraded. Run: python setup_reddit_browser.py")
+            _log(f"[browser]   Gallery/NSFW scraping degraded. Run: python scripts/setup_reddit_browser.py")
         _last_resync_attempt = time.monotonic()
         return True
     except Exception as exc:

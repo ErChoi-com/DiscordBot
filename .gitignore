@@ -119,7 +119,7 @@ core
 core.[0-9]*
 
 # End-to-end pipeline output: real tailored resumes as .tex and .pdf, named
-# after the profile they were built for. Regenerable by .e2e_pipeline.py, and
+# after the profile they were built for. Regenerable by scripts/e2e_pipeline.py, and
 # personal data besides -- .dockerignore already keeps it out of the image.
 .e2e_output/
 
