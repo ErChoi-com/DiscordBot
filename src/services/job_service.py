@@ -925,10 +925,17 @@ def normalize_indeed_country(country_indeed: str | None, location: str) -> str:
         return requested
 
     from services.ats_service import _infer_country
-    cc = _infer_country(location)
-    if cc == "CA":
-        return "CANADA"
-    return "USA"
+    return _JOBSPY_COUNTRIES.get(_infer_country(location) or "", "USA")
+
+
+#: Countries the location can name for JobSpy's country_indeed, as JobSpy spells
+#: them: Canada, and every market Seek serves. Seek reads country_indeed too and
+#: skips any country it does not list, so a Sydney search sent as "USA" returned
+#: nothing on every run until 2026-12-14. Anywhere else stays USA, as before.
+_JOBSPY_COUNTRIES = {
+    "CA": "CANADA", "AU": "AUSTRALIA", "NZ": "NEW ZEALAND", "HK": "HONG KONG", "SG": "SINGAPORE",
+    "MY": "MALAYSIA", "PH": "PHILIPPINES", "TH": "THAILAND", "ID": "INDONESIA",
+}
 
 
 def infer_job_region(row: dict[str, Any]) -> str:
@@ -1673,7 +1680,7 @@ def build_site_scrape_code(
         f"kwargs=dict(site_name=[site_name], search_term={keywords!r}, location={location!r}, results_wanted={max(1, results_wanted)})\n"
         f"if 'hours_old' in params: kwargs['hours_old']={max(1, hours_old)}\n"
         f"if 'distance' in params and site_name not in {DISTANCE_UNSUPPORTED_SITES!r}: kwargs['distance']={max(1, radius_miles)}\n"
-        f"if 'country_indeed' in params and site_name in {{'indeed', 'glassdoor'}}: kwargs['country_indeed']={resolved_country_indeed!r}\n"
+        f"if 'country_indeed' in params and site_name in {{'indeed', 'glassdoor', 'seek'}}: kwargs['country_indeed']={resolved_country_indeed!r}\n"
         f"if 'google_search_term' in params and site_name == 'google': kwargs['google_search_term']={google_search_term!r}\n"
         f"selected_proxy={selected_proxy!r}\n"
         "if selected_proxy:\n"

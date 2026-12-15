@@ -37,4 +37,8 @@ pypdf
 # runs hid it twice over: the venv has PyYAML, and the verification discipline
 # in the handoff passes --continue-on-collection-errors, which CI does not.
 PyYAML
+# Imported at module level by services.jba.semantic_dedup and services.semantic.engine,
+# which the feedback and MCP paths load with or without the semantic stack: without it
+# CI collected 13 test files as ImportErrors (2026-12-08). Small, unlike torch.
+numpy
 # Semantic job matching is optional and heavy (torch); see requirements-semantic.txt.

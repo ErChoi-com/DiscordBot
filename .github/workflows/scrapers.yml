@@ -1,0 +1,112 @@
+name: Scrapers
+
+# Does every scraper still return jobs? One check per platform: each of the ATS
+# platforms (through its own scraper in ats_service / ats_vendors, against the
+# canary boards in data/platform_canaries.json) and each job board (through
+# JobSpy or the bot's own page scraper, searched in a country it serves).
+# See scripts/platform_canary.py.
+#
+# It writes nothing: no dead-slug marks, no ETags, no commits. A red check is
+# a platform that returned no posting from any of its canaries, so either the
+# platform changed and the scraper needs fixing, or the canaries all emptied
+# (the summary says "run --refresh" before that happens).
+#
+# Runner addresses are datacenter ranges. Measured 2026-09-02, all sixteen ATS
+# platforms probed then answered a runner exactly as they answer the bot's own
+# host (128/128); the job boards are the likelier to refuse one.
+
+on:
+  schedule:
+    - cron: "40 14 * * *"
+  workflow_dispatch:
+  push:
+    paths:
+      - "src/services/ats_service.py"
+      - "src/services/ats_vendors.py"
+      - "src/services/job_service.py"
+      - "src/services/ziprecruiter_page.py"
+      - "src/services/jobspy_vendor.py"
+      - "scripts/platform_canary.py"
+      - "scripts/sync_jobspy.py"
+      - "data/platform_canaries.json"
+      - "requirements*.txt"
+      - ".github/workflows/scrapers.yml"
+  pull_request:
+    paths:
+      - "src/services/ats_service.py"
+      - "src/services/ats_vendors.py"
+      - "src/services/job_service.py"
+      - "scripts/platform_canary.py"
+      - "data/platform_canaries.json"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: scrapers-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  platforms:
+    runs-on: ubuntu-latest
+    outputs:
+      ats: ${{ steps.list.outputs.ats }}
+      boards: ${{ steps.list.outputs.boards }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+          cache: pip
+          cache-dependency-path: requirements.txt
+      - run: pip install -r requirements.txt
+      - id: list
+        run: |
+          python scripts/platform_canary.py --list > names.json
+          echo "ats=$(python -c 'import json; print(json.dumps(json.load(open("names.json"))["ats"]))')" >> "$GITHUB_OUTPUT"
+          echo "boards=$(python -c 'import json; print(json.dumps(json.load(open("names.json"))["boards"]))')" >> "$GITHUB_OUTPUT"
+
+  ats:
+    needs: platforms
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: ${{ fromJSON(needs.platforms.outputs.ats) }}
+    name: ats / ${{ matrix.platform }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+          cache: pip
+          cache-dependency-path: requirements.txt
+      - run: pip install -r requirements.txt
+      - run: python scripts/platform_canary.py --platform "${{ matrix.platform }}"
+
+  boards:
+    needs: platforms
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        board: ${{ fromJSON(needs.platforms.outputs.boards) }}
+    name: board / ${{ matrix.board }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-jobspy.txt
+      - run: pip install -r requirements.txt
+      # Clones vendor/JobSpy and builds .venv-jobspy from requirements-jobspy.txt,
+      # exactly as run.py does before the bot starts.
+      - name: JobSpy, as the bot sets it up
+        if: matrix.board != 'zip_recruiter'
+        run: python scripts/sync_jobspy.py
+      - run: python scripts/platform_canary.py --platform "${{ matrix.board }}"

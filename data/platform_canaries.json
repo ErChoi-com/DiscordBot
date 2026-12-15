@@ -1,0 +1,167 @@
+{
+  "picked": "2026-12-14",
+  "ats": {
+    "adp": [
+      "74015a75-000a-4ccd-a4fd-5b28c18a4cdf",
+      "1b4fa2f3-f716-4f84-ab6c-617cbf317c7b",
+      "9b061222-f38e-4d59-a0a0-4dddbf806b9a",
+      "9f568fc3-8cf4-48fe-87ed-4ab639f56192"
+    ],
+    "amazon": [
+      "CAN",
+      "DEU",
+      "IRL",
+      "USA"
+    ],
+    "applicantpro": [
+      "eastersealshouston",
+      "marblefallstx",
+      "elakeside",
+      "ahtcorp"
+    ],
+    "ashby": [
+      "techtorch",
+      "zeromark",
+      "aligned",
+      "novaintelligence"
+    ],
+    "avature": [
+      "deloittebe/examplePathName",
+      "dfiretailgroup/careersikea",
+      "lawson/KentCareers",
+      "dhcareers/jumeirahmarketplace"
+    ],
+    "bamboohr": [
+      "occboyscouts",
+      "jam",
+      "goodwilltnva",
+      "optinizer"
+    ],
+    "breezy": [
+      "sbc-performance",
+      "evolvestudios",
+      "md-exam-inc",
+      "eeproperty-sa"
+    ],
+    "eightfold": [
+      "jhu",
+      "dsm",
+      "netapp",
+      "nab"
+    ],
+    "gem": [
+      "transluce",
+      "mdvip",
+      "resprop",
+      "wonolo"
+    ],
+    "greenhouse": [
+      "discord",
+      "centriaautism",
+      "peachpilot",
+      "clerkie"
+    ],
+    "icims": [
+      "odgersinterim",
+      "careersger-cordis",
+      "quickcallswick",
+      "hunterpr"
+    ],
+    "jazzhr": [
+      "nonprofithr",
+      "understory",
+      "kippdc",
+      "mstechnologyinc"
+    ],
+    "jobvite": [
+      "boulevardwentzville",
+      "paintnite",
+      "co-careers",
+      "goodwin-tucker"
+    ],
+    "lever": [
+      "zimperium",
+      "andersencorp",
+      "culturekings",
+      "procreate"
+    ],
+    "manatal": [
+      "dna325",
+      "intelus-agency",
+      "romi-digital",
+      "select4jobs"
+    ],
+    "oracle": [
+      "fa-ewfb-saasfaprod1.fa.ocs.oraclecloud.com",
+      "iaahbk.fa.ocs.oraclecloud.com",
+      "ewij.fa.us8.oraclecloud.com",
+      "fa-eukq-saasfaprod1.fa.ocs.oraclecloud.com"
+    ],
+    "paylocity": [
+      "e1861ff1-e32b-4122-ae8e-4aef7eec929b",
+      "df70f43f-9d05-40d9-bd64-f84c05c44ba6",
+      "876a122b-3d2b-4222-94ff-db3d86f7154f",
+      "93e770c3-1d79-4c03-9f11-8938a2eb93dd"
+    ],
+    "personio": [
+      "entityx",
+      "kochs-gmbh",
+      "hbm",
+      "dymatrix"
+    ],
+    "pinpoint": [
+      "compasshealthnetwork",
+      "gloryglobal",
+      "esss",
+      "theidol"
+    ],
+    "recruitee": [
+      "chowco",
+      "cbsapac",
+      "freeday",
+      "hskschneider"
+    ],
+    "rippling": [
+      "obsequio-group",
+      "advanced-navigation",
+      "obr",
+      "scentbird"
+    ],
+    "smartrecruiters": [
+      "locopricesl",
+      "2ntelekomunikaceas",
+      "talentanywhere1",
+      "bicycletherapeutics"
+    ],
+    "taleo": [
+      "aa163/generalsupport",
+      "molgroup/internal",
+      "hyatt/fast+pass+application+flow",
+      "fa009/ex"
+    ],
+    "teamtailor": [
+      "madkaffe",
+      "abilitysearchandselectionnordic",
+      "estatementgroup",
+      "interfacefinancial"
+    ],
+    "ukg": [
+      "recruiting/oce1003ocns/758136e3-00bb-455c-a999-27d98172635d",
+      "recruiting/phi1012pshp/0c249280-d8e4-4995-8566-77ba7689e58a",
+      "recruiting2/cor1025cvel/661856a2-40b3-49f9-ab1e-9845cfac508d",
+      "recruiting/thi1003tfsla/3cffe15e-93d4-4b9e-a29a-fe881bdce36e"
+    ],
+    "workable": [
+      "nrgco",
+      "rapyuta-robotics",
+      "big-agency-llc",
+      "activatecare"
+    ],
+    "workday": [
+      "papajohns|wd1|papajohnscareers",
+      "marylanning|wd1|marylanningcareers",
+      "suffolkcountyny|wd1|suffolkcounty1",
+      "ensign|wd1|bouldercanyoncareersite"
+    ]
+  }
+}
