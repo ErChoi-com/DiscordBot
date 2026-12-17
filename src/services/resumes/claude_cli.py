@@ -25,6 +25,8 @@ import tempfile
 import threading
 from pathlib import Path
 
+from services import platform_support
+
 #: RESUME_CLAUDE_MODEL picks another alias or a name the CLI accepts.
 DEFAULT_MODEL = "haiku"
 
@@ -98,6 +100,6 @@ def generate(claude_path: str, model_name: str, prompt: str, timeout_seconds: fl
          "--tools", "", "--strict-mcp-config", "--setting-sources", "",
          "--no-session-persistence", "--system-prompt", SYSTEM_PROMPT],
         input=prompt.encode("utf-8"), capture_output=True, cwd=_empty_workspace(),
-        timeout=timeout_seconds, check=False,
+        timeout=timeout_seconds, check=False, **platform_support.no_window_kwargs(),
     )
     return parse_result(completed.stdout.decode("utf-8", "replace"))

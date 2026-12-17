@@ -71,7 +71,7 @@ class _PeakSampler:
 
     def __exit__(self, *_: object) -> None:
         self._stop.set()
-        self._thread.join()
+        self._thread.join(timeout=5)  # the sampler wakes every 50 ms
         self.read()
 
 

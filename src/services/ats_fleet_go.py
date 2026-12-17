@@ -99,12 +99,12 @@ def run_scrape(request: dict[str, Any], on_chunk: Callable[[Rows], None]) -> dic
         return {"error": "atsfleet binary not found", "rows_received": 0}
     budget = float(request.get("budget_s") or 0) or 3600.0
     # Below normal priority: the bot's event loop shares this machine's cores.
-    cmd, popen_kwargs = platform_support.low_priority_popen_args([str(exe), "scrape"])
+    cmd, extra = platform_support.low_priority_popen_args([str(exe), "scrape"])
     summary: dict[str, Any] = {}
     received = 0
     # The with-block closes all three pipes and reaps the child on every exit.
     with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                          stderr=subprocess.PIPE, **popen_kwargs) as proc:  # type: ignore[call-overload]
+                          stderr=subprocess.PIPE, **extra) as proc:  # type: ignore[call-overload]
         assert proc.stdin and proc.stdout and proc.stderr  # all three were PIPE
         stderr_thread = threading.Thread(target=_drain_stderr, args=(proc.stderr,),
                                          name="atsfleet-stderr", daemon=True)

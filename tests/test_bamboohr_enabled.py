@@ -111,6 +111,7 @@ def test_the_readme_no_longer_states_the_disproved_reason():
     place would send the next reader to build a headless-browser path that the
     measurement says is not needed.
     """
-    readme = (Path(__file__).resolve().parents[1] / "README.md").read_text(encoding="utf-8")
+    # The platform notes moved from README.md to docs/REFERENCE.md on 2026-12-07.
+    readme = (Path(__file__).resolve().parents[1] / "docs" / "REFERENCE.md").read_text(encoding="utf-8")
     assert "is Cloudflare-gated and needs a" not in readme
     assert "zero** challenge pages" in readme

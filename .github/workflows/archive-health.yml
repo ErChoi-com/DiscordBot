@@ -1,17 +1,15 @@
 name: Archive health
 
-# Watches the committed job archives and fails loudly when they stop arriving.
+# Watches the published job archives and fails loudly when they stop arriving.
 #
-# Deliberately NOT a job that produces or commits archives. The archives are
-# built by the bot from live ATS scraping on its own host; a runner checks out
-# the repo and sees only what has already been pushed, so it has nothing to add.
-# A workflow that tried to commit them here would be a permanent no-op.
+# Since 2026-12-08 the archives are not committed: a month's zip runs past 1 GB,
+# over GitHub's 100 MB file limit, so they are published as GitHub releases --
+# jobs-YYYY-MM[-wN] for the weekly and monthly zips, jobs-db-YYYY-MM-DD for the
+# daily jobs.db snapshot (services/jba/db_release.py, on when JBA_DB_RELEASE is
+# set on the host). This checks the newest of them.
 #
-# What it can do is notice silence. The bot commits archives once a UTC day
-# (merge_data.commit_archives_daily, gated on JBA_ARCHIVE_GIT_COMMIT) and pushes
-# when JBA_ARCHIVE_GIT_PUSH is set. If the host dies, the credential expires, or
-# the push is rejected every night, nothing else reports it -- the repo just
-# quietly stops gaining data.
+# A runner has nothing to add, only silence to notice: if the host dies, the gh
+# credential expires, or uploads fail every night, nothing else reports it.
 
 on:
   schedule:
@@ -20,7 +18,7 @@ on:
   workflow_dispatch:
     inputs:
       max_age_days:
-        description: "Days without an archive commit before this fails"
+        description: "Days without a new archive release before this fails"
         required: false
         default: "9"
 
@@ -35,105 +33,67 @@ jobs:
   check:
     runs-on: ubuntu-latest
     steps:
-      # Full history, no blobs. The staleness check reads commit metadata only,
-      # and the archive blobs are the bulk of this repo (~250MB of .git) -- a
-      # normal full clone would download all of them to read a date.
-      - name: Checkout history
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-          filter: blob:none
-
-      - name: Check archive freshness
-        shell: bash
+      # The newest archive release must be recent, and every asset on it whole.
+      # A zip is checked without downloading it (they run to 1 GB): its last
+      # 64 KiB must hold the end-of-central-directory record a reader starts
+      # from, with a non-zero entry count. A half-uploaded zip has none.
+      - name: Check the newest archive release
         env:
-          # Archives materialise on weekly rollover, not daily: the current
-          # week lives in jobs.db, which is gitignored. So the daily commit is
-          # a no-op most days and the real cadence is weekly. 9 days is one
-          # week plus slack -- a daily threshold would fail 6 days in 7.
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          # Weekly is the slowest regular cadence; 9 days is one week plus slack.
           MAX_AGE_DAYS: ${{ github.event.inputs.max_age_days || '9' }}
         run: |
-          set -euo pipefail
-
-          last_commit=$(git log -1 --format=%cI -- data/jba/jobs || true)
-          if [ -z "$last_commit" ]; then
-            echo "::error::No archive commits found under data/jba/jobs at all."
-            exit 1
-          fi
-
-          age_days=$(( ( $(date -u +%s) - $(date -u -d "$last_commit" +%s) ) / 86400 ))
-          subject=$(git log -1 --format=%s -- data/jba/jobs)
-
-          # The summary is a diagnostic, not the check, and `|| true` keeps it
-          # that way. `git ls-tree --long --name-only` is a usage error -- git
-          # exits 129 -- so under `set -euo pipefail` this block failed the job
-          # before the threshold below was ever evaluated. It ran red every day
-          # from 2026-08-30 while the archive it reports on was inside the
-          # threshold the whole time, which is worse than no alarm: a check
-          # that cries wolf daily is one nobody reads on the day it is right.
-          {
-            echo "## Job archive health"
-            echo
-            echo "| | |"
-            echo "|---|---|"
-            echo "| Last archive commit | $last_commit |"
-            echo "| Age | ${age_days} days |"
-            echo "| Subject | $subject |"
-            echo "| Threshold | ${MAX_AGE_DAYS} days |"
-            echo
-            echo '### Archives in the repo'
-            echo
-            echo '```'
-            git ls-tree -r --long HEAD -- data/jba/jobs | sort
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY" || true
-
-          if [ "$age_days" -gt "$MAX_AGE_DAYS" ]; then
-            echo "::error::No job archive has been committed for ${age_days} days" \
-                 "(threshold ${MAX_AGE_DAYS}). The bot is not pushing:" \
-                 "check JBA_ARCHIVE_GIT_COMMIT / JBA_ARCHIVE_GIT_PUSH on the host," \
-                 "the push credentials, and whether the push is being rejected."
-            exit 1
-          fi
-
-          echo "Last archive commit is ${age_days} days old; within threshold."
-
-      # Fetches only the blobs this step actually opens, thanks to the blobless
-      # clone above. A truncated or half-pushed zip is worse than a missing one:
-      # archive_index would index whatever it could parse and silently dedup
-      # against an incomplete history.
-      - name: Verify archives are readable
-        shell: bash
-        run: |
-          set -euo pipefail
           python - <<'PY'
-          import pathlib
-          import sys
-          import zipfile
+          import json, os, struct, subprocess, sys, urllib.request
+          from datetime import datetime, timezone
 
-          jobs = pathlib.Path("data/jba/jobs")
-          archives = sorted(jobs.glob("*/*.zip"))
+          repo, max_age = os.environ["REPO"], int(os.environ["MAX_AGE_DAYS"])
+          releases = json.loads(subprocess.run(
+              ["gh", "api", f"repos/{repo}/releases?per_page=100"],
+              check=True, capture_output=True, text=True).stdout)
+          archives = [r for r in releases if r["tag_name"].startswith("jobs-") and not r["draft"]]
           if not archives:
-              print("::error::No archive zips present in the checkout.")
+              print("::error::No jobs-* archive release exists.")
               sys.exit(1)
+          newest = max(archives, key=lambda r: r["published_at"])
+          published = datetime.fromisoformat(newest["published_at"].replace("Z", "+00:00"))
+          age = (datetime.now(timezone.utc) - published).days
+          summary = [f"## Job archive health", "",
+                     f"Newest release: `{newest['tag_name']}`, published {newest['published_at']} ({age} days ago; threshold {max_age}).", ""]
 
           failed = False
-          for path in archives:
-              try:
-                  with zipfile.ZipFile(path) as zf:
-                      bad = zf.testzip()
-                      entries = len(zf.namelist())
-                  if bad is not None:
-                      print(f"::error::{path}: corrupt entry {bad}")
-                      failed = True
-                  elif entries == 0:
-                      print(f"::error::{path}: archive is empty")
-                      failed = True
-                  else:
-                      print(f"{path}: OK ({entries} entries)")
-              except (zipfile.BadZipFile, OSError) as exc:
-                  print(f"::error::{path}: unreadable ({exc})")
-                  failed = True
+          if age > max_age:
+              print(f"::error::No archive release for {age} days (threshold {max_age}). Check JBA_DB_RELEASE "
+                    "and the gh login on the host, and whether uploads are failing.")
+              failed = True
+          if not newest["assets"]:
+              print(f"::error::{newest['tag_name']} has no assets.")
+              failed = True
 
+          for asset in newest["assets"]:
+              name, size = asset["name"], int(asset["size"])
+              if asset["state"] != "uploaded" or size == 0:
+                  print(f"::error::{name}: state {asset['state']}, {size} bytes")
+                  failed = True
+                  continue
+              note = f"{size / 2**20:.0f} MiB"
+              if name.endswith(".zip"):
+                  request = urllib.request.Request(asset["browser_download_url"],
+                                                   headers={"Range": f"bytes={max(0, size - 65536)}-{size - 1}"})
+                  with urllib.request.urlopen(request, timeout=60) as response:
+                      tail = response.read()
+                  at = tail.rfind(b"PK\x05\x06")
+                  entries = struct.unpack("<H", tail[at + 10:at + 12])[0] if at >= 0 else 0
+                  if at < 0 or (entries == 0 and b"PK\x06\x06" not in tail):
+                      print(f"::error::{name}: no zip directory at its end (truncated or not a zip)")
+                      failed = True
+                      continue
+                  note += f", {entries if entries != 0xFFFF else 'zip64'} entries"
+              print(f"{name}: OK ({note})")
+              summary.append(f"- `{name}`: {note}")
+
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as fh:
+              fh.write("\n".join(summary) + "\n")
           sys.exit(1 if failed else 0)
           PY

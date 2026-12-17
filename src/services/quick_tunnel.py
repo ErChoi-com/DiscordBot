@@ -31,6 +31,8 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
+from services import platform_support
+
 _ADDRESS = re.compile(rb"https://[a-z0-9-]+\.trycloudflare\.com")
 # cloudflared prints the address before the edge can route to it; this line
 # means a connection is registered and requests will reach the port.
@@ -39,7 +41,6 @@ _ERROR = re.compile(rb"[^\n]*(?:ERR|error|failed)[^\n]*")
 # Cloudflare rate-limits quick tunnel creation ("provisioning failed with status 429").
 _THROTTLED = re.compile(rb"status 429")
 RETRY_WAITS = (20.0, 60.0)
-_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 _INSTALLED = (r"C:\Program Files (x86)\cloudflared\cloudflared.exe", r"C:\Program Files\cloudflared\cloudflared.exe")
 
 
@@ -90,7 +91,7 @@ def _service_pid() -> int | None:
     not installed or not running."""
     try:
         out = subprocess.run(["sc", "queryex", "cloudflared"], capture_output=True, text=True, encoding="utf-8",
-                             errors="replace", timeout=10, creationflags=_NO_WINDOW).stdout
+                             errors="replace", timeout=10, **platform_support.no_window_kwargs()).stdout
     except (OSError, subprocess.SubprocessError):
         return None
     found = _SERVICE_PID.search(out)
@@ -104,10 +105,10 @@ def _kill(pid: int) -> None:
         return
     try:
         listing = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"], capture_output=True,
-                                 text=True, encoding="utf-8", errors="replace", timeout=10, creationflags=_NO_WINDOW).stdout
+                                 text=True, encoding="utf-8", errors="replace", timeout=10, **platform_support.no_window_kwargs()).stdout
         if "cloudflared" in listing.lower():
             subprocess.run(["taskkill", "/PID", str(pid), "/F"], capture_output=True, timeout=10,
-                           creationflags=_NO_WINDOW)
+                           **platform_support.no_window_kwargs())
     except (OSError, subprocess.SubprocessError):
         pass
 
@@ -175,7 +176,7 @@ async def _start_once(exe: str, base_dir: Path, port: int, timeout: float) -> Tu
     with out_path.open("wb") as out:
         proc = subprocess.Popen(
             [exe, "tunnel", "--no-autoupdate", "--url", f"http://127.0.0.1:{port}"],
-            stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, creationflags=_NO_WINDOW)
+            stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, **platform_support.no_window_kwargs())
     pid_path.write_text(str(proc.pid), encoding="utf-8")
     for _ in range(int(timeout * 2)):
         await asyncio.sleep(0.5)

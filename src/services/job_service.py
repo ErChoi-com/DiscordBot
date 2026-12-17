@@ -1695,6 +1695,16 @@ def build_site_scrape_code(
 
 
 def run_site_scrape_subprocess(python_executable: Path, site: str, code: str) -> list[dict[str, Any]]:
+    rows, note = site_scrape_subprocess(python_executable, site, code)
+    if note:
+        print(note)
+    return rows
+
+
+def site_scrape_subprocess(python_executable: Path, site: str, code: str) -> tuple[list[dict[str, Any]], str]:
+    """The rows, and what went wrong if anything did (timeout, crash, or the
+    stderr line of a search cut short), for a caller that must tell a refused
+    request from an empty search (scripts/platform_canary.py)."""
     # Below normal priority: up to twelve of these run at once, each a fresh
     # interpreter importing pandas, and they were contending on equal terms
     # with the event loop and with interactive commands.
@@ -1709,33 +1719,29 @@ def run_site_scrape_subprocess(python_executable: Path, site: str, code: str) ->
             **extra,
         )
     except subprocess.TimeoutExpired:
-        print(f"Job site '{site}' timed out after {SUBPROCESS_SCRAPE_TIMEOUT}s; skipping variant")
-        return []
+        return [], f"Job site '{site}' timed out after {SUBPROCESS_SCRAPE_TIMEOUT}s; skipping variant"
     if proc.returncode != 0:
         stderr_lines = [line.strip() for line in (proc.stderr or "").splitlines() if line.strip()]
-        if stderr_lines:
-            print(f"Job site '{site}' failed: {stderr_lines[-1]}")
-        return []
+        return [], f"Job site '{site}' failed: {stderr_lines[-1]}" if stderr_lines else ""
     # A throttled JobSpy search ends early and still exits 0, so a 429 on page
     # three is indistinguishable from a three-page window unless it is said.
     warning = next(
         (line.strip() for line in (proc.stderr or "").splitlines() if any(m in line for m in SCRAPE_STDERR_WARNINGS)),
         None,
     )
-    if warning:
-        print(f"Job site '{site}' cut short: {warning[:300]}")
+    note = f"Job site '{site}' cut short: {warning[:300]}" if warning else ""
 
     lines = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
     if not lines:
-        return []
+        return [], note
 
     try:
         rows = json.loads(lines[-1])
     except Exception:
-        return []
+        return [], note
     if not isinstance(rows, list):
-        return []
-    return [row for row in rows if isinstance(row, dict)]
+        return [], note
+    return [row for row in rows if isinstance(row, dict)], note
 
 
 #: A word as postings write company names: "EQ Bank", "AT&T", "McKesson",

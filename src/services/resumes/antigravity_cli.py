@@ -24,6 +24,8 @@ import subprocess
 import tempfile
 from pathlib import Path
 
+from services import platform_support
+
 #: The cheapest tier; RESUME_AGY_MODEL picks another (`agy models` lists them).
 DEFAULT_MODEL = "gemini-3.8-flash-low"
 
@@ -71,6 +73,6 @@ def generate(agy_path: str, model_name: str, prompt: str, timeout_seconds: float
          "--input-format", "stream-json", "--output-format", "stream-json",
          "--print-timeout", f"{int(timeout_seconds)}s", "-p="],
         input=message.encode("utf-8"), capture_output=True, cwd=_empty_workspace(),
-        timeout=timeout_seconds + 30, check=False,
+        timeout=timeout_seconds + 30, check=False, **platform_support.no_window_kwargs(),
     )
     return parse_result(completed.stdout.decode("utf-8", "replace"))

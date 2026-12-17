@@ -16,6 +16,8 @@ ADOPTED -- owned by this repo, imported directly, edit freely:
                       the ATS scrape loop next to merge_data's archive commit
     geo_priority      which boards post in which country, which decides fleet
                       order in watchers.manager._ordered_slugs
+    day_index         the slim per-day index of jobs.db that the job
+                      watchers' archived-ATS reads share (job_service)
 
 VENDORED -- an upstream copy, imported by nothing:
 

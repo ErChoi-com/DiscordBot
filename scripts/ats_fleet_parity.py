@@ -383,7 +383,7 @@ def cmd_cache(args: argparse.Namespace) -> int:
             request = ats_service.go_fleet_request(args.platform, slugs, 10_000, args.workers, 900)
             request.update(data_dir=str(scratch), no_archive_dedup=True, no_etags=False)
             counted = {"rows": 0}
-            summary = ats_fleet_go.run_scrape(request, lambda rows: counted.update(rows=counted["rows"] + len(rows)))
+            summary = ats_fleet_go.run_scrape(request, lambda rows, c=counted: c.update(rows=c["rows"] + len(rows)))
             ats_etags.adopt_external(args.platform, int(summary.get("unchanged") or 0),
                                      lambda r=request: ats_fleet_go.commit(args.platform, r["run_id"], scratch))
             committed = ats_etags.commit(args.platform)

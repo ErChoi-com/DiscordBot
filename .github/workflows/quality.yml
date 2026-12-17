@@ -9,7 +9,6 @@ name: Code quality
 # what it reports depends on which packages are installed.
 on:
   push:
-    branches: [main, master]
   pull_request:
 
 permissions:

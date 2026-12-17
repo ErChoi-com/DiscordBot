@@ -22,8 +22,9 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
+from services import platform_support
+
 GIST_FILE = "apply-endpoint.json"
-_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 _GH_INSTALLED = r"C:\Program Files\GitHub CLI\gh.exe"
 
 
@@ -58,7 +59,7 @@ def publish(config: RedirectConfig, host: str | None) -> str:
     try:
         done = subprocess.run([gh, "api", "-X", "PATCH", f"gists/{config.gist}", "--input", "-", "--silent"],
                               input=body, capture_output=True, text=True, encoding="utf-8", errors="replace",
-                              timeout=30, creationflags=_NO_WINDOW)
+                              timeout=30, **platform_support.no_window_kwargs())
     except (OSError, subprocess.SubprocessError) as exc:
         return f"gh failed: {exc}"
     return "" if done.returncode == 0 else (done.stderr.strip() or f"gh exited {done.returncode}")[:300]

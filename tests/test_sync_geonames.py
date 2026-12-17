@@ -32,6 +32,13 @@ def _load_sync():
 
 sync = _load_sync()
 
+# Written for the schema-2 sync (alternate names, a schema stamp) that is parked until
+# the live data/geo.db swap is approved: the running bot auto-syncs, so putting the
+# new sync in the tree swaps the live database. Until then these describe the next
+# version, not scripts/sync_geonames.py as committed; they run again once it lands.
+pytestmark = pytest.mark.skipif(not hasattr(sync, "build_geo_db"),
+                                reason="schema-2 sync_geonames is parked pending the geo.db swap")
+
 
 def _city(gid, name, country, admin1, population, lat=0.0, lng=0.0):
     cols = [""] * 19

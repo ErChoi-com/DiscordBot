@@ -15,7 +15,9 @@ scratch build, minus the build.
 from __future__ import annotations
 
 import ast
+import re
 import sys
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -124,10 +126,15 @@ def test_jobspy_imports_are_all_declared():
     imports = _third_party_imports(JOBSPY, local={"jobspy"})
     assert {"pandas", "curl_cffi", "bs4"} <= set(imports), "walked the wrong tree"
 
+    # Upstream's optional extras (pip install jobspy[mcp]) back separate entry points
+    # that the package itself never imports, so the bot never loads them.
+    pyproject = tomllib.loads((JOBSPY.parent / "pyproject.toml").read_text(encoding="utf-8"))
+    optional = {re.split(r"[<>=!~\[; ]", spec, maxsplit=1)[0].lower()
+                for specs in pyproject.get("project", {}).get("optional-dependencies", {}).values() for spec in specs}
     undeclared = [
         f"{module} (as {IMPORT_TO_DISTRIBUTION.get(module, module)}), imported by {sorted(files)[0]}"
         for module, files in sorted(imports.items())
-        if IMPORT_TO_DISTRIBUTION.get(module, module).lower() not in declared
+        if IMPORT_TO_DISTRIBUTION.get(module, module).lower() not in declared | optional
     ]
     assert not undeclared, "missing from requirements-jobspy.txt:\n  " + "\n  ".join(undeclared)
 

@@ -1,5 +1,15 @@
 {
   "picked": "2026-12-14",
+  "runner_refused": {
+    "bayt": {
+      "reason": "JobSpy: response status code 403 (blocked: use a proxy) on a GitHub runner, 2026-12-15",
+      "verified_on_host": "2026-12-16"
+    },
+    "workday": {
+      "reason": "Azure runner ranges rate-limited or blocked (ats-runner-probe.yml, 2026-08-24); every canary empty on a runner 2026-12-15",
+      "verified_on_host": "2026-12-16"
+    }
+  },
   "ats": {
     "adp": [
       "74015a75-000a-4ccd-a4fd-5b28c18a4cdf",

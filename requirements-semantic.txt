@@ -4,7 +4,12 @@
 # (run.bat resolves `py -3` / PYTHON_EXE, not necessarily .venv):
 #   python -m pip install -r requirements-semantic.txt
 # Pulls in torch (~2GB); that's why it is not in requirements.txt.
-sentence-transformers
+#
+# The three model packages are pinned together: transformers 5.27 dropped
+# get_extended_attention_mask, which nomic-bert's remote modelling code calls,
+# and every embed failed in CI (2026-12-14). These are the versions the bot runs
+# and the semantic suite passes on; move them together, on purpose.
+sentence-transformers==5.6.0
 # Imported by name to bound inference threads (job_service._bound_inference_threads);
 # already pulled in by sentence-transformers.
 torch
@@ -16,9 +21,9 @@ torch
 # (The `nomic` SDK is NOT a dependency: its GGUF path layer-norms before
 # Matryoshka truncation, a different distribution from the one the task
 # heads were trained on, so services/semantic/engine.py never uses it.)
-einops
+einops==0.8.2
 # Both imported directly by services/jba/semantic_dedup.py. transformers is
 # pulled in by sentence-transformers anyway, but an import by name is a
 # dependency whether or not something else happens to supply it.
-transformers
+transformers==5.13.0
 numpy

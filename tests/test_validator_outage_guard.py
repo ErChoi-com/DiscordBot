@@ -25,6 +25,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 
 import validate_ats_slugs as v  # noqa: E402
 
+# A dead mark the run still reads. A fixed date ages past the dead-slug TTL
+# (90 days) and is then dropped on load: 2026-09-01 did that on 2026-11-30.
+RECENT = (dt.date.today() - dt.timedelta(days=1)).isoformat()
+
 
 # ── the gate in front of the guard ──────────────────────────────────────────
 
@@ -429,13 +433,13 @@ def test_reconciliation_refusal_is_logged():
 def test_reconciliation_is_reported_in_both_run_modes(sandbox, capsys):
     """Same dry/real parity rule as the rest of the summary."""
     (sandbox / "dead" / "lever.json").write_text(
-        json.dumps({"alive": "2026-09-01", "ads.txt": "2026-09-01"}),
+        json.dumps({"alive": RECENT, "ads.txt": RECENT}),
         encoding="utf-8")
     dry = _summary(capsys, dry=True)
     assert dry["dead_orphans"] == 1
 
     (sandbox / "dead" / "lever.json").write_text(
-        json.dumps({"alive": "2026-09-01", "ads.txt": "2026-09-01"}),
+        json.dumps({"alive": RECENT, "ads.txt": RECENT}),
         encoding="utf-8")
     real = _summary(capsys, dry=False)
     assert real["dead_orphans"] == 1
@@ -818,7 +822,7 @@ def test_the_revival_audit_flag_reaches_the_run(sandbox, capsys):
     in this section passing, because they all call revival_rate directly.
     """
     (sandbox / "dead" / "lever.json").write_text(
-        json.dumps({f"s{i}": "2026-09-01" for i in range(12)}), encoding="utf-8")
+        json.dumps({f"s{i}": RECENT for i in range(12)}), encoding="utf-8")
 
     assert v.main(["--platform", "lever", "--revival-audit", "12", "--json",
                    "--limit", "0", "--budget-seconds", "0"]) == 0

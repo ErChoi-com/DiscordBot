@@ -342,7 +342,8 @@ def test_eightfold_reads_domain_brand_and_variant_from_the_careers_page(monkeypa
     first = rows[0]
     assert first["company_name"] == "Bayer"
     assert first["location"] == "Saskatoon, Saskatchewan, Canada"
-    assert first["date_posted"].startswith(_day(0))
+    # The stamp is UTC; _day() is the local date, a day behind every evening west of Greenwich.
+    assert first["date_posted"].startswith(datetime.now(timezone.utc).date().isoformat())
     assert first["job_url"] == "https://talent.bayer.com/careers/job/100"
     assert first["description"] == "Analyse"
 

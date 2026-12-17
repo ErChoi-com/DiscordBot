@@ -98,7 +98,7 @@ def behaves_like_set(make: Callable[[], Any], items: Gen, *, add: Callable[[Any,
 _MISSING: Any = object()
 
 
-def behaves_like_map(make: Callable[[], Any], keys: Gen, values: Gen, *, put: Callable[[Any, Any, Any], Any],
+def behaves_like_map(make: Callable[[], Any], keys: Gen, values: Gen, *, put: Callable[[Any, Any, Any], Any],  # noqa: PLR0913 (a keyword hook per dict operation)
                      get: Callable[[Any, Any], Any], delete: Callable[[Any, Any], Any] | None = None,
                      items: Callable[[Any], Iterable[tuple[Any, Any]]] | None = None, missing: Any = None,
                      reopen: Callable[[Any], Any] | None = None, **opts: Any) -> int:
@@ -158,7 +158,7 @@ class _QueueModel:
         return len(self.heap) if self.order == "priority" else len(self.items)
 
 
-def behaves_like_queue(make: Callable[[], Any], items: Gen, *, push: Callable[[Any, Any], Any],
+def behaves_like_queue(make: Callable[[], Any], items: Gen, *, push: Callable[[Any, Any], Any],  # noqa: PLR0913 (a keyword hook per queue operation)
                        pop: Callable[[Any], Any], size: Callable[[Any], int] | None = None,
                        order: str = "fifo", key: Callable[[Any], Any] = lambda item: item,
                        empty: Any = _MISSING, reopen: Callable[[Any], Any] | None = None, **opts: Any) -> int:

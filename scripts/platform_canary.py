@@ -22,6 +22,15 @@ bot's own page scraper. Each board is asked in a country it serves.
 It writes no bot state: dead-slug marks, alive marks, their flush and the
 ETag validators are all replaced with no-ops before the first request, and it
 refuses to run if one cannot be. Exit 1 when any platform fails.
+
+A runner's address is a datacenter one, and some hosts refuse it while they
+answer the bot's own host. Those platforms are listed under "runner_refused"
+in the canaries file, each with the date it was last seen working from the
+bot host. On a GitHub runner, and only when the host was seen refusing
+(403/429, or JobSpy saying so), such a platform is a warning, not a failure.
+An empty answer, a timeout or a parse failure still fails: those are not the
+runner's address. Off a runner the list is ignored, since a refusal of the
+bot's own host is exactly the outage this check exists for.
 """
 from __future__ import annotations
 
@@ -29,8 +38,11 @@ import argparse
 import json
 import os
 import random
+import re
 import sys
+import threading
 import time
+from collections import Counter
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -47,6 +59,10 @@ LINK_KEYS = ("job_url", "url", "link", "apply_url", "absolute_url", "job_url_dir
 KEEP, TRIES = 4, 30
 #: Rows asked of each canary; a pass needs one.
 ROWS = 5
+#: Answers that mean the host declined this address, not that the board is empty.
+REFUSALS = frozenset({403, 429})
+#: The same, in the text JobSpy or the page scraper reports.
+REFUSAL_TEXT = re.compile(r"\b(?:403|429)\b|blocked", re.IGNORECASE)
 
 #: (search, location, country for Indeed/Glassdoor) each board is asked: somewhere it lists.
 BOARD_SEARCHES: dict[str, tuple[str, str, str]] = {
@@ -70,6 +86,10 @@ class Outcome:
     detail: str
     answered: int = 0
     asked: int = 0
+    #: The host was seen refusing (403/429), as opposed to answering with nothing.
+    refused: bool = False
+    #: A refusal excused because this runner's address is known to be refused.
+    excused: bool = False
 
 
 def _usable(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -102,10 +122,50 @@ def neutralise(ats_service: Any) -> None:
     ats_service._fresh_only = lambda _platform, _slug, items, *_a, **_k: list(items)
 
 
+#: Per thread, what each HTTP request of the current check was answered with:
+#: a status code, or the exception's type name. check_ats runs one platform's
+#: canaries on one thread, so a thread's list is that platform's.
+_seen = threading.local()
+
+
+def observe_http(ats_service: Any) -> None:
+    """Record every answer the ATS scrapers get, through the seam they all share
+    (ats_service._http_get/_http_post; ats_vendors calls them by module name).
+    Scrapers swallow non-200s and exceptions, so without this an IP block and
+    an empty board both read as "returned nothing"."""
+    for name in ("_http_get", "_http_post"):
+        original = getattr(ats_service, name)
+
+        def wrapped(url: str, _original: Callable[..., Any] = original, **kwargs: Any) -> Any:
+            log = getattr(_seen, "answers", None)
+            try:
+                resp = _original(url, **kwargs)
+            except Exception as exc:
+                if log is not None:
+                    log.append(type(exc).__name__)
+                raise
+            if log is not None:
+                log.append(int(getattr(resp, "status_code", 0) or 0))
+            return resp
+
+        setattr(ats_service, name, wrapped)
+
+
 def _ats():  # type: ignore[no-untyped-def]
     from services import ats_service
     neutralise(ats_service)
+    observe_http(ats_service)
     return ats_service
+
+
+def describe_answers(answers: list[int | str]) -> str:
+    """'403 x8, ConnectTimeout x2', most common first; '' when nothing was asked."""
+    return ", ".join(f"{a} x{n}" for a, n in Counter(answers).most_common())
+
+
+def was_refused(answers: list[int | str]) -> bool:
+    """Refused, and never answered: a 200 anywhere means the address gets through."""
+    return any(a in REFUSALS for a in answers) and not any(isinstance(a, int) and 200 <= a < 300 for a in answers)
 
 
 def scrape_board(ats_service: Any, platform: str, slug: str) -> tuple[list[dict[str, Any]], str]:
@@ -123,16 +183,22 @@ def check_ats(ats_service: Any, platform: str, slugs: list[str]) -> Outcome:
         return Outcome(platform, False, f"no canary boards in {CANARIES.name}; run --refresh on the bot host")
     ats_service.reset_refusal_breaker(platform)
     answered, errors, rows_seen = 0, [], 0
-    for slug in slugs:
-        rows, err = scrape_board(ats_service, platform, slug)
-        if rows:
-            answered += 1
-            rows_seen += len(rows)
-        elif err:
-            errors.append(err)
+    _seen.answers = answers = []
+    try:
+        for slug in slugs:
+            rows, err = scrape_board(ats_service, platform, slug)
+            if rows:
+                answered += 1
+                rows_seen += len(rows)
+            elif err:
+                errors.append(err)
+    finally:
+        _seen.answers = None
     if not answered:
         why = errors[0] if errors else "every canary returned nothing"
-        return Outcome(platform, False, why, 0, len(slugs))
+        if answers:
+            why += f" (HTTP answers: {describe_answers(answers)})"
+        return Outcome(platform, False, why, 0, len(slugs), refused=was_refused(answers))
     detail = f"{rows_seen} postings from {answered}/{len(slugs)} boards"
     if answered * 2 < len(slugs):
         detail += "; most canaries are empty, run --refresh"
@@ -169,6 +235,7 @@ def check_board(site: str) -> Outcome:
     from services import job_service
 
     search, location, country = BOARD_SEARCHES[site]
+    note = ""
     if site == "zip_recruiter":
         rows = _usable(job_service.scrape_ziprecruiter_postings(search, location, ROWS, 168, 25))
     else:
@@ -177,9 +244,13 @@ def check_board(site: str) -> Outcome:
             return Outcome(site, False, "no JobSpy interpreter; run scripts/sync_jobspy.py")
         code = job_service.build_site_scrape_code(site, search, location, ROWS, 168, 25, country,
                                                   f"{search} jobs near {location}", None)
-        rows = _usable(job_service.run_site_scrape_subprocess(python, site, code))
+        raw, note = job_service.site_scrape_subprocess(python, site, code)
+        if note:
+            print(note)
+        rows = _usable(raw)
     if not rows:
-        return Outcome(site, False, f"no postings for {search!r} in {location}")
+        detail = f"no postings for {search!r} in {location}" + (f" ({note})" if note else "")
+        return Outcome(site, False, detail, refused=bool(REFUSAL_TEXT.search(note)))
     return Outcome(site, True, f"{len(rows)} postings for {search!r} in {location}", 1, 1)
 
 
@@ -191,6 +262,32 @@ def load_canaries(path: Path = CANARIES) -> dict[str, list[str]]:
     except (OSError, ValueError):
         return {}
     return {str(k): [str(s) for s in v] for k, v in (data.get("ats") or {}).items()}
+
+
+def load_runner_refused(path: Path = CANARIES) -> dict[str, dict[str, str]]:
+    """Platforms a runner's address is refused by: {platform: {reason, verified_on_host}}."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return {str(k): {str(f): str(v) for f, v in (entry or {}).items()}
+            for k, entry in (data.get("runner_refused") or {}).items()}
+
+
+def excuse_runner_refusals(outcomes: list[Outcome], runner_refused: dict[str, dict[str, str]],
+                           on_runner: bool) -> list[Outcome]:
+    """Mark the failures that are a runner's address being refused by a host
+    that answers the bot. Only a refusal actually seen, only a listed platform,
+    and only on a runner: anywhere else a refusal is the outage."""
+    if not on_runner:
+        return outcomes
+    for o in outcomes:
+        entry = runner_refused.get(o.platform)
+        if not o.ok and o.refused and entry is not None:
+            o.excused = True
+            o.detail += (f"; refused on this runner, a known runner block (works from the bot host, "
+                         f"last checked {entry.get('verified_on_host', '?')}: re-check it there)")
+    return outcomes
 
 
 def names(only: str = "") -> dict[str, list[str]]:
@@ -210,9 +307,14 @@ def run(platforms: list[str], canaries: dict[str, list[str]],
         return list(pool.map(lambda job: job(), jobs))
 
 
+def _verdict(o: Outcome, ok: str, excused: str, failed: str) -> str:
+    return ok if o.ok else excused if o.excused else failed
+
+
 def write_summary(outcomes: list[Outcome], path: str) -> None:
     lines = ["## Scrapers", "", "| platform | result | detail |", "|---|---|---|"]
-    lines += [f"| {o.platform} | {'pass' if o.ok else '**FAIL**'} | {o.detail} |" for o in outcomes]
+    lines += [f"| {o.platform} | {_verdict(o, 'pass', 'refused (runner)', '**FAIL**')} | {o.detail} |"
+              for o in outcomes]
     with open(path, "a", encoding="utf-8") as fh:
         fh.write("\n".join(lines) + "\n")
 
@@ -238,17 +340,25 @@ def main(argv: list[str] | None = None) -> int:
             print(f"{platform:<16} {len(slugs)} canaries")
             if slugs:
                 canaries[platform] = slugs
-        CANARIES.write_text(json.dumps({"picked": time.strftime("%Y-%m-%d"), "ats": dict(sorted(canaries.items()))},
-                                       indent=2) + "\n", encoding="utf-8")
+        doc: dict[str, Any] = {"picked": time.strftime("%Y-%m-%d"), "ats": dict(sorted(canaries.items()))}
+        runner_refused = load_runner_refused()
+        if runner_refused:
+            doc["runner_refused"] = runner_refused
+        CANARIES.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
         return 0 if all(picked.values()) else 1
 
     every = names(args.only)
     platforms = args.platform or every["ats"] + every["boards"]
-    outcomes = run(platforms, load_canaries())
+    on_runner = os.environ.get("GITHUB_ACTIONS") == "true"
+    outcomes = excuse_runner_refusals(run(platforms, load_canaries()), load_runner_refused(), on_runner)
     for o in outcomes:
-        print(f"{'ok  ' if o.ok else 'FAIL'}  {o.platform:<16} {o.detail}")
-    failed = [o.platform for o in outcomes if not o.ok]
-    print(f"{len(outcomes) - len(failed)}/{len(outcomes)} platforms returned postings"
+        print(f"{_verdict(o, 'ok  ', 'WARN', 'FAIL')}  {o.platform:<16} {o.detail}")
+        if o.excused:
+            print(f"::warning title={o.platform} refused this runner::{o.detail}")
+    failed = [o.platform for o in outcomes if not o.ok and not o.excused]
+    excused = [o.platform for o in outcomes if o.excused]
+    print(f"{sum(o.ok for o in outcomes)}/{len(outcomes)} platforms returned postings"
+          + (f"; refused this runner: {', '.join(excused)}" if excused else "")
           + (f"; failed: {', '.join(failed)}" if failed else ""))
     if os.environ.get("GITHUB_STEP_SUMMARY"):
         write_summary(outcomes, os.environ["GITHUB_STEP_SUMMARY"])

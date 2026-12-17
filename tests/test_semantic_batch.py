@@ -218,10 +218,20 @@ def test_loading_the_model_bounds_torch(monkeypatch, request):
     seen: dict = {}
     fake_torch = types.ModuleType("torch")
     fake_torch.set_num_threads = lambda n: seen.setdefault("threads", n)
+    fake_torch.cuda = types.SimpleNamespace(is_available=lambda: False)  # the engine picks its device
     monkeypatch.setitem(sys.modules, "torch", fake_torch)
     fake_st = types.ModuleType("sentence_transformers")
-    fake_st.SentenceTransformer = lambda name: seen.setdefault("model", name) or object()
+    def fake_model(name, **kw):
+        seen["model"] = (name, kw.get("device"))
+        return object()
+
+    fake_st.SentenceTransformer = fake_model
     monkeypatch.setitem(sys.modules, "sentence_transformers", fake_st)
+    # The engine is a process-wide singleton that keeps the model it loads: a
+    # fresh one here, and the real one put back after, or the stub model above
+    # becomes every later test's model ("'tuple' object has no attribute 'encode'").
+    from services.semantic.engine import SemanticEngine
+    monkeypatch.setattr(SemanticEngine, "_instance", None)
     monkeypatch.setattr(job_service, "semantic_plugin_available", lambda: True)
     monkeypatch.delenv("TOKENIZERS_PARALLELISM", raising=False)
     # load_semantic_plugin_model is @lru_cache(maxsize=1). By the time a full
