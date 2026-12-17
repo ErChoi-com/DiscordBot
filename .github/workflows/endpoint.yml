@@ -1,0 +1,47 @@
+name: Apply endpoint
+
+# The live apply queue, end to end, from outside: DNS, Cloudflare, the named
+# tunnel, cloudflared on the bot's host, the bot's server, its key guard and
+# every read route an applying agent uses (scripts/endpoint_smoke.py). The test
+# suite runs the same checks against a local server (tests/test_endpoint_smoke.py);
+# only this one sees the tunnel and the running bot.
+#
+# APPLY_QUEUE_URL is a repository secret: one watcher's whole queue address,
+# key included. The repo is public, so the script prints check names, statuses
+# and counts only, never a body, and Actions masks the secret itself. A run
+# costs one wrong-key strike of the eight the lockout allows in ten minutes.
+#
+# Red means applying agents cannot reach the queue right now: the bot or its
+# host is down, cloudflared lost the tunnel, or a route answers wrongly.
+
+on:
+  schedule:
+    - cron: "15 17 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: endpoint
+  cancel-in-progress: true
+
+jobs:
+  live:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+      - name: Check the live queue
+        env:
+          APPLY_QUEUE_URL: ${{ secrets.APPLY_QUEUE_URL }}
+        run: |
+          if [ -z "$APPLY_QUEUE_URL" ]; then
+            echo "::error::Set the APPLY_QUEUE_URL repository secret to a watcher's queue address (https://host/q/<key>)."
+            exit 1
+          fi
+          python scripts/endpoint_smoke.py | tee result.txt
+          { echo "## Apply endpoint"; echo '```'; cat result.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
