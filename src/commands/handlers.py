@@ -2529,6 +2529,19 @@ class CommandRouter:
         )
         return True
 
+    def _record_watcher_owner(self, message: discord.Message, profile_key: str) -> None:
+        """Note whose watcher this channel's is: whoever opens its panel other than
+        the bot's main user and the server owner, who can open every panel. Their
+        resume profile is the one the watcher's apply endpoint uses, so an admin
+        setting up someone else's endpoint no longer attaches their own."""
+        admins = {self.config.main_user_id, getattr(message.guild, "owner_id", None)}
+        if message.author.id in admins:
+            return
+        channel_id = message.channel.id
+        if self.store.get_job_settings(channel_id).get("owner_profile") != profile_key:
+            self.store.update_job_setting(channel_id, "owner_id", message.author.id)
+            self.store.update_job_setting(channel_id, "owner_profile", profile_key)
+
     @command_handler(CMD_JOB_SETTINGS, CMD_JOB_SETTINGS_ALIAS)
     async def handle_job_settings(self, message: discord.Message) -> bool:
 
@@ -2547,6 +2560,7 @@ class CommandRouter:
                 cache_root,
             )
             resume_profile_dir = cache_root / profile_key
+            self._record_watcher_owner(message, profile_key)
 
             content = format_job_settings_summary(self.store, message.channel.id)
             view = JobSettingsView(

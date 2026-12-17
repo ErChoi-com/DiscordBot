@@ -69,6 +69,7 @@ class EndpointStatus:
     address: str  # the watcher's full address with its key, "" when off
     note: str = ""
     permanent: str = ""  # the redirect page's address for this watcher, when one is configured
+    profile: str = ""  # the resume profile this watcher's resumes and kit come from
 
 
 class ApplyEndpoints:
@@ -201,14 +202,15 @@ class ApplyEndpoints:
         if not store.enabled():
             return EndpointStatus(False, False, "", "")
         if self._runner is None:
-            return EndpointStatus(True, False, "", "on, but the server isn't running: press Turn on")
+            return EndpointStatus(True, False, "", "on, but the server isn't running: press Turn on",
+                                  profile=store.profile())
         up = self._tunnel is not None and self._tunnel.alive()
         note = "" if up else (self._tunnel_note or "tunnel down: local only (press New tunnel)")
         if self._publish_note:
             note = f"{note} The permanent address could not be updated: {self._publish_note}".strip()
         redirect = redirect_publish.load_config(self.registry.root)
         permanent = f"{redirect.page}#{store.key()}" if redirect else ""
-        return EndpointStatus(True, up, f"{self._host()}/q/{store.key()}/", note, permanent)
+        return EndpointStatus(True, up, f"{self._host()}/q/{store.key()}/", note, permanent, store.profile())
 
     async def _publish(self, host: str | None) -> None:
         """Point the permanent addresses at `host` (None: offline)."""

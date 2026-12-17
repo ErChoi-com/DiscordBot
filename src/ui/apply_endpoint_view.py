@@ -48,7 +48,8 @@ def describe(status: EndpointStatus, headline: str = "") -> str:
         state = f"**Apply endpoint: local only.** {status.note}\n```\n{status.address}\n```"
     else:
         state = f"**Apply endpoint: {status.note}**"
-    return "\n".join(part for part in (headline, state, _tunnel_note()) if part)
+    whose = f"-# Resumes and the kit come from the `{status.profile}` resume profile." if status.profile else ""
+    return "\n".join(part for part in (headline, state, whose, _tunnel_note()) if part)
 
 
 class EndpointView(discord.ui.View):

@@ -969,7 +969,14 @@ class JobSettingsView(discord.ui.View):
             await menu_interaction.response.send_modal(modal)
 
         await interaction.response.send_message(
-            "Advanced", ephemeral=True, view=AdvancedMenuView(open_settings, self.channel_id, self._is_allowed, self.resume_profile_dir.name))
+            "Advanced", ephemeral=True, view=AdvancedMenuView(open_settings, self.channel_id, self._is_allowed,
+                                                              self.endpoint_profile()))
+
+    def endpoint_profile(self) -> str:
+        """The resume profile this watcher's apply endpoint uses: its owner's (see
+        handlers._record_watcher_owner), else the panel opener's."""
+        owner = str(self.store.get_job_settings(self.channel_id).get("owner_profile") or "")
+        return owner or self.resume_profile_dir.name
 
     @discord.ui.button(label="Edit text/results", style=discord.ButtonStyle.primary, row=3)
     async def edit_text(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
