@@ -1,0 +1,10 @@
+{
+  "updated": "2026-12-20T10:14:41Z",
+  "source": "https://download.geonames.org/export/dump",
+  "files": {
+    "cities500.zip": "6f1e2ca9bcf9a060af8343b43cd241f7a8c509aa11d4509d286e4f6daee1e4e0",
+    "admin1CodesASCII.txt": "f8f097f17c62ce2d751a235be3cae5ca5d099c5794d8eab3afb0385f08f05813",
+    "countryInfo.txt": "79f8f59ea01cbb40438bf1856dd6c2ff201f03f8fc72d0530b2646aaf603ef04",
+    "alternateNames500.zip": "038f9a3f111c4fe0151fb29b76bcd0ef8c2985e1824ee22b534e6d901e6c81a7"
+  }
+}
