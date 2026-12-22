@@ -1,0 +1,114 @@
+{
+  "updated": "2026-12-22T11:12:59Z",
+  "sources": [
+    "https://index.commoncrawl.org",
+    "http://web.archive.org/cdx"
+  ],
+  "generator": "scripts/harvest_ats.py",
+  "files": {
+    "adp.json": {
+      "sha256": "e8b08963a6d58ca5993fd7aaf5f31703376d1a5f9fa2e9a6091ba6654e324019",
+      "count": 7202
+    },
+    "applicantpro.json": {
+      "sha256": "d7d7372d6e073491a17f448a4413c7b3b89cc2c70529008de2caeac23315025e",
+      "count": 2238
+    },
+    "ashby.json": {
+      "sha256": "4655eae800f689908cd1fa7882430386ce92ec55d5afb7e8ab71e5488ae93222",
+      "count": 6149
+    },
+    "avature.json": {
+      "sha256": "8883e805b3bf9217be75c7c8fb52179aad9835e72f614ba68c2208f448da41c7",
+      "count": 189
+    },
+    "bamboohr.json": {
+      "sha256": "006df996aae4abf9d5aa146f5640ba5df5066ff9809ebdbe6dd352408263f689",
+      "count": 22168
+    },
+    "breezy.json": {
+      "sha256": "c93afb3f4b55d99821d9bd10b2e4cd80f572d0c15a8d4819005e2a4f0ad21c3a",
+      "count": 4002
+    },
+    "eightfold.json": {
+      "sha256": "3f7e439450eb02c00e3f6fe340f0849b2d91a8ecb2009a1b5c1d772e74ff1205",
+      "count": 146
+    },
+    "gem.json": {
+      "sha256": "2d46282810e381274a752f17986e3a8f4b4158236fe05309ba0877d51e00afe1",
+      "count": 1290
+    },
+    "greenhouse.json": {
+      "sha256": "b6d8e8970243325834a06e6c5c2a663e8fc6da26c3ae15894eeef20e86be773c",
+      "count": 14440
+    },
+    "icims.json": {
+      "sha256": "78afbff88ebd270c073d8cce3200678f7b0d05ab361252a0c6f132c8e6fb8031",
+      "count": 9010
+    },
+    "jazzhr.json": {
+      "sha256": "af98f2d5e579b8b3cb7165f87af568085c424388d11120b86e894458e767cf5b",
+      "count": 2739
+    },
+    "jobvite.json": {
+      "sha256": "b3a550643b20eaa3dcc55c807b198dd53ebc3c059b6999b9e923c1e29432ec91",
+      "count": 1172
+    },
+    "lever.json": {
+      "sha256": "9298a738649569c2d52c8267e793924c479096b0b249ab53929acac2d54ddee0",
+      "count": 7855
+    },
+    "manatal.json": {
+      "sha256": "e83db5b0881e28a471f6e02fe5a7142ea89c5eacc601c352228fd1aff39b23e9",
+      "count": 475
+    },
+    "oracle.json": {
+      "sha256": "0310bb309e4ede9ac1e99bf8b32223670c695bae88646f52d8b73e0fcafa9f40",
+      "count": 2878
+    },
+    "paylocity.json": {
+      "sha256": "4a4b0c6f32c8a2a160bedac007f6847b6348ebcd29d5afbc495228e82f52bf1d",
+      "count": 17261
+    },
+    "personio.json": {
+      "sha256": "5c000dd7dc4625abf54ee70470cb77dc5cbfa600bdd4d510c3069de01901cf14",
+      "count": 5658
+    },
+    "pinpoint.json": {
+      "sha256": "31503c36cb4e6e487b87a10ec96f7c4a7b48da01b63f561a5e5c98cb5e27f9f0",
+      "count": 186
+    },
+    "recruitee.json": {
+      "sha256": "c1bd893f90cd4d8f445fe2fa9ff426707a39c409441d2e000b51b1168ff9c0c7",
+      "count": 3059
+    },
+    "rippling.json": {
+      "sha256": "122cd94e5c6334af029be197fa8f5574dc308f5e28a6374beeceb4ed8352d55e",
+      "count": 2270
+    },
+    "smartrecruiters.json": {
+      "sha256": "65cd4eacb335f0b18d7692ad85e556472b3664ccae899c0746bb3328b945218a",
+      "count": 1575
+    },
+    "taleo.json": {
+      "sha256": "5dd1931101c35bc95ea822238eeb6c25687bf5b47f71e7a3950104dc6ad0e636",
+      "count": 962
+    },
+    "teamtailor.json": {
+      "sha256": "2a8d3698daeccd28dc68917888c072e66c5755a6c87cb34957cae1b2073c557d",
+      "count": 3239
+    },
+    "ukg.json": {
+      "sha256": "7c05068d40b22b8e07661a7ab8bb6b496e772efddf733324f0b17cbc02974d8a",
+      "count": 4458
+    },
+    "workable.json": {
+      "sha256": "2732aed9d20a87e31f40740e7d2c67117442c92592988090bdf23b09c1d577c8",
+      "count": 8338
+    },
+    "workday.json": {
+      "sha256": "9e70e9fe346fbcebf9b6c045e288842434786999e8da9628ab28a3531bb23cbe",
+      "count": 9748
+    }
+  }
+}
