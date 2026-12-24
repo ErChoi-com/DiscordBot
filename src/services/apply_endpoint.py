@@ -189,7 +189,8 @@ class ApplyEndpoints:
             target.parent.mkdir(parents=True, exist_ok=True)
             # The entry first: once the file is there, a retry no longer gets this far.
             await asyncio.to_thread(store.update, item["id"], resume_name=name)
-            shutil.copyfile(result["pdf"], target)
+            if not target.exists():  # the agent's own may have come during that wait
+                shutil.copyfile(result["pdf"], target)
             return ""
 
     def _host(self) -> str:

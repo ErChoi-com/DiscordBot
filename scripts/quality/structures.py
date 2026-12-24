@@ -19,7 +19,12 @@ compared after every step.
     behaves_like(make, a_counter(...))  add / get [/ reset]   counts never go missing
 
 There is one template, `behaves_like`; a textbook type is its argument. For
-another type, describe it as a `Textbook`: its model and its steps.
+another type, describe it as a `Textbook`: its model and its steps. The same
+description tests it under threads: `threads.linearizable(make, book.model,
+book.steps)`.
+
+Reads mostly use a key the sequence drew before and writes mostly a new one,
+so a wide generator still finds what it stored, and the structure still grows.
 
 `behaves_like` takes `reopen`: a function from the real thing to a new one
 read back from wherever the first one stores itself (a file, a database).
@@ -34,6 +39,7 @@ from __future__ import annotations
 
 import heapq
 import random
+import weakref
 from collections import Counter, deque
 from collections.abc import Callable, Hashable, Iterable
 from dataclasses import dataclass, replace
@@ -42,6 +48,24 @@ from typing import Any
 from quality import properties as P
 
 Gen = Callable[[random.Random], Any]
+
+
+def _reusing(keys: Gen) -> Callable[[float], Gen]:
+    """`keys`, but with the given chance one that this sequence drew before."""
+    drawn: weakref.WeakKeyDictionary[random.Random, list[Any]] = weakref.WeakKeyDictionary()
+
+    def with_chance(chance: float) -> Gen:
+        def draw(rng: random.Random) -> Any:
+            known = drawn.setdefault(rng, [])
+            if known and rng.random() < chance:
+                return rng.choice(known)
+            known.append(keys(rng))
+            return known[-1]
+        return draw
+    return with_chance
+
+
+_WRITE, _REMOVE, _READ = 0.1, 0.3, 0.7  # chance of a key drawn before
 
 
 class _Box:
@@ -88,20 +112,21 @@ def a_set(items: Gen, *, add: Callable[[Any, Hashable], Any],
     """Answers membership as a `set` given the same adds and removes would.
 
     Removing an item that is not there is allowed and changes nothing.
-    `contains` is compared after every step; `members`, when given, must list
-    exactly the set's items.
+    `members`, when given, is checked after every step and must list each of
+    the set's items once.
     """
+    draw = _reusing(items)
     steps = [
-        P.Step("add", lambda rng: (items(rng),), add, lambda s, x: s.add(x), compare=False),
-        P.Step("remove", lambda rng: (items(rng),), remove, lambda s, x: s.discard(x), compare=False),
-        P.Step("contains", lambda rng: (items(rng),), lambda r, x: bool(contains(r, x)),
+        P.Step("add", lambda rng: (draw(_WRITE)(rng),), add, lambda s, x: s.add(x), compare=False),
+        P.Step("remove", lambda rng: (draw(_REMOVE)(rng),), remove, lambda s, x: s.discard(x), compare=False),
+        P.Step("contains", lambda rng: (draw(_READ)(rng),), lambda r, x: bool(contains(r, x)),
                lambda s, x: x in s),
     ]
     agree = None
     if members is not None:
         def agree(real: Any, model: set[Hashable]) -> None:
-            got = set(members(real))
-            if got != model:
+            got = list(members(real))
+            if set(got) != model or len(got) != len(model):
                 raise AssertionError(f"members {sorted(map(repr, got))} but the set holds "
                                      f"{sorted(map(repr, model))}")
     return Textbook("set", set, tuple(steps), agree)
@@ -116,8 +141,11 @@ def a_map(keys: Gen, values: Gen, *, put: Callable[[Any, Any, Any], Any],
     """Maps keys to values as a `dict` would.
 
     `get` of a key never put (or deleted) must return `missing`; a get that
-    raises KeyError counts as missing too. The last put wins.
+    raises KeyError counts as missing too. The last put wins. `items`, when
+    given, is checked after every step and must list each key once.
     """
+    draw = _reusing(keys)
+
     def real_get(real: Any, key: Any) -> Any:
         try:
             return get(real, key)
@@ -125,18 +153,18 @@ def a_map(keys: Gen, values: Gen, *, put: Callable[[Any, Any, Any], Any],
             return missing
 
     steps = [
-        P.Step("put", lambda rng: (keys(rng), values(rng)), put,
+        P.Step("put", lambda rng: (draw(_WRITE)(rng), values(rng)), put,
                lambda d, k, v: d.__setitem__(k, v), compare=False),
-        P.Step("get", lambda rng: (keys(rng),), real_get, lambda d, k: d.get(k, missing)),
+        P.Step("get", lambda rng: (draw(_READ)(rng),), real_get, lambda d, k: d.get(k, missing)),
     ]
     if delete is not None:
-        steps.append(P.Step("delete", lambda rng: (keys(rng),), delete,
+        steps.append(P.Step("delete", lambda rng: (draw(_REMOVE)(rng),), delete,
                             lambda d, k: d.pop(k, None), compare=False))
     agree = None
     if items is not None:
         def agree(real: Any, model: dict[Any, Any]) -> None:
-            got = dict(items(real))
-            if got != model:
+            got = list(items(real))
+            if dict(got) != model or len(got) != len(model):
                 raise AssertionError(f"items {got!r} but the map holds {model!r}")
     return Textbook("map", dict, tuple(steps), agree)
 
@@ -175,9 +203,8 @@ def a_queue(items: Gen, *, push: Callable[[Any, Any], Any],
     """Hands items back in `order`: fifo, lifo, or priority
     (smallest `key` first, ties first-in first-out).
 
-    Popping an empty queue must raise, as the model's IndexError does (any
-    exception type counts as a refusal only if it is IndexError; pass `empty`
-    when the real thing returns a value instead, such as None).
+    Popping an empty queue must raise, whatever the exception type; pass
+    `empty` when the real thing returns a value instead, such as None.
     """
     if order not in ("fifo", "lifo", "priority"):
         raise ValueError(f"order must be fifo, lifo or priority, not {order!r}")
@@ -209,12 +236,13 @@ def a_counter(keys: Gen, *, add: Callable[[Any, Any, int], Any],
               reset: Callable[[Any, Any], Any] | None = None) -> Textbook:
     """Counts as a `Counter` would: a key never added reads 0,
     every add is counted, and a reset key reads 0 again."""
+    draw = _reusing(keys)
     steps = [
-        P.Step("add", lambda rng: (keys(rng), amounts(rng)), add,
+        P.Step("add", lambda rng: (draw(_WRITE)(rng), amounts(rng)), add,
                lambda c, k, n: c.update({k: n}), compare=False),
-        P.Step("get", lambda rng: (keys(rng),), get, lambda c, k: c[k]),
+        P.Step("get", lambda rng: (draw(_READ)(rng),), get, lambda c, k: c[k]),
     ]
     if reset is not None:
-        steps.append(P.Step("reset", lambda rng: (keys(rng),), reset,
+        steps.append(P.Step("reset", lambda rng: (draw(_REMOVE)(rng),), reset,
                             lambda c, k: c.pop(k, None), compare=False))
     return Textbook("counter", Counter, tuple(steps))

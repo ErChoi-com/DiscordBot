@@ -324,3 +324,54 @@ def test_a_retry_limit_and_a_call_never_made():
     F.calls_at_most(use, keys, times=3)
     assert "called 3 times, at most 2" in _broken(F.calls_at_most, use, keys, times=2)
     assert "never made" in _broken(F.calls_at_most, lambda ks, counted: None, keys)
+
+
+class Request:
+    """Equal only to itself, as urllib's is."""
+
+    def __init__(self, url):
+        self.url = url
+
+
+def _same_urls(rng):
+    return [rng.choice("abc") for _ in range(10)]
+
+
+def test_calls_with_objects_that_equal_nothing_need_a_key():
+    def uncached(urls, counted):
+        fetch = counted(lambda request: request.url)
+        for url in urls:
+            fetch(Request(url))
+
+    def cached(urls, counted):
+        uncached(dict.fromkeys(urls), counted)
+    for use in (uncached, cached):
+        assert "pass key=" in _broken(F.calls_at_most, use, _same_urls)
+    F.calls_at_most(cached, _same_urls, key=lambda request: request.url)
+    assert "at most 1 allowed" in _broken(F.calls_at_most, uncached, _same_urls, key=lambda request: request.url)
+
+
+def test_one_shared_object_among_the_arguments_needs_no_key():
+    session = Request("shared")
+
+    def use(ks, counted):
+        fetch = counted(lambda session, k, flag=None: k)
+        for k in dict.fromkeys(ks):
+            fetch(session, k, flag=None)
+    F.calls_at_most(use, keys)
+
+
+def test_a_coroutine_nobody_ran_is_refused():
+    async def takes_and_keeps(x):
+        raise ValueError
+    assert "ran none of it" in _broken(F.resources_returned, takes_and_keeps, lambda: 0, lambda rng: 1)
+    assert "ran none of it" in _broken(F.no_leak, takes_and_keeps, lambda rng: 1)
+
+
+def test_a_leftover_that_blocks_every_later_save_is_caught():
+    def save(folder, value):
+        temporary = folder / "s.tmp"
+        with open(temporary, "x", encoding="utf-8") as f:
+            f.write(json.dumps(value))
+        os.replace(temporary, folder / "s.json")
+    assert "saving again then raised FileExistsError" in _broken(F.survives_faults, save, load, old_and_new)

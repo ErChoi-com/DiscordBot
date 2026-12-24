@@ -2,9 +2,12 @@
 and catches a broken one, naming the template and the steps that broke it."""
 from __future__ import annotations
 
+import contextlib
 import json
 import sys
-from collections import deque
+import threading
+import time
+from collections import Counter, deque
 from pathlib import Path
 
 import pytest
@@ -13,6 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
 from quality import properties as P  # noqa: E402
 from quality import structures as S  # noqa: E402
+from quality import threads as T  # noqa: E402
 
 
 @pytest.fixture(autouse=True)
@@ -75,6 +79,73 @@ def test_a_set_that_loses_members_on_reopen_is_caught(tmp_path):
               small, add=set.add, remove=set.discard, contains=set.__contains__, members=iter),
               reopen=reopen_dropping_one)
     assert "reopen" in msg
+
+
+def wide(rng):
+    return rng.randrange(10**9)
+
+
+def test_a_structure_that_answers_nothing_is_caught_whatever_the_keys():
+    _broken(S.behaves_like, set, S.a_set(wide, add=set.add, remove=set.discard, contains=lambda s, x: False))
+    _broken(S.behaves_like, dict, S.a_map(wide, small, put=dict.__setitem__, get=lambda d, k: None))
+    _broken(S.behaves_like, Counter, S.a_counter(wide, add=lambda c, k, n: c.update({k: n}), get=lambda c, k: 0))
+
+
+def test_a_set_that_is_silently_full_is_caught():
+    def add(kept, x):
+        if len(kept) < 10:
+            kept.add(x)
+    _broken(S.behaves_like, set, S.a_set(wide, add=add, remove=set.discard, contains=set.__contains__, members=iter))
+
+
+def test_an_item_kept_twice_is_caught():
+    def drop(kept, x):
+        kept[:] = [y for y in kept if y != x]
+    _broken(S.behaves_like, list, S.a_set(small, add=list.append, remove=drop, contains=list.__contains__, members=iter))
+    _broken(S.behaves_like, list, S.a_map(
+        small, lambda rng: 1, put=lambda kept, k, v: kept.append((k, v)), get=lambda kept, k: dict(kept).get(k),
+        items=iter))
+
+
+class Locked:
+    """A set, map, queue and counter in one, right under threads unless `slow` leaves a gap."""
+
+    def __init__(self, slow=False):
+        self.kept, self.queue, self.lock, self.slow = {}, deque(), threading.Lock(), slow
+
+    def add(self, key, n):
+        with contextlib.nullcontext() if self.slow else self.lock:
+            now = self.kept.get(key, 0)
+            if self.slow:
+                time.sleep(0.0005)
+            self.kept[key] = now + n
+
+    def pop(self):
+        with contextlib.nullcontext() if self.slow else self.lock:
+            if not self.queue:
+                return None
+            first = self.queue[0]
+            if self.slow:
+                time.sleep(0.0005)
+            self.queue.remove(first)
+            return first
+
+
+BOOKS = {
+    "set": S.a_set(small, add=lambda t, x: t.kept.__setitem__(x, 1), remove=lambda t, x: t.kept.pop(x, None),
+                   contains=lambda t, x: x in t.kept),
+    "map": S.a_map(small, small, put=lambda t, k, v: t.kept.__setitem__(k, v), get=lambda t, k: t.kept.get(k)),
+    "queue": S.a_queue(small, push=lambda t, x: t.queue.append(x), pop=Locked.pop, empty=None),
+    "counter": S.a_counter(small, add=Locked.add, get=lambda t, k: t.kept.get(k, 0)),
+}
+
+
+@pytest.mark.parametrize("name", BOOKS)
+def test_a_textbook_type_also_serves_the_thread_template(name):
+    book = BOOKS[name]
+    T.linearizable(Locked, book.model, book.steps, seeds=range(30))
+    if name in ("queue", "counter"):
+        _broken(T.linearizable, lambda: Locked(slow=True), book.model, book.steps)
 
 
 # ------------------------------------------------------------------ map

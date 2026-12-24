@@ -118,10 +118,95 @@ def test_order_independent():
     assert "after a shuffle" in _broken(P.order_independent, lambda xs: xs[:1], lambda rng: [1, 2, 3, rng.randint(4, 9)])
 
 
-def test_deterministic():
-    P.deterministic(sorted, int_lists)
+def test_a_function_against_itself_shows_whether_it_is_deterministic():
+    P.matches_reference(sorted, sorted, int_lists)
     calls = iter(range(10**6))
-    assert "deterministic broken" in _broken(P.deterministic, lambda x: next(calls), ints)
+
+    def count(x):
+        return next(calls)
+    _broken(P.matches_reference, count, count, ints)
+
+
+# -------------------------------------------------- a pass that checked nothing
+
+@pytest.mark.parametrize("verdict", [False, 0, [], "what is wrong"])
+def test_anything_false_or_a_message_fails_a_check(verdict):
+    step = P.Step("noop", lambda rng: (), lambda real: None, lambda model: None)
+    for run in (lambda: P.for_all(ints, lambda x: verdict),
+                lambda: P.postcondition(abs, ints, lambda x, out: verdict),
+                lambda: P.metamorphic(abs, ints, change=abs, expect=lambda a, b: verdict),
+                lambda: P.stateful(list, list, [step], agree=lambda real, model: verdict)):
+        assert (verdict or "the check failed") in _broken(run)
+
+
+class Pile:
+    def __init__(self):
+        self.items = []
+
+    def grow(self):
+        self.items.append(1)
+        return self.items
+
+
+def test_live_state_is_not_compared_with_itself():
+    pile = Pile()
+    _broken(P.idempotent_in_place, Pile.grow, lambda rng: Pile())
+    _broken(P.idempotent_in_place, Pile.grow, lambda rng: Pile(), observe=lambda p: p.items, same_result=False)
+    _broken(P.idempotent, lambda x: pile.grow(), ints)
+    _broken(P.order_independent, lambda x: pile.grow(), lambda rng: [1, 2, 3])
+    _broken(P.matches_reference, lambda x: pile.grow(), lambda x: pile.grow(), ints)
+    _broken(P.undoes, lambda p, arg: p.grow(), lambda p, got: None, lambda rng: (Pile(), 0), snapshot=lambda p: p.items)
+
+
+def test_a_state_that_equals_no_copy_of_itself_asks_for_a_snapshot():
+    msg = _broken(P.undoes, lambda p, arg: p.grow(), lambda p, got: p.items.pop(), lambda rng: (Pile(), 0))
+    assert "pass snapshot=" in msg
+
+
+def test_an_act_that_returns_nothing_needs_observe():
+    assert "pass observe" in _broken(P.idempotent_in_place, lambda p: p.items.append(1), lambda rng: Pile())
+    with pytest.raises(ValueError):
+        P.idempotent_in_place(Pile.grow, lambda rng: Pile(), same_result=False)
+
+
+def test_a_walk_that_reached_nothing_went_untested():
+    assert "'w'" in _broken(P.in_order, lambda h: {"v": ([1], [1, 2]), "w": ([], [1, 2])}, ints)
+    _broken(P.in_order, lambda h: {}, ints)
+
+
+def test_code_that_was_never_run_did_not_survive_anything():
+    async def bad(x):
+        raise ValueError
+
+    def lazy(x):
+        yield int("zz")
+    for f in (bad, lazy):
+        assert "ran none of it" in _broken(P.never_crashes, f, ints)
+    _broken(P.never_crashes, lambda x: list(lazy(x)), ints)
+
+
+def test_nothing_to_compare_is_refused():
+    with pytest.raises(ValueError):
+        P.bounded(abs, ints)
+    with pytest.raises(ValueError):
+        P.stateful(list, list, [P.Step("x", lambda rng: (), len, len, compare=False)])
+
+
+def test_an_expect_that_forgot_to_answer_is_caught():
+    assert "neither yes nor no" in _broken(P.metamorphic, abs, ints, change=abs, expect=lambda a, b: None)
+
+
+def test_every_position_gets_shuffled():
+    _broken(P.order_independent, lambda x: x[0], lambda rng: rng.sample(range(100), 5))
+
+
+def test_an_error_while_generating_or_agreeing_names_the_seed():
+    assert "seed 0" in _broken(P.for_all, lambda rng: {}["x"], abs)
+    step = P.Step("noop", lambda rng: (), lambda real: None, lambda model: None)
+    msg = _broken(P.stateful, list, list, [step], agree=lambda real, model: real[0])
+    assert "seed 0" in msg and "IndexError" in msg and "steps: noop" in msg
+    step = P.Step("add", lambda rng: "ab", list.append, list.append)
+    assert "must return a tuple" in _broken(P.stateful, list, list, [step])
 
 
 def test_nothing_lost():

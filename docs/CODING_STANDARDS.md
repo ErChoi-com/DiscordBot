@@ -198,16 +198,17 @@ template, the seed and the case, so `seeds=[that seed]` replays it.
 | Template | The rule |
 |---|---|
 | `idempotent(f, gen)` | doing it twice is the same as once: `f(f(x)) == f(x)` |
+| `idempotent_in_place(act, systems, observe=)` | the same for a save, a poll or a cursor move, which change the thing itself |
 | `round_trip(enc, dec, gen)` | what goes in comes back: `dec(enc(x)) == x` |
 | `bounded(f, gen, lo=, hi=)` | the result stays within limits that depend on the input |
 | `monotonic(f, pairs)` | a larger input never gives a smaller result |
 | `order_independent(f, gen)` | shuffling the input changes nothing |
-| `deterministic(f, gen)` | the same input gives the same result every time |
 | `nothing_lost(f, gen)` | the output is the input rearranged: nothing dropped, invented or repeated |
+| `in_order(walks, histories)` | a walk that stops and resumes skips nothing and repeats nothing |
 | `postcondition(f, gen, holds)` | every answer passes a check that is easier than computing it |
 | `metamorphic(f, gen, change=, expect=)` | changing the input a known way changes the result a known way |
 | `undoes(do, undo, gen)` | the undo puts the state back exactly |
-| `matches_reference(f, ref, gen)` | the fast version agrees with an obviously right slow one |
+| `matches_reference(f, ref, gen)` | the fast version agrees with an obviously right slow one; `f` against itself: the same input gives the same result |
 | `never_crashes(f, gen, allowed=)` | hostile input raises nothing but the allowed errors |
 | `equivalence_relation(same, triples)` | "the same as" holds both ways and in a chain, so groups do not depend on order |
 | `stateful(make_real, make_model, steps)` | random sequences of operations: the real object agrees with a simple model after every step; a failure lists the steps |
@@ -235,12 +236,12 @@ Three more files hold templates for a kind of code each:
 `tests/test_failures_and_threads.py` shows each on the bot's own code. Two
 programs that share a file need no template of their own: use a thread
 template, and let each thread open the file with an instance of its own. The
-thread templates depend on timing: a pass means no race was found, and a
-failing seed may need several runs to fail again.
+textbook types serve both: `linearizable(make, book.model, book.steps)` runs
+`book = a_queue(...)` under threads. The thread templates depend on timing: a
+pass means no race was found, and a failing seed may need several runs to fail again.
 
 A generator may return `SKIP` for a case that does not apply; `min_cases`
-fails a test whose generator skips nearly everything, so a property cannot
-pass by checking nothing. Write the generator to produce the hard cases
+(default 1) fails a test where fewer cases than that ran. Write the generator to produce the hard cases
 (cut-offs, restarts, empty and duplicate inputs), not only typical ones:
 `tests/test_ats_walk_properties.py` is the worked example, and its walk test
 found a cursor that skipped companies after a failed fan-out.

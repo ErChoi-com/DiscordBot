@@ -24,7 +24,8 @@ from quality import properties as P  # noqa: E402
 from quality import threads as T  # noqa: E402
 from services import ats_run_log, ats_service, ats_traversal, job_match, job_service  # noqa: E402
 from services import priority_scheduler as scheduling  # noqa: E402
-from services.apply_queue import QueueStore  # noqa: E402
+from services.apply_endpoint import ApplyEndpoints  # noqa: E402
+from services.apply_queue import QueueStore, Registry  # noqa: E402
 from services.company_names import CompanyNames  # noqa: E402
 from services.gateway_resolver import CachingResolver  # noqa: E402
 from state.store import RuntimeStore, write_text_atomic  # noqa: E402
@@ -85,6 +86,49 @@ def test_company_names_survive_every_fault():
 
     F.survives_faults(save, lambda d: [names(d).lookup("lever", c) for c in ("acme", "globex", "initech")],
                       lambda rng: tuple(rng.sample(["acme", "globex", "initech"], 2)))
+
+
+def test_a_page_that_names_nobody_erases_no_name_even_while_the_file_is_locked(tmp_path, monkeypatch):
+    path = tmp_path / "names.json"
+    known = CompanyNames(path, resolvers={})
+    known.record("lever", "acme", "Acme")
+    known.flush()
+    second = CompanyNames(path, resolvers={"lever": lambda *a, **k: ""})
+    with monkeypatch.context() as locked:
+        locked.setattr(Path, "read_text", held_open)
+        with second._lock:
+            second._store("lever:acme", "", "")
+        assert second.lookup("lever", "acme") == ""
+    second.flush()
+    assert CompanyNames(path, resolvers={}).lookup("lever", "acme") == "Acme"
+
+
+def test_a_name_recorded_while_the_file_is_locked_is_cleaned_like_any_other(tmp_path, monkeypatch):
+    raw = "Acme GmbH & Co. KG | Careers"
+    for locked, path in ((False, tmp_path / "a.json"), (True, tmp_path / "b.json")):
+        known = CompanyNames(path, resolvers={})
+        known.record("lever", "globex", "Globex")
+        known.flush()
+        store = CompanyNames(path, resolvers={})
+        with monkeypatch.context() as patch:
+            if locked:
+                patch.setattr(Path, "read_text", held_open)
+            store.record("lever", "acme", raw)
+        store.flush()
+    names = [CompanyNames(tmp_path / f, resolvers={}).lookup("lever", "acme") for f in ("a.json", "b.json")]
+    assert names[0] == names[1] != ""
+
+
+def test_postings_that_arrive_together_are_all_queued(tmp_path):
+    """Each used to get a lock of its own, so they overwrote each other: of ten, two were left."""
+    ends = ApplyEndpoints(tmp_path)
+    ends.registry.store(1).set_enabled(True, "p")
+    links = [f"http://{n}" for n in range(10)]
+
+    async def post_all():
+        return await asyncio.gather(*(ends.queue_posting(1, {"link": link, "title": "t"}) for link in links * 2))
+    assert sum(asyncio.run(post_all())) == len(links)
+    P.check_nothing_lost([item["posting_url"] for item in ends.registry.store(1).load()], links)
 
 
 def test_names_recorded_while_the_file_is_locked_are_saved_later(tmp_path, monkeypatch):
@@ -193,12 +237,19 @@ def test_a_vendor_gate_gets_every_slot_back(fails):
 def test_a_site_slot_comes_back_however_the_scrape_ends(monkeypatch):
     monkeypatch.setattr(job_service, "_site_semaphores", {})
 
-    def scrape(error):
-        with job_service._site_scrape_slot("indeed", timeout=1):
-            if error is not None:
-                raise error
+    def scrape(case):
+        error, others = case
+        site = job_service._get_site_semaphore("indeed")
+        taken = [site.acquire(blocking=False) for _ in range(others)]
+        try:
+            with job_service._site_scrape_slot("indeed", timeout=0.001):
+                if error is not None:
+                    raise error
+        finally:
+            for _ in filter(None, taken):
+                site.release()
     F.resources_returned(scrape, lambda: job_service._get_site_semaphore("indeed")._value,
-                         lambda rng: rng.choice([None, ValueError(), TimeoutError()]))
+                         lambda rng: (rng.choice([None, ValueError(), TimeoutError()]), rng.choice([0, 100])))
 
 
 def test_connections_that_start_together_share_one_dns_lookup(monkeypatch):
@@ -265,20 +316,20 @@ def test_the_apply_queue_answers_threads_as_one_queue(tmp_path):
 
     steps = [
         P.Step("set_status", lambda rng: (rng.choice(titles), rng.choice(["applied", "skipped"])),
-               lambda s, t, status: s.set_status(t, status) is not None,
+               lambda r, t, status: r.store(1).set_status(t, status) is not None,
                lambda m, t, status: t in m and (m.update({t: status}) or True)),
-        P.Step("remove", lambda rng: (rng.choice(titles),), lambda s, t: s.remove(t),
+        P.Step("remove", lambda rng: (rng.choice(titles),), lambda r, t: r.store(1).remove(t),
                lambda m, t: m.pop(t, None) is not None),
     ]
 
     def make():
-        store = QueueStore(tmp_path / str(next(folders)))
+        registry = Registry(tmp_path / str(next(folders)), tmp_path / "about.md")  # as the bot reaches a queue
         for title in titles:
-            store.add({"id": title, "title": title})
-        return store
+            registry.store(1).add({"id": title, "title": title})
+        return registry
 
     T.linearizable(make, lambda: dict.fromkeys(titles, "pending"), steps,
-                   agree=lambda store, model: {i["id"]: i["status"] for i in store.load()} == model, seeds=range(30))
+                   agree=lambda r, model: {i["id"]: i["status"] for i in r.store(1).load()} == model, seeds=range(30))
 
 
 @pytest.mark.xfail(strict=True, raises=P.PropertyFailure,

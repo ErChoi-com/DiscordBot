@@ -106,7 +106,7 @@ def test_two_writers_never_lose_each_others_saved_settings(tmp_path):
         return _Writers(tmp_path / f"state{next(paths)}.json")
 
     P.stateful(fresh, _Shared, _WRITER_STEPS, length=(4, 20),
-               agree=lambda w, m: w.on_disk() == m.saved or f"the file holds {w.on_disk()}", seeds=range(200))
+               agree=lambda w, m: None if w.on_disk() == m.saved else f"the file holds {w.on_disk()}", seeds=range(200))
 
 
 def test_a_same_size_write_in_the_same_tick_is_still_seen(tmp_path):

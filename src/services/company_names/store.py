@@ -301,13 +301,17 @@ class CompanyNames:
             entries, self._meta = _read(self._path)
         except OSError:
             return  # what is known stays; the next use tries again
-        # Names recorded while the file could not be read are newer than those in it.
-        self._entries = {**entries, **self._entries} if self._dirty else entries
+        waiting = self._entries if self._dirty else {}  # recorded while the file could not be read
+        self._entries = entries
         for key, entry in self._entries.items():
             if entry.get("raw"):
                 self._affixes.add(_platform(key), entry["raw"])
         # So the first rows after a restart are cleaned with what was learned.
         self._affixes.relearn()
+        for key, entry in waiting.items():
+            raw = entry.get("raw", "")
+            name = self._cleaner.clean(raw, self._affixes.affixes(_platform(key))) if raw else entry["name"]
+            self._store(key, name, raw)
         self._mtime = mtime
         self._loaded = True
 

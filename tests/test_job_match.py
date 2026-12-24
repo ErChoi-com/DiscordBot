@@ -1708,7 +1708,7 @@ def test_scoring_a_window_twice_is_stable(signal):
         result = job_match.score_job(job, signal)
         return result.total, result.components, result.entry_fits
 
-    P.deterministic(score, postings, seeds=range(80))
+    P.matches_reference(score, score, postings, seeds=range(80))
 
 
 # ---------------------------------------------------------------------------

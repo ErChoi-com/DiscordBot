@@ -650,7 +650,29 @@ def test_a_build_that_could_not_be_noted_is_done_again(tmp_path: Path, monkeypat
     assert store.resume_path(item["id"]).exists() and store.load()[0]["resume_name"] == "Name.pdf"
 
 
-@pytest.mark.parametrize("command", [["status", "x", "pending"], ["remove", "x"]])
+def test_the_agents_own_resume_is_not_overwritten_while_a_build_is_noted(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from services.resumes import standalone_build
+
+    pdf = tmp_path / "built.pdf"
+    pdf.write_bytes(b"the bot's")
+    monkeypatch.setattr(standalone_build, "build", lambda *_args: {"status": "ok", "pdf": str(pdf)})
+    monkeypatch.setattr(standalone_build, "resume_file_name", lambda _profile: "Name.pdf")
+    eps = apply_endpoint.ApplyEndpoints(tmp_path)
+    store = eps.registry.store(WATCHER_A)
+    store.set_enabled(True, "p")
+    item = store.add({"posting_url": "http://a"})
+    note = store.update
+
+    def update(job_id: str, **fields: object) -> object:
+        store.resume_path(job_id).write_bytes(b"the agent's")
+        return note(job_id, **fields)
+    monkeypatch.setattr(store, "update", update)
+    assert asyncio.run(eps.build_resume(store, item)) == ""
+    assert store.resume_path(item["id"]).read_bytes() == b"the agent's"
+
+
+@pytest.mark.parametrize("command", [["status", "x", "pending"], ["remove", "x"], ["add", "http://a", "--no-resume"]])
 def test_the_command_answers_in_json_when_the_queue_is_locked(
         command: list[str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     import apply_queue as script

@@ -3,6 +3,7 @@ and catches a planted bug, naming what went wrong."""
 from __future__ import annotations
 
 import heapq
+import asyncio
 import itertools
 import sys
 import threading
@@ -275,3 +276,61 @@ def test_finishes_within():
         raise TimeoutError
     T.finishes_within(gives_up, numbers, seconds=5, allowed=(TimeoutError,))
     assert "raised TimeoutError" in _broken(T.finishes_within, gives_up, numbers, seconds=5)
+    async def slow(x):
+        await asyncio.sleep(60)
+    assert "ran none of it" in _broken(T.finishes_within, slow, numbers, seconds=0.1)
+
+
+def test_a_last_in_first_out_queue_starves():
+    class Stack(Worker):
+        def submit(self, rank, task):
+            super().submit(-next(self.stamps), task)
+
+        stamps = itertools.count()
+
+    rules = {"wait": lambda w, task, rng: w.submit(0, task), "rival": lambda w, task, rng: w.submit(0, task),
+             "patience": 200, "close": Worker.close, "seeds": range(5)}
+    assert "still waiting" in _broken(T.no_starvation, Stack, **rules)
+
+
+def test_a_fair_queue_with_slow_submission_is_accepted():
+    def slowly(w, task, rng):
+        time.sleep(0.01)
+        w.submit(0, task)
+    T.no_starvation(Worker, wait=slowly, rival=lambda w, task, rng: w.submit(0, task), patience=50,
+                    close=Worker.close, seeds=range(5))
+
+
+def test_a_stuck_close_and_a_wait_that_never_returns_do_not_hang():
+    never = threading.Event()
+    began = time.monotonic()
+    _broken(T.no_starvation, list, wait=lambda q, t, rng: None, rival=lambda q, t, rng: None, patience=5, backlog=2,
+            timeout=0.05, close=lambda q: never.wait(30), seeds=[0])
+    assert "did not return" in _broken(T.no_starvation, list, wait=lambda q, t, rng: never.wait(30),
+                                       rival=lambda q, t, rng: None, patience=5, backlog=2, timeout=0.05, seeds=[0])
+    assert time.monotonic() - began < 5
+
+
+def test_a_close_that_hangs_is_reported():
+    class Unstoppable(Worker):
+        def close(self):
+            threading.Event().wait(30)
+    assert "close did not return in 0.2s" in _broken(
+        T.no_starvation, Unstoppable, wait=lambda w, t, rng: w.submit(0, t), rival=lambda w, t, rng: w.submit(0, t),
+        patience=50, close=Unstoppable.close, timeout=0.2, seeds=[0])
+
+
+def test_no_items_and_no_comparison_are_no_test():
+    assert "only 0 cases ran" in _broken(T.safe_under_threads, list, lambda s, x, inside: 1 / 0, lambda rng: [],
+                                         holds=lambda s, items, results: True)
+    with pytest.raises(ValueError):
+        T.linearizable(list, list, [P.Step("x", lambda rng: (), len, len, compare=False)])
+
+
+def test_what_holds_says_is_in_the_message():
+    assert "two are gone" in _broken(T.safe_under_threads, list, lambda s, x, inside: s.append(x), numbers_list,
+                                     holds=lambda s, items, results: "two are gone")
+
+
+def numbers_list(rng):
+    return [rng.randint(0, 9) for _ in range(4)]

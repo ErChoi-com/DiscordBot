@@ -281,6 +281,7 @@ def test_the_slice_walk_jumps_nobody_across_restarts_and_crashed_cycles(tmp_path
         asked: list[str] = []
         for cycle in range(rng.randint(1, 12)):
             picked = T.plan_cycle(state, "greenhouse", fleet, count, now=float(cycle))
+            assert len(picked) == min(count, size), f"asked {len(picked)} of {size}, the slice is {count}"
             event = rng.random()
             if event < 0.2:                       # died before save_state
                 state = T.load_state(path)

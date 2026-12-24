@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import asyncio
 import builtins
+import copy
 import errno
 import gc
 import io
@@ -171,12 +172,17 @@ def survives_faults(save: Callable[[Path, Any], Any], load: Callable[[Path], Any
     a new temporary folder that holds the old contents: the process is killed
     there, the disk is full from there on, or that one file is held open by
     another program. reports=False is for a save that may fail in silence;
-    say in the test why nobody needs to know.
+    say in the test why nobody needs to know. After the fault, saving once
+    more must not raise: nothing left behind may block it, and `save` must
+    accept the same value twice.
 
     Seen are open(), pathlib and os.replace, rename and remove. Not seen are
     file descriptors (os.open, os.fdopen, most of tempfile), flush, fsync and
     close, shutil and databases, nor what a disk loses in a power cut. Faults
     come one at a time: a crash while another fault is handled is not tried.
+    A fault during the very first save, with no old contents, is not tried
+    either. The same save must write the same contents each time, so replace
+    a new id or the clock in the test, or leave it out of what `load` returns.
     """
     def attempt(old: Any, new: Any, kind: str, at: int | None) -> tuple[Any, Any, _FaultyDisk, bool]:
         with tempfile.TemporaryDirectory() as name:
@@ -194,10 +200,15 @@ def survives_faults(save: Callable[[Path, Any], Any], load: Callable[[Path], Any
                 except Exception:
                     if at is None:
                         raise
+            doing = "load"
             try:
-                return before, load(folder), disk, ended
+                got = load(folder)
+                if at is not None:
+                    doing = "saving again"
+                    save(folder, new)
+                return before, got, disk, ended
             except Exception as exc:
-                raise AssertionError(f"with {kind} at step {at}, load then raised "
+                raise AssertionError(f"with {kind} at step {at}, {doing} then raised "
                                      f"{type(exc).__name__}: {exc}") from exc
 
     def check(case: tuple[Any, Any]) -> None:
@@ -230,14 +241,17 @@ def resources_returned(use: Callable[[Any], Any], held: Callable[[], Any], cases
     cancellation. `settle` allows that many seconds for work still running in
     the background to give its share back. The template cannot tell whether
     use took anything, so check once that `held` changes while it is taken.
+    Any error from use is a way out, so a mistake in the test's own `use`
+    counts as one too.
     """
     def check(x: Any) -> None:
         before = P._own(held())  # held() may hand out the live collection itself
-        how = "returned"
+        how, result = "returned", None
         try:
-            use(x)
+            result = use(x)
         except (Exception, asyncio.CancelledError) as exc:  # a cancellation is not an Exception
             how = f"raised {type(exc).__name__}"
+        P._expect_ran(result)
         deadline = time.monotonic() + settle
         while (after := held()) != before and time.monotonic() < deadline:
             time.sleep(0.001)
@@ -267,7 +281,7 @@ def no_leak(use: Callable[[Any], Any], cases: Gen, *, allow: float = 16.0, warm_
                 case = cases(rng)
                 if case is not P.SKIP:
                     used += 1
-                    use(case)
+                    P._expect_ran(use(case))
             return used - before
 
         def size() -> int:
@@ -347,32 +361,72 @@ def spares_the_rest(run: Callable[[Callable[[Any], Any], list[Any]], Mapping[Any
     return ran
 
 
+def _equal_only_to_itself(value: Any) -> bool:
+    """An object without __eq__, unless it is one of a kind (None, a class, an enum member)."""
+    if type(value).__eq__ is not object.__eq__:
+        return False
+    try:
+        return copy.copy(value) is not value
+    except Exception:  # cannot be copied, such as a lock
+        return True
+
+
+def _most_repeated(calls: list[Any]) -> tuple[Any, int]:
+    """Compared by equality, since arguments need not be hashable and a repr need not tell them apart."""
+    groups: list[list[Any]] = []
+    for call in calls:
+        group = next((g for g in groups if g[0] == call), None)
+        if group is None:
+            groups.append([call])
+        else:
+            group.append(call)
+    most = max(groups, key=len)
+    return most[0], len(most)
+
+
 def calls_at_most(use: Callable[[Any, Callable[[Callable[..., Any]], Callable[..., Any]]], Any], cases: Gen, *,
-                  times: int = 1, **opts: Any) -> int:
+                  times: int = 1, key: Callable[..., Any] | None = None, **opts: Any) -> int:
     """For each case: use(case, counted) makes each distinct call at most `times` times.
 
     `counted(f)` is f with its calls counted, by their arguments; `use` puts
     it in place of the expensive call (a request, a query, a model) and then
     asks for answers as a caller would: again, or all at once. The rule of a
-    cache, and of a retry limit.
+    cache, and of a retry limit. Generate cases that ask for the same thing
+    more than once, or a missing cache goes unseen.
+
+    Calls are the same when their arguments are equal. `key(*args, **kwargs)`
+    says what counts instead, for objects that are equal only to themselves
+    (also inside a list, where they go unnoticed).
     """
     total = 0
 
     def check(x: Any) -> None:
         nonlocal total
-        calls: list[tuple[Any, str]] = []  # list.append is safe from several threads, += on a Counter is not
+        calls: list[Any] = []  # list.append is safe from several threads
+        loners: list[Any] = []  # arguments equal only to themselves, kept alive so that no id is used twice
 
         def counted(f: Callable[..., Any]) -> Callable[..., Any]:
             def call(*args: Any, **kwargs: Any) -> Any:
-                calls.append((f, f"{getattr(f, '__name__', f)}, args {args!r} {sorted(kwargs.items())}"))
+                if key is None:
+                    loners.extend(a for a in (*args, *kwargs.values()) if _equal_only_to_itself(a))
+                    calls.append((f, P._own(args), P._own(kwargs)))
+                else:
+                    calls.append((f, key(*args, **kwargs)))
                 return f(*args, **kwargs)
             return call
 
-        use(x, counted)
+        P._expect_ran(use(x, counted))
         total += len(calls)
-        for (_, what), n in Counter(calls).most_common(1):
+        kinds = Counter(type(one) for one in {id(one): one for one in loners}.values())
+        for kind, n in kinds.items():
+            if n > 1:
+                raise AssertionError(f"called with {n} {kind.__name__} objects, which are equal only to themselves; "
+                                     "pass key= to say which calls are the same")
+        if calls:
+            (f, *what), n = _most_repeated(calls)
             if n > times:
-                raise AssertionError(f"called {n} times, at most {times} allowed: {what:.300}")
+                raise AssertionError(f"called {n} times, at most {times} allowed: "
+                                     f"{getattr(f, '__name__', f)}, args {what!r:.300}")
 
     ran = P.for_all(cases, check, template="calls_at_most", **opts)
     if not total:

@@ -92,10 +92,6 @@ def _read_text(path: Path) -> str:
         return ""
 
 
-def _with_url(items: list[dict[str, Any]], url: str) -> dict[str, Any] | None:
-    return next((i for i in items if url in (i.get("posting_url"), i.get("apply_url"))), None)
-
-
 class QueueStore:
     """queue.json under `root` (.netautomate/queue/<channel id>), with each
     posting's resume at resumes/<id>.pdf. Writes replace the whole file atomically; the lock
@@ -105,7 +101,7 @@ class QueueStore:
     def __init__(self, root: Path) -> None:
         self.root = root
         self.path = root / "queue.json"
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()  # add_posting holds it around add
 
     def key(self) -> str:
         """This queue's key, made on first use."""
@@ -180,7 +176,8 @@ class QueueStore:
         return next((i for i in self.load() if i.get("id") == job_id), None)
 
     def find_url(self, url: str) -> dict[str, Any] | None:
-        return _with_url(self.load(), url)
+        """The posting queued under `url`. Raises when the queue cannot be read: "not queued" would be a guess."""
+        return next((i for i in self._load_to_change() if url in (i.get("posting_url"), i.get("apply_url"))), None)
 
     def add(self, item: dict[str, Any]) -> dict[str, Any]:
         """Append `item` as a new pending posting and return it with its id."""
@@ -197,7 +194,7 @@ class QueueStore:
         with the Discord post it went out as; None when its link is already
         queued or it has none."""
         url = str(job.get("link") or "").strip()
-        if not url or _with_url(self._load_to_change(), url):
+        if not url:
             return None
         company = str(job.get("company_name") or job.get("company") or "")
         location = str(job.get("location") or "")
@@ -205,13 +202,15 @@ class QueueStore:
         # The watcher folds "(Company, Location)" into the title for Discord.
         if company or location:
             title = re.sub(r"\s*\([^)]*\)\s*$", "", title) or title
-        return self.add({
+        entry = {
             "posting_url": url, "apply_url": str(job.get("apply_link") or url), "title": title,
             "company": company, "location": location, "posted": str(job.get("date_posted") or ""),
             "description": str(job.get("description") or ""), "notes": "", "discord_url": discord_url,
             # Which threshold the semantic gate holds it to when it is re-judged.
             "sites": [str(s) for s in job.get("sites") or []],
-        })
+        }
+        with self._lock:  # posts go out together, and the same link must not get in twice
+            return None if self.find_url(url) else self.add(entry)
 
     def drop_misfits(self, misfits: Callable[[list[dict[str, Any]]], list[str]]) -> list[dict[str, Any]]:
         """Remove the postings `misfits` gives a reason for (one reason per
@@ -271,11 +270,17 @@ class Registry:
         #: The applying agent's briefs (.muse/*.md beside .netautomate), served at /muse: the one
         #: copy both sides read, so they hold no personal data and no key.
         self.docs = docs if docs is not None else root.parent.parent / ".muse"
+        self._lock = threading.Lock()
+        self._stores: dict[int, QueueStore] = {}  # quality: allow QD004 (bounded: one per watcher)
 
     def store(self, channel_id: int | str) -> QueueStore:
-        # A fresh handle each time: the bot writes only from its event loop
-        # thread, where a read-modify-write never yields, so no lock is shared.
-        return QueueStore(self.root / str(int(channel_id)))
+        # One handle per watcher: its lock is what keeps writes from the bot's
+        # threads apart, and it guards nothing when each caller has its own.
+        channel = int(channel_id)
+        with self._lock:
+            if channel not in self._stores:
+                self._stores[channel] = QueueStore(self.root / str(channel))
+            return self._stores[channel]
 
     def channels(self) -> list[int]:
         if not self.root.is_dir():

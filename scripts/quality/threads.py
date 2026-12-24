@@ -14,16 +14,20 @@ A template knows only the rule. What the shared thing and its steps are, the
 test fills in with the program's own functions.
 
 A race shows only when threads meet at the wrong moment. So the threads of
-the first two start together, and each pauses at random points, also within a line, which
-makes them meet far more often than in normal use. Still, a pass means no
-error was found, not that there is none, and a failing seed may need several
-runs to fail again: the seed fixes the steps, not the timing.
+the first two start together, and each pauses at random points, also within a
+line, which makes them meet far more often than in normal use. Threads that
+the code under test starts itself get no pauses, so a race between those shows
+rarely. A long calculation in Python gets many pauses; raise `timeout` for it.
+Still, a pass means no error was found, not that there is none, and a failing
+seed may need several runs to fail again: the seed fixes the steps, not the
+timing.
 
 A thread that never finishes is left behind as a daemon, so a deadlock fails
 the test instead of hanging it. Standard library only, like properties.py.
 """
 from __future__ import annotations
 
+import asyncio
 import copy
 import itertools
 import random
@@ -59,6 +63,31 @@ def _pausing(rng: random.Random) -> Callable[..., Any]:
     return trace
 
 
+def _raise(error: BaseException) -> None:
+    """Pass on what a thread raised; a cancellation as a failure, or it would end the test without a word."""
+    if isinstance(error, asyncio.CancelledError):
+        raise AssertionError("a thread raised CancelledError") from error
+    raise error
+
+
+def _finishes(job: Callable[[], Any], seconds: float) -> bool:
+    """Run `job` on a thread of its own; whether it ended in time. Raises what it raised."""
+    errors: list[BaseException] = []
+
+    def body() -> None:
+        try:
+            job()
+        except BaseException as exc:  # handed to the calling thread, which raises it
+            errors.append(exc)
+
+    thread = threading.Thread(target=body, daemon=True)
+    thread.start()
+    thread.join(seconds)
+    if errors:
+        _raise(errors[0])
+    return not thread.is_alive()
+
+
 def _run_together(jobs: Sequence[Callable[[], Any]], seed: int, timeout: float) -> None:
     """Run every job on its own thread, started together; raise the first error,
     or AssertionError when one is not finished after `timeout` seconds."""
@@ -83,7 +112,7 @@ def _run_together(jobs: Sequence[Callable[[], Any]], seed: int, timeout: float) 
     for thread in threads:
         thread.join(max(0.0, deadline - time.monotonic()))
     if errors:
-        raise errors[0]
+        _raise(errors[0])
     stuck = sum(thread.is_alive() for thread in threads)
     if stuck:
         raise AssertionError(f"{stuck} of {len(threads)} threads not finished after {timeout}s: "
@@ -117,9 +146,8 @@ def safe_under_threads(make: Callable[[], Any], act: Callable[[Any, Any, Inside]
     act(system, item, inside) once per item; all finish, none raises, and
     holds(system, items, results) is true at the end.
 
-    `holds` states what may not be lost or doubled; it fails by returning
-    False or by raising AssertionError. Results come in the order of the
-    items. With `at_most`, act wraps the limited part in `with inside:` and
+    `holds` states what may not be lost or doubled; it fails as a `for_all`
+    check does. Results come in the order of the items. With `at_most`, act wraps the limited part in `with inside:` and
     never more than that many threads may be in it.
     """
     if at_most is not None and at_most >= threads:
@@ -127,7 +155,7 @@ def safe_under_threads(make: Callable[[], Any], act: Callable[[Any, Any, Inside]
 
     def generate(rng: random.Random) -> Any:
         items = cases(rng)
-        return P.SKIP if items is P.SKIP else (items, rng.randrange(1 << 30))
+        return P.SKIP if items is P.SKIP or not items else (items, rng.randrange(1 << 30))
 
     def check(case: tuple[list[Any], int]) -> None:
         items, seed = case
@@ -146,8 +174,11 @@ def safe_under_threads(make: Callable[[], Any], act: Callable[[Any, Any, Inside]
                 raise AssertionError("no thread entered `inside`, so the limit was never tested")
             if inside.most > at_most:
                 raise AssertionError(f"{inside.most} threads inside at once, at most {at_most} allowed")
-        if holds(system, items, results) is False:
-            raise AssertionError(f"the result is wrong after {threads} threads: {results!r:.300}")
+        try:
+            P._judge(holds(system, items, results))
+        except AssertionError as exc:
+            raise AssertionError(f"the result is wrong after {threads} threads: {exc}; "
+                                 f"results {results!r:.300}") from exc
 
     opts.setdefault("seeds", range(50))
     return P.for_all(generate, check, template="safe_under_threads", **opts)
@@ -181,7 +212,10 @@ def linearizable(make_real: Callable[[], Any], make_model: Callable[[], Any], st
     end. The number of orders grows very fast with `threads` and `length`, so
     keep both small and run more seeds instead. A model class needs __eq__ and
     a __repr__ that shows its state, or a wrong result takes long to reject.
+    A `structures.Textbook` brings both: `linearizable(make, book.model, book.steps)`.
     """
+    P._expect_comparison(steps, agree)
+
     def generate(rng: random.Random) -> tuple[list[list[tuple[P.Step, tuple[Any, ...]]]], int]:
         def plan() -> list[tuple[P.Step, tuple[Any, ...]]]:
             chosen = [rng.choice(list(steps)) for _ in range(length)]
@@ -244,9 +278,10 @@ def _same_answer(call: _Call, want: Any) -> bool:
 
 def _holds(agrees: Callable[[Any], Any], model: Any) -> bool:
     try:
-        return agrees(model) is not False
+        P._judge(agrees(model))
     except AssertionError:
         return False
+    return True
 
 
 def no_starvation(make: Callable[[], Any], *, wait: Callable[[Any, Callable[[], None], random.Random], Any],
@@ -256,7 +291,9 @@ def no_starvation(make: Callable[[], Any], *, wait: Callable[[Any, Callable[[], 
     """A waiting task runs before `patience` rivals have, while new rivals keep coming.
 
     `wait(system, task, rng)` submits the one task that must not be
-    forgotten, and `rival(system, task, rng)` one that competes with it.
+    forgotten, and `rival(system, task, rng)` one that competes with it; both
+    return without waiting for the task to run. The task comes once rivals
+    are running, and turns count from when it is in.
     `backlog` rivals are always in the system: each one that runs submits the
     next. Keep it well above the number of workers, or the queue runs empty
     and the waiting task gets a turn that nobody gave it. A fair queue serves
@@ -269,21 +306,25 @@ def no_starvation(make: Callable[[], Any], *, wait: Callable[[Any, Callable[[], 
     @contextmanager
     def system() -> Iterator[Any]:
         made = make()
+        closed = True
         try:
             yield made
         finally:
             if close is not None:
-                close(made)
+                closed = _finishes(lambda: close(made), timeout)  # a stuck worker must not hang the test
+        if not closed:
+            raise AssertionError(f"close did not return in {timeout}s")
 
     def check(seed: int) -> None:
         rng = random.Random(seed)
-        lock, over = threading.Lock(), threading.Event()
+        lock, busy, over = threading.Lock(), threading.Event(), threading.Event()
         served = 0  # rivals that ran since the task began to wait
         asked = had_its_turn = False
 
         with system() as real:
             def rival_task() -> None:
                 nonlocal served
+                busy.set()
                 with lock:
                     served += asked
                     if served >= patience:
@@ -299,8 +340,10 @@ def no_starvation(make: Callable[[], Any], *, wait: Callable[[Any, Callable[[], 
 
             for _ in range(backlog):
                 rival(real, rival_task, rng)
+            busy.wait(timeout)
+            if not _finishes(lambda: wait(real, waiting_task, rng), timeout):
+                raise AssertionError(f"wait did not return in {timeout}s; it must submit the task, not wait for it")
             asked = True
-            wait(real, waiting_task, rng)
             ended = over.wait(timeout)
             over.set()
         if not had_its_turn:
@@ -319,23 +362,15 @@ def finishes_within(f: Callable[[Any], Any], cases: Gen, *, seconds: float,
     the quick ones. Leave room above the promise for a busy machine.
     """
     def check(x: Any) -> None:
-        errors: list[BaseException] = []
-
-        def body() -> None:
+        def call() -> None:
             try:
-                f(x)
+                result = f(x)
             except allowed:
-                pass
-            except BaseException as exc:  # handed to the calling thread, which raises it
-                errors.append(exc)
+                return
+            P._expect_ran(result)
 
-        thread = threading.Thread(target=body, daemon=True)
-        thread.start()
-        thread.join(seconds)
-        if thread.is_alive():
+        if not _finishes(call, seconds):
             raise AssertionError(f"not finished after {seconds}s")
-        if errors:
-            raise errors[0]
 
     opts.setdefault("seeds", range(20))
     return P.for_all(cases, check, template="finishes_within", **opts)
