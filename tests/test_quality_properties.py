@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sys
+import threading
 from pathlib import Path
 
 import pytest
@@ -36,6 +37,61 @@ def _broken(fn, *args, **kwargs) -> str:
 def test_idempotent():
     assert P.idempotent(abs, ints) == len(P.DEFAULT_SEEDS)
     assert "idempotent broken at seed" in _broken(P.idempotent, lambda x: x + 1, ints)
+
+
+def _sorts_its_input(xs):
+    xs.sort()
+    return xs
+
+
+def _drops_one(xs):
+    xs.pop()
+    return xs
+
+
+def two_or_more(rng):
+    return [rng.randint(-50, 50) for _ in range(rng.randint(2, 30))]
+
+
+@pytest.mark.parametrize("run", [
+    lambda: P.idempotent(lambda xs: xs.append(1) or xs, two_or_more),
+    lambda: P.round_trip(_sorts_its_input, lambda xs: xs, two_or_more),
+    lambda: P.nothing_lost(_drops_one, two_or_more),
+    lambda: P.matches_reference(_sorts_its_input, lambda xs: xs, two_or_more),
+    lambda: P.postcondition(_drops_one, two_or_more, lambda xs, out: len(out) == len(xs)),
+    lambda: P.stateful(list, list, [P.Step("add", lambda rng: (two_or_more(rng),),
+                                           lambda real, xs: real.append(_sorts_its_input(xs)),
+                                           lambda model, xs: model.append(xs))], agree=lambda a, b: a == b),
+    lambda: P.equivalence_relation(lambda a, b: _sorts_its_input(a) == b,
+                                   lambda rng: tuple(two_or_more(rng) for _ in range(3)), transitive=False),
+])
+def test_a_function_that_changes_its_input_is_not_compared_with_its_own_change(run):
+    _broken(run)
+
+
+def test_correct_code_on_things_that_cannot_be_copied_still_passes():
+    class Thing:
+        """Compared by identity, so a copy of it is another thing."""
+
+    P.nothing_lost(lambda xs: xs[::-1], lambda rng: [Thing() for _ in range(3)])
+    P.matches_reference(lambda x: x, lambda x: x, lambda rng: Thing())
+    locked = lambda rng: [threading.Lock(), rng.randint(0, 9)]  # noqa: E731
+    P.nothing_lost(lambda xs: xs[::-1], locked)
+    _broken(P.nothing_lost, lambda xs: xs.pop() is None or xs, locked)
+
+
+def test_equivalence_relation():
+    def triples(rng):
+        return tuple(rng.randint(0, 30) for _ in range(3))
+    P.equivalence_relation(lambda a, b: a % 3 == b % 3, triples)
+    assert "not the same as itself" in _broken(P.equivalence_relation, lambda a, b: a != b, triples)
+    assert "the other way round" in _broken(P.equivalence_relation, lambda a, b: a <= b, triples)
+
+    def close(a, b):
+        return abs(a - b) <= 3
+    assert "the first and last differ" in _broken(P.equivalence_relation, close, triples)
+    P.equivalence_relation(close, triples, transitive=False)
+    assert "never tested" in _broken(P.equivalence_relation, close, lambda rng: (5, 6, 5))
 
 
 def test_round_trip():

@@ -209,8 +209,31 @@ template, the seed and the case, so `seeds=[that seed]` replays it.
 | `undoes(do, undo, gen)` | the undo puts the state back exactly |
 | `matches_reference(f, ref, gen)` | the fast version agrees with an obviously right slow one |
 | `never_crashes(f, gen, allowed=)` | hostile input raises nothing but the allowed errors |
+| `equivalence_relation(same, triples)` | "the same as" holds both ways and in a chain, so groups do not depend on order |
 | `stateful(make_real, make_model, steps)` | random sequences of operations: the real object agrees with a simple model after every step; a failure lists the steps |
 | `for_all(gen, check)` | anything else; `check_in_order` and `check_nothing_lost` are the walk and multiset checks |
+
+The function under test gets a copy of each case, so one that changes its
+input in place is compared with the original, not with its own change. Things
+that cannot be copied, or are compared by identity, are passed as they are.
+
+Three more files hold templates for a kind of code each:
+
+| Template | The rule |
+|---|---|
+| `structures.py`: `behaves_like_set`, `_map`, `_queue`, `_counter` | the program's own structure does what the textbook one does |
+| `failures.py`: `crash_safe(save, load, cases)` | a save killed at any step leaves the old or the new contents, never half |
+| `failures.py`: `resources_returned(use, held, cases)` | every slot, lock or handle taken comes back, also after an error |
+| `failures.py`: `spares_the_rest(run, items)` | one bad item costs only itself |
+| `failures.py`: `calls_at_most(use, cases, times=)` | the expensive call is made at most so often for the same arguments |
+| `threads.py`: `safe_under_threads(make, act, items, holds=, at_most=)` | many threads at once: all finish, nothing is lost, the limit is kept |
+| `threads.py`: `linearizable(make_real, make_model, steps)` | every answer the threads got fits some one-at-a-time order of the same steps |
+| `threads.py`: `no_starvation(make, wait=, rival=, patience=)` | a waiting task gets its turn while others keep coming |
+| `threads.py`: `finishes_within(f, cases, seconds=)` | the call returns or gives up in time |
+
+`tests/test_failures_and_threads.py` shows each on the bot's own code. The
+thread templates depend on timing: a pass means no race was found, and a
+failing seed may need several runs to fail again.
 
 A generator may return `SKIP` for a case that does not apply; `min_cases`
 fails a test whose generator skips nearly everything, so a property cannot

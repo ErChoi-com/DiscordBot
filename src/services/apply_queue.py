@@ -47,6 +47,8 @@ from typing import Any, Literal, TypedDict, TypeGuard, get_args
 
 from aiohttp import web
 
+from state.store import write_text_atomic
+
 #: A posting's status on the bot's side: set only by hand (scripts/apply_queue.py), and
 #: drop_misfits keeps anything not pending. The endpoint neither shows nor takes it: the
 #: applying agent keeps its own statuses. A Literal, so a status nobody defined ("blocked")
@@ -122,7 +124,7 @@ class QueueStore:
         if profile:
             settings["profile"] = profile
         self.root.mkdir(parents=True, exist_ok=True)
-        (self.root / "endpoint.json").write_text(json.dumps(settings), encoding="utf-8")
+        write_text_atomic(self.root / "endpoint.json", json.dumps(settings))
 
     def regenerate_key(self) -> str:
         """A new key; every address made with the old one stops working at once."""

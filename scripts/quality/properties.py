@@ -27,8 +27,14 @@ author thought of.
                                                    obvious or old version
     never_crashes       f(x) raises nothing        hostile input is handled, not fatal
                         outside `allowed`
+    equivalence_relation  a ~ a; a ~ b => b ~ a;   "the same as" can be trusted to
+                        a ~ b ~ c => a ~ c         group things, whatever comes first
     stateful            random steps on the real   after every step, the real thing
                         thing and a simple model   agrees with the model
+
+structures.py has the templates for data structures, failures.py those for
+what happens when something goes wrong, and threads.py those for several
+threads at once and for time.
 
 `for_all` is the general form the others are built on: any rule about one
 case. Reach for it only when no template states the rule; a rule that keeps
@@ -41,6 +47,9 @@ Cases come from `random.Random(seed)` for each seed in `seeds`, so every run
 checks the same cases, and a failure names the template, the seed and the
 case. A generator may return `SKIP` for a case the rule does not cover;
 `min_cases` then guards against a generator that stopped producing any.
+
+The function under test gets a copy of each case. Without that, one that
+changes its input in place is compared with its own change and always agrees.
 
 PROPERTY_SEED_OFFSET (an integer, default 0) shifts every seed by that much,
 so a scheduled run can search cases no local run has tried while a local run
@@ -139,12 +148,29 @@ def _expect(ok: bool, detail: Callable[[], str]) -> None:
         raise AssertionError(detail())
 
 
+def _own(x: Any) -> Any:
+    """A copy of `x` for the function under test to change as it likes.
+
+    Where a full copy fails (a lock inside) or is not equal to `x` (objects
+    compared by identity), only the outer container is copied. Failing that
+    too, it is `x` itself, and a change made in place goes unseen.
+    """
+    for copier in (copy.deepcopy, copy.copy):
+        try:
+            own = copier(x)
+            if own == x:
+                return own
+        except Exception:
+            continue
+    return x
+
+
 def idempotent(f: Callable[[Any], Any], cases: Gen, *, eq: Callable[[Any, Any], bool] = operator.eq,
                **opts: Any) -> int:
     """f(f(x)) == f(x)."""
     def check(x: Any) -> None:
-        once = f(x)
-        twice = f(once)
+        once = f(_own(x))
+        twice = f(_own(once))
         _expect(eq(twice, once), lambda: f"f(f(x)) = {_short(twice)} but f(x) = {_short(once)}")
     return for_all(cases, check, template="idempotent", **opts)
 
@@ -176,7 +202,7 @@ def round_trip(encode: Callable[[Any], Any], decode: Callable[[Any], Any], cases
                eq: Callable[[Any, Any], bool] = operator.eq, **opts: Any) -> int:
     """decode(encode(x)) == x."""
     def check(x: Any) -> None:
-        back = decode(encode(x))
+        back = decode(encode(_own(x)))
         _expect(eq(back, x), lambda: f"came back as {_short(back)}")
     return for_all(cases, check, template="round_trip", **opts)
 
@@ -185,7 +211,7 @@ def bounded(f: Callable[[Any], Any], cases: Gen, *, lo: Callable[[Any], Any] | N
             hi: Callable[[Any], Any] | None = None, **opts: Any) -> int:
     """lo(x) <= f(x) <= hi(x); either bound may be left out."""
     def check(x: Any) -> None:
-        got = f(x)
+        got = f(_own(x))
         if lo is not None:
             low = lo(x)
             _expect(low <= got, lambda: f"{_short(got)} is below the lower bound {_short(low)}")
@@ -199,7 +225,7 @@ def monotonic(f: Callable[[Any], Any], pairs: Gen, **opts: Any) -> int:
     """For each generated (a, b) with a <= b: f(a) <= f(b)."""
     def check(pair: tuple[Any, Any]) -> None:
         a, b = pair
-        fa, fb = f(a), f(b)
+        fa, fb = f(_own(a)), f(_own(b))
         _expect(fa <= fb, lambda: f"f(a) = {_short(fa)} > f(b) = {_short(fb)} for a <= b")
     return for_all(pairs, check, template="monotonic", **opts)
 
@@ -209,7 +235,7 @@ def order_independent(f: Callable[[list[Any]], Any], cases: Gen, **opts: Any) ->
     def check(x: list[Any]) -> None:
         shuffled = list(x)
         random.Random(len(x)).shuffle(shuffled)
-        a, b = f(list(x)), f(shuffled)
+        a, b = f(_own(list(x))), f(_own(shuffled))
         _expect(a == b, lambda: f"{_short(a)} != {_short(b)} after a shuffle")
     return for_all(cases, check, template="order_independent", **opts)
 
@@ -217,7 +243,7 @@ def order_independent(f: Callable[[list[Any]], Any], cases: Gen, **opts: Any) ->
 def deterministic(f: Callable[[Any], Any], cases: Gen, **opts: Any) -> int:
     """f(x) == f(x) across two calls."""
     def check(x: Any) -> None:
-        a, b = f(x), f(x)
+        a, b = f(_own(x)), f(_own(x))
         _expect(a == b, lambda: f"{_short(a)} then {_short(b)}")
     return for_all(cases, check, template="deterministic", **opts)
 
@@ -228,7 +254,7 @@ def postcondition(f: Callable[[Any], Any], cases: Gen, holds: Callable[[Any, Any
     match on one path is a match on the other). `holds` fails by returning
     False or by raising AssertionError with its own message."""
     def check(x: Any) -> None:
-        out = f(x)
+        out = f(_own(x))
         try:
             verdict = holds(x, out)
         except AssertionError as exc:
@@ -241,7 +267,7 @@ def nothing_lost(f: Callable[[Any], Sequence[Hashable]], cases: Gen, *,
                  expected: Callable[[Any], Iterable[Hashable]] = lambda x: x, **opts: Any) -> int:
     """f(x) holds exactly the items of expected(x) (default x), each as often."""
     def check(x: Any) -> None:
-        check_nothing_lost(f(x), expected(x))
+        check_nothing_lost(f(_own(x)), expected(x))
     return for_all(cases, check, template="nothing_lost", **opts)
 
 
@@ -298,7 +324,7 @@ def metamorphic(f: Callable[[Any], Any], cases: Gen, *, change: Callable[[Any], 
     never adds results, widening a radius never loses them.
     """
     def check(x: Any) -> None:
-        before, after = f(x), f(change(x))
+        before, after = f(_own(x)), f(change(_own(x)))
         _expect(expect(before, after), lambda: f"before the change {_short(before)}, after {_short(after)}")
     return for_all(cases, check, template="metamorphic", **opts)
 
@@ -325,7 +351,7 @@ def matches_reference(f: Callable[[Any], Any], reference: Callable[[Any], Any], 
                       eq: Callable[[Any, Any], bool] = operator.eq, **opts: Any) -> int:
     """f(x) == reference(x): a rewrite against the old version, a fast path against the obvious one."""
     def check(x: Any) -> None:
-        got, want = f(x), reference(x)
+        got, want = f(_own(x)), reference(_own(x))
         _expect(eq(got, want), lambda: f"got {_short(got)}, the reference gives {_short(want)}")
     return for_all(cases, check, template="matches_reference", **opts)
 
@@ -347,6 +373,38 @@ def never_crashes(f: Callable[[Any], Any], cases: Gen, *,
         except Exception as exc:
             raise AssertionError(f"raised {type(exc).__name__}: {exc}") from exc
     return for_all(cases, check, template="never_crashes", **opts)
+
+
+def equivalence_relation(same: Callable[[Any, Any], bool], triples: Gen, *, transitive: bool = True,
+                         **opts: Any) -> int:
+    """For each generated (a, b, c): a is the same as itself, a ~ b says what
+    b ~ a does, and a ~ b with b ~ c gives a ~ c.
+
+    A relation that breaks the last rule groups things differently depending
+    on which it meets first. transitive=False drops that rule, for a
+    likeness that is not meant to chain; say in the test why that is safe.
+    With it on, some generated triple must chain, or the rule went untested.
+    """
+    chains = 0
+
+    def alike(x: Any, y: Any) -> bool:
+        return bool(same(_own(x), _own(y)))
+
+    def check(triple: tuple[Any, Any, Any]) -> None:
+        nonlocal chains
+        a, b, c = triple
+        _expect(alike(a, a), lambda: f"{_short(a)} is not the same as itself")
+        ab = alike(a, b)
+        _expect(ab == alike(b, a), lambda: f"{_short(a)} ~ {_short(b)} is {ab}, but the other way round {not ab}")
+        if transitive and ab and alike(b, c) and a != b and b != c and a != c:
+            chains += 1
+            _expect(alike(a, c), lambda: f"{_short(a)} ~ {_short(b)} ~ {_short(c)}, but the first and last differ")
+
+    ran = for_all(triples, check, template="equivalence_relation", **opts)
+    if transitive and not chains:
+        raise PropertyFailure("equivalence_relation: no generated triple had a ~ b ~ c with different items, "
+                              "so the chain rule was never tested")
+    return ran
 
 
 @dataclass(frozen=True)
@@ -378,6 +436,11 @@ class Raised:
         return f"raised {self.kind.__name__}"
 
 
+def _own_args(args: tuple[Any, ...]) -> tuple[Any, ...]:
+    """Step arguments, copied: the real thing and the model must not see each other's changes to them."""
+    return tuple(_own(arg) for arg in args)
+
+
 def _outcome(call: Callable[..., Any], *args: Any) -> Any:
     try:
         return call(*args)
@@ -405,7 +468,8 @@ def stateful(make_real: Callable[[], Any], make_model: Callable[[], Any], steps:
             step = rng.choice(list(steps))
             args = step.args(rng)
             done.append(f"{step.name}{_short(args, 80)}")
-            got, want = _outcome(step.real, real, *args), _outcome(step.model, model, *args)
+            got = _outcome(step.real, real, *_own_args(args))
+            want = _outcome(step.model, model, *_own_args(args))
             if not step.compare and (isinstance(got, Raised) or isinstance(want, Raised)) and got != want:
                 raise AssertionError(f"{step.name}: real {_short(got)}, model {_short(want)}; "
                                      f"steps: {' -> '.join(done)}")
