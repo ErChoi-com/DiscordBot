@@ -83,6 +83,19 @@ def now() -> str:
     return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def _read_text(path: Path) -> str:
+    """The file's text, "" when there is none. A file that is there but cannot be read raises:
+    taken for an empty one, the next save would replace it."""
+    try:
+        return path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return ""
+
+
+def _with_url(items: list[dict[str, Any]], url: str) -> dict[str, Any] | None:
+    return next((i for i in items if url in (i.get("posting_url"), i.get("apply_url"))), None)
+
+
 class QueueStore:
     """queue.json under `root` (.netautomate/queue/<channel id>), with each
     posting's resume at resumes/<id>.pdf. Writes replace the whole file atomically; the lock
@@ -96,7 +109,7 @@ class QueueStore:
 
     def key(self) -> str:
         """This queue's key, made on first use."""
-        return self.current_key() or self.regenerate_key()
+        return _read_text(self.root / "key").strip() or self.regenerate_key()
 
     def current_key(self) -> str:
         """The key, or "" when none has been made (never creates one)."""
@@ -105,12 +118,18 @@ class QueueStore:
         except OSError:
             return ""
 
-    def _settings(self) -> dict[str, Any]:
+    def _settings_to_change(self) -> dict[str, Any]:
         try:
-            settings = json.loads((self.root / "endpoint.json").read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+            settings = json.loads(_read_text(self.root / "endpoint.json"))
+        except ValueError:
             return {}
         return settings if isinstance(settings, dict) else {}
+
+    def _settings(self) -> dict[str, Any]:
+        try:
+            return self._settings_to_change()
+        except OSError:
+            return {}
 
     def enabled(self) -> bool:
         return bool(self._settings().get("enabled"))
@@ -120,7 +139,7 @@ class QueueStore:
         return str(self._settings().get("profile") or "")
 
     def set_enabled(self, enabled: bool, profile: str = "") -> None:
-        settings = {**self._settings(), "enabled": enabled}
+        settings = {**self._settings_to_change(), "enabled": enabled}
         if profile:
             settings["profile"] = profile
         self.root.mkdir(parents=True, exist_ok=True)
@@ -140,8 +159,14 @@ class QueueStore:
 
     def load(self) -> list[dict[str, Any]]:
         try:
-            items = json.loads(self.path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+            return self._load_to_change()
+        except OSError:
+            return []
+
+    def _load_to_change(self) -> list[dict[str, Any]]:
+        try:
+            items = json.loads(_read_text(self.path))
+        except ValueError:
             return []
         return [i for i in items if isinstance(i, dict)] if isinstance(items, list) else []
 
@@ -155,12 +180,12 @@ class QueueStore:
         return next((i for i in self.load() if i.get("id") == job_id), None)
 
     def find_url(self, url: str) -> dict[str, Any] | None:
-        return next((i for i in self.load() if url in (i.get("posting_url"), i.get("apply_url"))), None)
+        return _with_url(self.load(), url)
 
     def add(self, item: dict[str, Any]) -> dict[str, Any]:
         """Append `item` as a new pending posting and return it with its id."""
         with self._lock:
-            items = self.load()
+            items = self._load_to_change()
             entry = {"id": secrets.token_hex(4), "status": "pending", "note": "", "added": now(), **item}
             entry["updated"] = entry["added"]
             items.append(entry)
@@ -172,7 +197,7 @@ class QueueStore:
         with the Discord post it went out as; None when its link is already
         queued or it has none."""
         url = str(job.get("link") or "").strip()
-        if not url or self.find_url(url):
+        if not url or _with_url(self._load_to_change(), url):
             return None
         company = str(job.get("company_name") or job.get("company") or "")
         location = str(job.get("location") or "")
@@ -202,7 +227,7 @@ class QueueStore:
         if not gone:
             return []
         with self._lock:
-            items = self.load()
+            items = self._load_to_change()
             dropped = [i for i in items if (i.get("id"), i.get("updated")) in gone]
             if not dropped:
                 return []
@@ -213,7 +238,7 @@ class QueueStore:
 
     def remove(self, job_id: str) -> bool:
         with self._lock:
-            items = self.load()
+            items = self._load_to_change()
             kept = [i for i in items if i.get("id") != job_id]
             if len(kept) == len(items):
                 return False
@@ -228,7 +253,7 @@ class QueueStore:
 
     def update(self, job_id: str, **fields: Any) -> dict[str, Any] | None:
         with self._lock:
-            items = self.load()
+            items = self._load_to_change()
             for item in items:
                 if item.get("id") == job_id:
                     item.update(fields, updated=now())

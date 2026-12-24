@@ -58,12 +58,11 @@ def test_dead_slugs_are_a_set_per_platform_that_survives_a_flush(tmp_path):
             book.mark_alive(other, "globex")
             return book
 
-        S.behaves_like_set(make, lambda rng: rng.choice(_SLUGS),
-                           add=lambda b, s, p=platform: b.mark_dead(p, s),
-                           remove=lambda b, s, p=platform: b.mark_alive(p, s),
-                           contains=lambda b, s, p=platform: b.is_dead(p, s),
-                           members=lambda b, p=platform: b.load(p),
-                           reopen=reopen, seeds=range(80))
+        S.behaves_like(make, S.a_set(
+            lambda rng: rng.choice(_SLUGS), add=lambda b, s, p=platform: b.mark_dead(p, s),
+            remove=lambda b, s, p=platform: b.mark_alive(p, s),
+            contains=lambda b, s, p=platform: b.is_dead(p, s), members=lambda b, p=platform: b.load(p)),
+            reopen=reopen, seeds=range(80))
 
 
 def test_the_apply_queue_is_a_set_of_posting_urls(tmp_path):
@@ -77,12 +76,11 @@ def test_the_apply_queue_is_a_set_of_posting_urls(tmp_path):
         if item:
             q.remove(item["id"])
 
-    S.behaves_like_set(lambda: QueueStore(folder()), lambda rng: rng.choice(urls),
-                       add=lambda q, url: q.add_posting({"link": url, "title": "Intern"}),
-                       remove=remove,
-                       contains=lambda q, url: q.find_url(url) is not None,
-                       members=lambda q: [i["posting_url"] for i in q.load()],
-                       reopen=lambda q: QueueStore(q.root), seeds=range(60))
+    S.behaves_like(lambda: QueueStore(folder()), S.a_set(
+        lambda rng: rng.choice(urls), add=lambda q, url: q.add_posting({"link": url, "title": "Intern"}),
+        remove=remove, contains=lambda q, url: q.find_url(url) is not None,
+        members=lambda q: [i["posting_url"] for i in q.load()]),
+        reopen=lambda q: QueueStore(q.root), seeds=range(60))
 
 
 # ------------------------------------------------------------------ maps
@@ -99,12 +97,11 @@ def test_channel_modes_are_a_map_that_survives_a_save(tmp_path):
         again.load(persist_migration=False)
         return again
 
-    S.behaves_like_map(make, lambda rng: rng.randint(1, 6), lambda rng: rng.choice(["jobs", "reddit", "off"]),
-                       put=lambda s, k, v: s.channel_modes.__setitem__(k, v),
-                       get=lambda s, k: s.channel_modes.get(k),
-                       delete=lambda s, k: s.channel_modes.pop(k, None),
-                       items=lambda s: s.channel_modes.items(),
-                       reopen=reopen, seeds=range(80))
+    S.behaves_like(make, S.a_map(
+        lambda rng: rng.randint(1, 6), lambda rng: rng.choice(["jobs", "reddit", "off"]),
+        put=lambda s, k, v: s.channel_modes.__setitem__(k, v), get=lambda s, k: s.channel_modes.get(k),
+        delete=lambda s, k: s.channel_modes.pop(k, None), items=lambda s: s.channel_modes.items()),
+        reopen=reopen, seeds=range(80))
 
 
 # Names the cleaner keeps as they are, so the map's values are what was put.
@@ -131,10 +128,11 @@ def test_company_names_are_a_map_from_tenant_to_name(tmp_path, clean_names):
         names.flush()
         return CompanyNames(names._path, resolvers={})
 
-    S.behaves_like_map(make, lambda rng: rng.choice(_SLUGS[:5]), lambda rng: rng.choice(clean_names),
-                       put=lambda n, slug, name: n.record("lever", slug, name),
-                       get=lambda n, slug: n.lookup("lever", slug) or None,
-                       reopen=reopen, seeds=range(60))
+    S.behaves_like(make, S.a_map(
+        lambda rng: rng.choice(_SLUGS[:5]), lambda rng: rng.choice(clean_names),
+        put=lambda n, slug, name: n.record("lever", slug, name),
+        get=lambda n, slug: n.lookup("lever", slug) or None),
+        reopen=reopen, seeds=range(60))
 
 
 # ------------------------------------------------------------------ queues
@@ -193,8 +191,10 @@ def test_the_scheduler_is_a_priority_queue_by_tier_then_cost(held_pools):
     def item(rng):
         return (rng.choice([INTERACTIVE, PROMOTED, BACKGROUND]), rng.choice([0.5, 1.0, 3.0]), rng.randint(0, 999))
 
-    S.behaves_like_queue(held_pools, item, push=_HeldPool.push, pop=_HeldPool.pop, size=_HeldPool.size,
-                         order="priority", key=lambda it: (it[0], it[1]), seeds=range(40))
+    S.behaves_like(held_pools, S.a_queue(
+        item, push=_HeldPool.push, pop=_HeldPool.pop, size=_HeldPool.size, order="priority",
+        key=lambda it: (it[0], it[1])),
+        seeds=range(40))
 
 
 # ------------------------------------------------------------------ counters
@@ -222,5 +222,6 @@ def test_browser_telemetry_counts_each_event_on_its_own_counter():
     def get(tracker: WatcherHealthTracker, key: str) -> int:
         return getattr(tracker.get_browser_health(), _BROWSER_EVENTS[key][1])
 
-    S.behaves_like_counter(WatcherHealthTracker, lambda rng: rng.choice(sorted(_BROWSER_EVENTS)),
-                           add=add, get=get, seeds=range(60))
+    S.behaves_like(WatcherHealthTracker, S.a_counter(
+        lambda rng: rng.choice(sorted(_BROWSER_EVENTS)), add=add, get=get),
+        seeds=range(60))

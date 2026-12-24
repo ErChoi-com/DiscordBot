@@ -317,6 +317,7 @@ class RuntimeStore:
             merged["subreddits"] = [raw[2:] if raw.lower().startswith("r/") else raw]
         else:
             merged.pop("subreddit", None)
+        merged["subreddits"] = list(merged["subreddits"] or ())
         return merged
 
     def update_reddit_setting(self, channel_id: int, key: str, value: Any) -> None:

@@ -221,9 +221,10 @@ Three more files hold templates for a kind of code each:
 
 | Template | The rule |
 |---|---|
-| `structures.py`: `behaves_like_set`, `_map`, `_queue`, `_counter` | the program's own structure does what the textbook one does |
-| `failures.py`: `crash_safe(save, load, cases)` | a save killed at any step leaves the old or the new contents, never half |
+| `structures.py`: `behaves_like(make, a_set(...))`, or `a_map`, `a_queue`, `a_counter` | the program's own structure does what the textbook one does |
+| `failures.py`: `survives_faults(save, load, cases, reports=)` | killed, disk full or file held open at any step of a save: the old or the new contents remain, and no error is hidden |
 | `failures.py`: `resources_returned(use, held, cases)` | every slot, lock or handle taken comes back, also after an error |
+| `failures.py`: `no_leak(use, cases, allow=)` | used again and again, it does not keep more and more memory |
 | `failures.py`: `spares_the_rest(run, items)` | one bad item costs only itself |
 | `failures.py`: `calls_at_most(use, cases, times=)` | the expensive call is made at most so often for the same arguments |
 | `threads.py`: `safe_under_threads(make, act, items, holds=, at_most=)` | many threads at once: all finish, nothing is lost, the limit is kept |
@@ -231,7 +232,9 @@ Three more files hold templates for a kind of code each:
 | `threads.py`: `no_starvation(make, wait=, rival=, patience=)` | a waiting task gets its turn while others keep coming |
 | `threads.py`: `finishes_within(f, cases, seconds=)` | the call returns or gives up in time |
 
-`tests/test_failures_and_threads.py` shows each on the bot's own code. The
+`tests/test_failures_and_threads.py` shows each on the bot's own code. Two
+programs that share a file need no template of their own: use a thread
+template, and let each thread open the file with an instance of its own. The
 thread templates depend on timing: a pass means no race was found, and a
 failing seed may need several runs to fail again.
 

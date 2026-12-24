@@ -89,9 +89,9 @@ class ApplyKit:
             if report.ok:
                 target = store.resume_path(job_id)
                 target.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(folder / "tailored.pdf", target)
                 name = standalone_build.resume_file_name(store.profile())
                 await asyncio.to_thread(store.update, job_id, resume_name=name, tailored_by="agent")
+                shutil.copyfile(folder / "tailored.pdf", target)
                 reply["resume"] = f"{base}/resume/{job_id}.pdf"
         return reply
 

@@ -29,7 +29,7 @@ def _broken(fn, *args, **kwargs) -> str:
     return str(caught.value)
 
 
-# ------------------------------------------------------------- crash_safe
+# -------------------------------------------------------- survives_faults
 
 def old_and_new(rng):
     old = {"n": rng.randint(0, 99)}
@@ -49,8 +49,8 @@ def save_by_rename(folder, value):
     os.replace(src=tmp, dst=folder / "s.json")
 
 
-def test_a_save_that_writes_aside_and_renames_is_crash_safe():
-    F.crash_safe(save_by_rename, load, old_and_new)
+def test_a_save_that_writes_aside_and_renames_survives_every_fault():
+    F.survives_faults(save_by_rename, load, old_and_new)
 
 
 def _write_text(folder, value):
@@ -78,8 +78,8 @@ def _swallows_every_error(folder, value):
 
 @pytest.mark.parametrize("save", [_write_text, _open_and_dump, _remove_then_rename, _swallows_every_error])
 def test_a_save_that_can_lose_the_old_contents_is_caught(save):
-    msg = _broken(F.crash_safe, save, load, old_and_new)
-    assert "crash_safe broken at seed" in msg and "killed at step" in msg
+    msg = _broken(F.survives_faults, save, load, old_and_new)
+    assert "survives_faults broken at seed" in msg and "killed at step" in msg
 
 
 def test_a_dead_process_does_not_clean_up():
@@ -89,24 +89,67 @@ def test_a_dead_process_does_not_clean_up():
         except BaseException:
             _write_text(folder, value)  # a killed process never gets here
             raise
-    assert "killed at step" in _broken(F.crash_safe, save, load, old_and_new)
+    assert "killed at step" in _broken(F.survives_faults, save, load, old_and_new)
 
 
 def test_a_load_that_raises_on_half_a_file_is_caught():
-    msg = _broken(F.crash_safe, _write_text, lambda folder: json.loads((folder / "s.json").read_text("utf-8")),
+    msg = _broken(F.survives_faults, _write_text, lambda folder: json.loads((folder / "s.json").read_text("utf-8")),
                   old_and_new)
     assert "load then raised JSONDecodeError" in msg
 
 
-def test_crash_safe_refuses_to_pass_on_nothing():
+def test_survives_faults_refuses_to_pass_on_nothing():
     kept = {}
-    assert "wrote no file" in _broken(F.crash_safe, kept.__setitem__, kept.get, old_and_new)
-    assert "load the same" in _broken(F.crash_safe, save_by_rename, load, lambda rng: ({}, {}))
+    assert "wrote no file" in _broken(F.survives_faults, kept.__setitem__, kept.get, old_and_new)
+    assert "load the same" in _broken(F.survives_faults, save_by_rename, load, lambda rng: ({}, {}))
 
 
-def test_crash_safe_puts_the_real_file_functions_back():
+def test_a_save_that_tries_again_survives():
+    def save(folder, value):
+        for tries_left in (1, 0):
+            try:
+                return save_by_rename(folder, value)
+            except PermissionError:
+                if not tries_left:
+                    raise
+    F.survives_faults(save, load, old_and_new)
+
+
+@pytest.mark.parametrize("hidden, fault", [(OSError, "disk full"), (PermissionError, "held open")])
+def test_a_hidden_error_is_caught_unless_the_save_may_be_silent(hidden, fault):
+    def save(folder, value):
+        try:
+            save_by_rename(folder, value)
+        except hidden:
+            pass
+    msg = _broken(F.survives_faults, save, load, old_and_new)
+    assert fault in msg and "hid the error" in msg
+    F.survives_faults(save, load, old_and_new, reports=False)
+
+
+def test_a_cleanup_that_deletes_the_original_is_caught():
+    """Safe when killed, which runs no cleanup, but not when the error is handled."""
+    def save(folder, value):
+        try:
+            save_by_rename(folder, value)
+        except OSError:
+            for path in folder.iterdir():
+                path.unlink()
+            raise
+    assert "disk full" in _broken(F.survives_faults, save, load, old_and_new)
+
+
+def test_an_unreadable_file_taken_for_an_empty_one_is_caught():
+    def add(folder, name):
+        save_by_rename(folder, {**load(folder), name: 1})
+
+    msg = _broken(F.survives_faults, add, load, lambda rng: ("a", "b"))
+    assert "held open" in msg and "it loads {'b': 1}" in msg
+
+
+def test_survives_faults_puts_the_real_file_functions_back():
     before = open, os.replace, os.unlink
-    _broken(F.crash_safe, _write_text, load, old_and_new)
+    _broken(F.survives_faults, _write_text, load, old_and_new)
     assert before == (open, os.replace, os.unlink)
 
 
@@ -153,6 +196,45 @@ def test_background_work_gets_time_to_give_back():
     F.resources_returned(use, lambda: slots._value, way_out, settle=5, seeds=range(3))
     assert "after the use returned" in _broken(F.resources_returned, use, lambda: slots._value, way_out)
     time.sleep(0.05)
+
+
+# --------------------------------------------------------------- no_leak
+
+def number(rng):
+    return rng.randint(0, 10**6)
+
+
+def test_a_bounded_cache_and_code_that_keeps_nothing_do_not_leak():
+    cache = {}
+    F.no_leak(lambda x: cache.__setitem__(x % 50, str(x)), number)
+    F.no_leak(lambda x: [x] * 1000, number)
+    assert "nothing was tested" in _broken(F.no_leak, lambda x: 1 / 0, lambda rng: P.SKIP)
+
+
+def test_skipped_cases_do_not_hide_a_leak():
+    kept = []
+    _broken(F.no_leak, lambda x: kept.append(bytes(100)), lambda rng: rng.random() if rng.random() < 0.1 else P.SKIP)
+
+
+def test_a_leak_is_caught_and_points_at_its_line():
+    kept = []
+    msg = _broken(F.no_leak, lambda x: kept.append("x" * 50 + str(x)), number)
+    assert "each use keeps about" in msg and "test_quality_failures.py" in msg
+
+
+def test_a_leak_on_some_calls_only_and_a_growing_cache_are_caught():
+    kept, cache = [], {}
+    _broken(F.no_leak, lambda x: kept.append("x" * 2000 + str(x)) if x % 10 == 0 else None, number)
+    assert "raise warm_up" in _broken(F.no_leak, lambda x: cache.setdefault(x, str(x)), number)
+    _broken(F.no_leak, lambda x: kept.append(float(x)), number)
+
+
+def test_a_cycle_that_the_collector_frees_is_not_a_leak():
+    def use(x):
+        a, b = [x], [x]
+        a.append(b)
+        b.append(a)
+    F.no_leak(use, number)
 
 
 # -------------------------------------------------------- spares_the_rest

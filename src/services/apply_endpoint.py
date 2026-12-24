@@ -187,8 +187,9 @@ class ApplyEndpoints:
             if target.exists():  # the agent tailored and passed its own meanwhile (apply_kit): keep it
                 return ""
             target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(result["pdf"], target)
+            # The entry first: once the file is there, a retry no longer gets this far.
             await asyncio.to_thread(store.update, item["id"], resume_name=name)
+            shutil.copyfile(result["pdf"], target)
             return ""
 
     def _host(self) -> str:
@@ -206,9 +207,13 @@ class ApplyEndpoints:
         note = "" if up else (self._tunnel_note or "tunnel down: local only (press New tunnel)")
         if self._publish_note:
             note = f"{note} The permanent address could not be updated: {self._publish_note}".strip()
+        try:
+            key = store.key()
+        except OSError as exc:
+            return EndpointStatus(True, up, "", f"{note} The key could not be read: {exc}".strip())
         redirect = redirect_publish.load_config(self.registry.root)
-        permanent = f"{redirect.page}#{store.key()}" if redirect else ""
-        return EndpointStatus(True, up, f"{self._host()}/q/{store.key()}/", note, permanent)
+        permanent = f"{redirect.page}#{key}" if redirect else ""
+        return EndpointStatus(True, up, f"{self._host()}/q/{key}/", note, permanent)
 
     async def _publish(self, host: str | None) -> None:
         """Point the permanent addresses at `host` (None: offline)."""
@@ -224,10 +229,13 @@ class ApplyEndpoints:
         for channel in self.registry.channels():
             store = self.registry.store(channel)
             url = store.root / "url.txt"
-            if store.enabled() and self._runner is not None:
-                url.write_text(f"{self._host()}/q/{store.key()}/\n", encoding="utf-8")
-            else:
-                url.unlink(missing_ok=True)
+            try:
+                if store.enabled() and self._runner is not None:
+                    url.write_text(f"{self._host()}/q/{store.key()}/\n", encoding="utf-8")
+                else:
+                    url.unlink(missing_ok=True)
+            except OSError as exc:  # one watcher's locked file must not stop the others
+                print(f"[apply-endpoint] address of {channel} not saved: {exc}")
 
     async def _new_tunnel(self) -> None:
         if self._tunnel is not None:

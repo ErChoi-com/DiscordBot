@@ -1,10 +1,12 @@
-"""Failure templates: what must stay true when something goes wrong.
+"""Failure templates: what must stay true when something goes wrong, or goes on for long.
 
-    crash_safe          for every step i: load after    all or nothing: never half
-                        a save killed at i is old
-                        or new
+    survives_faults     for every step i and fault:     all or nothing, and no error
+                        load after a save that went     is hidden
+                        wrong at i is old or new
     resources_returned  held after use(x) == held       what is taken is given back,
                         before, also if it raises       whichever way out
+    no_leak             after a warm-up, memory per     used for days, it does not
+                        use <= allow                    grow and grow
     spares_the_rest     run(w, X) == {x: w(x) for x     one bad item costs only itself
                         in X where w(x) succeeds}
     calls_at_most       for every args: number of       asked often, worked out once
@@ -20,11 +22,14 @@ from __future__ import annotations
 
 import asyncio
 import builtins
+import errno
+import gc
 import io
 import os
 import random
 import tempfile
 import time
+import tracemalloc
 from collections import Counter
 from collections.abc import Callable, Hashable, Iterator, Mapping
 from contextlib import contextmanager
@@ -44,17 +49,18 @@ class _Killed(BaseException):
     """The process died here. Not an Exception, so no handler can carry on."""
 
 
-class _DyingFile:
-    """A file open for writing whose process may die at each write."""
+class _FaultyFile:
+    """A file open for writing where each write may be cut off halfway."""
 
-    def __init__(self, real: Any, disk: _DyingDisk) -> None:
+    def __init__(self, real: Any, disk: _FaultyDisk) -> None:
         self._real = real
         self._disk = disk
 
     def write(self, data: Any) -> Any:
-        if self._disk.dies_now():
+        fault = self._disk.fault_at("write")
+        if fault is not None:
             self._real.write(data[:len(data) // 2])
-            raise _Killed
+            raise fault
         return self._real.write(data)
 
     def writelines(self, lines: Any) -> None:
@@ -64,7 +70,7 @@ class _DyingFile:
     def __iter__(self) -> Iterator[Any]:
         return iter(self._real)
 
-    def __enter__(self) -> _DyingFile:
+    def __enter__(self) -> _FaultyFile:
         return self
 
     def __exit__(self, *exc: object) -> None:
@@ -74,24 +80,41 @@ class _DyingFile:
         return getattr(self._real, name)
 
 
-class _DyingDisk:
-    """Counts the steps a save takes on files in `folder` and dies at step `die_at`.
+#: The ways a step can go wrong, one per run of a save.
+_KILLED = "the process killed"          # that step and every later one: a dead process does not clean up
+_DISK_FULL = "the disk full"            # every write from that step on
+_FILE_BUSY = "the file held open"       # that step only, when it opens, renames or removes a file
 
-    A step is opening a file to write, one write, or one rename or removal.
-    Once dead, every later step dies too: a killed process does not clean up.
+
+class _FaultyDisk:
+    """Counts the steps a save takes on files in `folder`; `kind` goes wrong from step `at`.
+
+    A step is opening a file, one write, or one rename or removal.
     """
 
-    def __init__(self, folder: Path, die_at: int | None) -> None:
+    def __init__(self, folder: Path, kind: str, at: int | None) -> None:
         self.folder = folder.resolve()
-        self.die_at = die_at
+        self.kind = kind
+        self.at = at
         self.steps = 0
+        self.changes = 0
         self.dead = False
         self._opened: list[Any] = []
 
-    def dies_now(self) -> bool:
+    def fault_at(self, action: str) -> BaseException | None:
+        """Count a step; what it must raise, or None when it works."""
         self.steps += 1
-        self.dead = self.dead or self.steps == self.die_at
-        return self.dead
+        self.changes += action != "read"
+        if self.at is None or self.steps < self.at:
+            return None
+        if self.kind == _KILLED:
+            self.dead = True
+            return _Killed()
+        if self.kind == _DISK_FULL and action == "write":
+            return OSError(errno.ENOSPC, "planted: no space left on device")
+        if self.kind == _FILE_BUSY and action != "write" and self.steps == self.at:
+            return PermissionError(errno.EACCES, "planted: the file is in use by another process")
+        return None
 
     def _covers(self, path: Any) -> bool:
         return isinstance(path, (str, os.PathLike)) and self.folder in Path(os.fspath(path)).resolve().parents
@@ -102,29 +125,33 @@ class _DyingDisk:
         names = ("replace", "rename", "remove", "unlink")
         real_calls = {name: getattr(os, name) for name in names}
 
-        def dying_open(file: Any, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
-            if not set(mode) & set("wax+") or not self._covers(file):
+        def faulty_open(file: Any, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
+            writes = bool(set(mode) & set("wax+"))
+            if not self._covers(file) or not (writes or os.path.exists(file)):
                 return real_open(file, mode, *args, **kwargs)
-            if self.dead:
-                raise _Killed
+            was_dead = self.dead
+            fault = self.fault_at("open" if writes else "read")
+            if fault is not None and (was_dead or not writes or not isinstance(fault, _Killed)):
+                raise fault
             real = real_open(file, mode, *args, **kwargs)
             self._opened.append(real)
-            if self.dies_now():  # after the open: "w" has already emptied the file
-                raise _Killed
-            return _DyingFile(real, self)
+            if fault is not None:  # killed just after the open: "w" has already emptied the file
+                raise fault
+            return _FaultyFile(real, self) if writes else real
 
-        def dying(call: Callable[..., Any]) -> Callable[..., Any]:
+        def faulty(call: Callable[..., Any]) -> Callable[..., Any]:
             def step(*args: Any, **kwargs: Any) -> Any:
                 path = args[0] if args else kwargs.get("src", kwargs.get("path"))
-                if self._covers(path) and self.dies_now():
-                    raise _Killed
+                fault = self.fault_at("move") if self._covers(path) else None
+                if fault is not None:
+                    raise fault
                 return call(*args, **kwargs)
             return step
 
         try:
-            builtins.open = io.open = dying_open  # type: ignore[assignment]  # pathlib opens through io.open
+            builtins.open = io.open = faulty_open  # type: ignore[assignment]  # pathlib opens through io.open
             for name, call in real_calls.items():
-                setattr(os, name, dying(call))
+                setattr(os, name, faulty(call))
             yield
         finally:
             builtins.open = io.open = real_open
@@ -134,47 +161,64 @@ class _DyingDisk:
                 real.close()
 
 
-def crash_safe(save: Callable[[Path, Any], Any], load: Callable[[Path], Any], cases: Gen, **opts: Any) -> int:
-    """For each generated (old, new): killing save(folder, new) at any step
-    leaves a folder that load(folder) reads as the old contents or the new.
+def survives_faults(save: Callable[[Path, Any], Any], load: Callable[[Path], Any], cases: Gen, *,
+                    reports: bool = True, **opts: Any) -> int:
+    """For each generated (old, new): whatever goes wrong at any step of
+    save(folder, new), load(folder) reads the old contents or the new, and a
+    save that ended without an exception did save the new.
 
-    The save runs once per step it takes, each time in a new temporary folder
-    that holds the old contents, and dies one step later than the time before.
+    The save runs once per step it takes and per kind of fault, each time in
+    a new temporary folder that holds the old contents: the process is killed
+    there, the disk is full from there on, or that one file is held open by
+    another program. reports=False is for a save that may fail in silence;
+    say in the test why nobody needs to know.
+
     Seen are open(), pathlib and os.replace, rename and remove. Not seen are
-    os.open, shutil and databases, nor what the disk loses in a power cut.
+    file descriptors (os.open, os.fdopen, most of tempfile), flush, fsync and
+    close, shutil and databases, nor what a disk loses in a power cut. Faults
+    come one at a time: a crash while another fault is handled is not tried.
     """
-    def attempt(old: Any, new: Any, die_at: int | None) -> tuple[Any, Any, _DyingDisk]:
+    def attempt(old: Any, new: Any, kind: str, at: int | None) -> tuple[Any, Any, _FaultyDisk, bool]:
         with tempfile.TemporaryDirectory() as name:
             folder = Path(name)
             save(folder, old)
             before = load(folder)
-            disk = _DyingDisk(folder, die_at)
+            disk = _FaultyDisk(folder, kind, at)
+            ended = False
             with disk.installed():
                 try:
                     save(folder, new)
+                    ended = not disk.dead
                 except _Killed:
                     pass
+                except Exception:
+                    if at is None:
+                        raise
             try:
-                return before, load(folder), disk
+                return before, load(folder), disk, ended
             except Exception as exc:
-                raise AssertionError(f"killed at step {die_at}, load then raised "
+                raise AssertionError(f"with {kind} at step {at}, load then raised "
                                      f"{type(exc).__name__}: {exc}") from exc
 
     def check(case: tuple[Any, Any]) -> None:
         old, new = case
-        before, after, disk = attempt(old, new, None)
-        if not disk.steps:
+        before, after, disk, _ = attempt(old, new, _KILLED, None)
+        if not disk.changes:
             raise AssertionError("the save wrote no file this template can see, so nothing was tested")
         if before == after:
             raise AssertionError("the old and new contents load the same, so nothing was tested")
-        for step in range(1, disk.steps + 1):
-            _, got, _ = attempt(old, new, step)
-            if got != before and got != after:
-                raise AssertionError(f"killed at step {step} of {disk.steps}, it loads {got!r:.200}; "
-                                     f"old {before!r:.200}, new {after!r:.200}")
+        for kind in (_KILLED, _DISK_FULL, _FILE_BUSY):
+            for step in range(1, disk.steps + 1):
+                _, got, _, ended = attempt(old, new, kind, step)
+                where = f"with {kind} at step {step} of {disk.steps}"
+                if got != before and got != after:
+                    raise AssertionError(f"{where}, it loads {got!r:.200}; old {before!r:.200}, new {after!r:.200}")
+                if reports and ended and got != after:
+                    raise AssertionError(f"{where}, the save hid the error: it raised nothing, but it loads "
+                                         f"{got!r:.200}")
 
-    opts.setdefault("seeds", range(20))
-    return P.for_all(cases, check, template="crash_safe", **opts)
+    opts.setdefault("seeds", range(10))
+    return P.for_all(cases, check, template="survives_faults", **opts)
 
 
 def resources_returned(use: Callable[[Any], Any], held: Callable[[], Any], cases: Gen, *,
@@ -200,6 +244,66 @@ def resources_returned(use: Callable[[Any], Any], held: Callable[[], Any], cases
         if after != before:
             raise AssertionError(f"held {before!r} before and {after!r} after the use {how}")
     return P.for_all(cases, check, template="resources_returned", **opts)
+
+
+def no_leak(use: Callable[[Any], Any], cases: Gen, *, allow: float = 16.0, warm_up: int = 200, uses: int = 200,
+            rounds: int = 4, **opts: Any) -> int:
+    """Called again and again with generated cases, use(case) does not keep
+    more than `allow` bytes per call.
+
+    Each seed is one long run: `warm_up` calls to fill caches, then `rounds`
+    of `uses` calls. The round that grew least decides, so that one late
+    allocation is no leak; a real leak rarer than once a round is missed. A
+    cache with a limit must reach it during the warm-up. Seen is only memory
+    that Python allocates, not that of a C library.
+    """
+    used = 0
+
+    def measured(rng: random.Random) -> tuple[list[float], tracemalloc.Snapshot, tracemalloc.Snapshot]:
+        def run(n: int) -> int:
+            nonlocal used
+            before = used
+            for _ in range(n):
+                case = cases(rng)
+                if case is not P.SKIP:
+                    used += 1
+                    use(case)
+            return used - before
+
+        def size() -> int:
+            gc.collect()
+            return tracemalloc.get_traced_memory()[0]
+
+        run(warm_up)
+        first = tracemalloc.take_snapshot()
+        kept = []
+        for _ in range(rounds):
+            before = size()
+            if calls := run(uses):  # skipped cases are no calls
+                kept.append((size() - before) / calls)
+        return kept, first, tracemalloc.take_snapshot()
+
+    def check(seed: int) -> None:
+        was_tracing = tracemalloc.is_tracing()
+        if not was_tracing:
+            tracemalloc.start()
+        try:
+            kept, first, last = measured(random.Random(seed))
+        finally:
+            if not was_tracing:
+                tracemalloc.stop()
+        per_use = min(kept, default=0.0)
+        if per_use > allow:
+            grown = max(last.compare_to(first, "lineno"), key=lambda line: line.size_diff)
+            raise AssertionError(f"each use keeps about {per_use:.0f} bytes, at most {allow:.0f} allowed; "
+                                 f"most of it was allocated at {grown.traceback}. If it is a cache that is "
+                                 f"still filling, raise warm_up.")
+
+    opts.setdefault("seeds", range(2))
+    ran = P.for_all(lambda rng: rng.randrange(1 << 30), check, template="no_leak", **opts)
+    if not used:
+        raise P.PropertyFailure("no_leak: every generated case was skipped, so nothing was tested")
+    return ran
 
 
 def spares_the_rest(run: Callable[[Callable[[Any], Any], list[Any]], Mapping[Any, Any]], cases: Gen,

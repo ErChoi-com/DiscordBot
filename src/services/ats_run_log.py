@@ -24,23 +24,33 @@ from pathlib import Path
 KEEP = 4
 
 
-def load(path: Path) -> list[float]:
-    """Recorded run times as UTC epoch seconds, oldest first; [] if none."""
+def _parse(text: str) -> list[float]:
     try:
-        raw = json.loads(Path(path).read_text(encoding="utf-8"))
-        runs = [datetime.fromisoformat(str(stamp)).timestamp() for stamp in raw.get("runs", [])]
+        runs = [datetime.fromisoformat(str(stamp)).timestamp() for stamp in json.loads(text).get("runs", [])]
     except Exception:
         return []
     return sorted(runs)[-KEEP:]
 
 
+def load(path: Path) -> list[float]:
+    """Recorded run times as UTC epoch seconds, oldest first; [] if none."""
+    try:
+        return _parse(Path(path).read_text(encoding="utf-8"))
+    except Exception:
+        return []
+
+
 def record(path: Path, ts: float) -> list[float]:
     """Append *ts*, keep the newest KEEP, write atomically; return the new list."""
-    runs = (load(path) + [ts])
-    runs = sorted(runs)[-KEEP:]
+    path = Path(path)
+    try:
+        known = _parse(path.read_text(encoding="utf-8", errors="replace")) if path.exists() else []
+    except OSError as exc:  # unreadable is not empty: saving now would drop the runs in it
+        print(f"[ats-scrape] could not read {path.name}, so this run is not recorded ({exc})")
+        return [ts]
+    runs = sorted([*known, ts])[-KEEP:]
     payload = {"runs": [datetime.fromtimestamp(t, timezone.utc).isoformat(timespec="seconds")
                         for t in runs]}
-    path = Path(path)
     tmp = path.with_name(path.name + ".tmp")
     try:
         tmp.write_text(json.dumps(payload, indent=1), encoding="utf-8")

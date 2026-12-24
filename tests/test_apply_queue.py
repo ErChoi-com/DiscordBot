@@ -598,6 +598,73 @@ def test_endpoints_serve_while_any_watcher_is_on(tmp_path: Path, monkeypatch: py
     asyncio.run(main())
 
 
+def _lock_file(monkeypatch: pytest.MonkeyPatch, locked: Path) -> None:
+    """Reading `locked` fails, as while another program holds it open."""
+    real = Path.read_text
+
+    def read_text(path: Path, *args: object, **kwargs: object) -> str:
+        if path == locked:
+            raise PermissionError(13, "planted: in use", str(path))
+        return real(path, *args, **kwargs)  # type: ignore[arg-type]
+    monkeypatch.setattr(Path, "read_text", read_text)
+
+
+def test_one_watchers_locked_key_does_not_stop_the_others(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    async def no_tunnel(*_args: object, **_kw: object) -> None:
+        return None
+    monkeypatch.setattr(quick_tunnel, "open_tunnel", no_tunnel)
+    monkeypatch.setenv("APPLY_QUEUE_PORT", str(_free_port()))
+
+    async def main() -> None:
+        eps = apply_endpoint.ApplyEndpoints(tmp_path)
+        await eps.turn_on(WATCHER_A)
+        with monkeypatch.context() as patch:
+            _lock_file(patch, eps.registry.store(WATCHER_A).root / "key")
+            assert (await eps.turn_on(WATCHER_B)).address
+            assert (eps.registry.store(WATCHER_B).root / "url.txt").exists()
+            status = eps.status(WATCHER_A)
+            assert status.enabled and "could not be read" in status.note
+        assert eps.status(WATCHER_A).address
+        await eps.turn_off(WATCHER_A)
+        await eps.turn_off(WATCHER_B)
+
+    asyncio.run(main())
+
+
+def test_a_build_that_could_not_be_noted_is_done_again(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from services.resumes import standalone_build
+
+    pdf = tmp_path / "built.pdf"
+    pdf.write_bytes(b"%PDF")
+    monkeypatch.setattr(standalone_build, "build", lambda *_args: {"status": "ok", "pdf": str(pdf)})
+    monkeypatch.setattr(standalone_build, "resume_file_name", lambda _profile: "Name.pdf")
+    eps = apply_endpoint.ApplyEndpoints(tmp_path)
+    store = eps.registry.store(WATCHER_A)
+    store.set_enabled(True, "p")
+    item = store.add({"posting_url": "http://a"})
+    with monkeypatch.context() as patch:
+        _lock_file(patch, store.path)
+        with pytest.raises(PermissionError):
+            asyncio.run(eps.build_resume(store, item))
+    assert asyncio.run(eps.build_resume(store, item)) == ""
+    assert store.resume_path(item["id"]).exists() and store.load()[0]["resume_name"] == "Name.pdf"
+
+
+@pytest.mark.parametrize("command", [["status", "x", "pending"], ["remove", "x"]])
+def test_the_command_answers_in_json_when_the_queue_is_locked(
+        command: list[str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    import apply_queue as script
+
+    registry = Registry(tmp_path, tmp_path / "about.md")
+    registry.store(WATCHER_A).add({"title": "t"})
+    monkeypatch.setattr(script, "REGISTRY", registry)
+    monkeypatch.setattr(sys, "argv", ["apply_queue.py", *command, "--channel", str(WATCHER_A)])
+    with monkeypatch.context() as patch:
+        _lock_file(patch, registry.store(WATCHER_A).path)
+        assert script.main() == 1
+    assert json.loads(capsys.readouterr().out)["status"] == "error"
+
+
 SHAPED = {  # a job as the watcher shapes and posts it (job_service.shape_job_item)
     "title": "Firmware Intern (Blackline Safety, Kitchener, ON)", "link": "https://ca.indeed.com/viewjob?jk=abc",
     "company": "Blackline Safety", "location": "Kitchener, ON", "date_posted": "2026-11-30",

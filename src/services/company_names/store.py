@@ -178,6 +178,8 @@ class CompanyNames:
         anything did. Atomic: tmp + os.replace."""
         with self._lock:
             self._refresh()
+            if not self._loaded:  # there, but unreadable: writing now would drop every name in it
+                raise OSError(f"{self._path.name} cannot be read, so the names stay unsaved for now")
             self._absorb_published()
             self._reclean()
             if not self._dirty:
@@ -295,7 +297,12 @@ class CompanyNames:
         mtime = _mtime(self._path)
         if self._loaded and mtime == self._mtime:
             return
-        self._entries, self._meta = _read(self._path)
+        try:
+            entries, self._meta = _read(self._path)
+        except OSError:
+            return  # what is known stays; the next use tries again
+        # Names recorded while the file could not be read are newer than those in it.
+        self._entries = {**entries, **self._entries} if self._dirty else entries
         for key, entry in self._entries.items():
             if entry.get("raw"):
                 self._affixes.add(_platform(key), entry["raw"])
@@ -335,9 +342,10 @@ def _read_published(path: Path) -> list[tuple[str, str]]:
 
 
 def _read(path: Path) -> tuple[dict[str, dict[str, str]], dict[str, object]]:
+    """What the file holds: nothing when it is missing or damaged. Raises OSError when it cannot be read."""
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    except (FileNotFoundError, ValueError):
         return {}, {}
     if not isinstance(data, dict):
         return {}, {}

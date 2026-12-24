@@ -92,6 +92,14 @@ def add(queue: QueueStore, args: argparse.Namespace) -> dict[str, Any]:
             "text_chars": len(entry["description"]), "resume": bool(built.get("pdf"))}
 
 
+def change(queue: QueueStore, args: argparse.Namespace) -> dict[str, Any]:
+    if args.cmd == "add":
+        return add(queue, args)
+    if args.cmd == "remove":
+        return {"removed": queue.remove(args.id)}
+    return queue.set_status(args.id, args.status, args.note) or {"status": "error", "message": "no such id"}
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -127,9 +135,9 @@ def main() -> int:
         return 0
     queue = REGISTRY.store(args.channel)
 
-    if args.cmd == "add":
+    if args.cmd in ("add", "status", "remove"):
         try:
-            result: Any = add(queue, args)
+            result = change(queue, args)
         except Exception as exc:  # one JSON line either way, for whoever reads it
             result = {"status": "error", "message": f"{type(exc).__name__}: {exc}"[:500]}
     elif args.cmd == "list":
@@ -138,10 +146,6 @@ def main() -> int:
                 print(f"{item['id']} | {item.get('status')} | {item.get('company')} | {item.get('title')} | "
                       f"{item.get('note') or ''}")
         return 0
-    elif args.cmd == "status":
-        result = queue.set_status(args.id, args.status, args.note) or {"status": "error", "message": "no such id"}
-    elif args.cmd == "remove":
-        result = {"removed": queue.remove(args.id)}
     else:
         url_file = queue.root / "url.txt"
         print(url_file.read_text(encoding="utf-8").strip() if url_file.exists() else "(bot has not started the queue)")

@@ -314,10 +314,12 @@ def test_a_posts_reactions_are_a_set_of_user_and_kind():
         feedback_store.add_reaction(message_id + 10**6, ME, feedback_store.LIKE)   # a neighbour's
         return message_id
 
-    S.behaves_like_set(make, lambda rng: (rng.choice(_USERS), rng.choice(_KINDS)),
-                       add=lambda m, r: feedback_store.add_reaction(m, *r),
-                       remove=lambda m, r: feedback_store.remove_reaction(m, *r),
-                       contains=lambda m, r: r in _stored(m), members=_stored, seeds=range(60))
+    S.behaves_like(make, S.a_set(
+        lambda rng: (rng.choice(_USERS), rng.choice(_KINDS)),
+        add=lambda m, r: feedback_store.add_reaction(m, *r),
+        remove=lambda m, r: feedback_store.remove_reaction(m, *r), contains=lambda m, r: r in _stored(m),
+        members=_stored),
+        seeds=range(60))
 
 
 def _votes(rng) -> dict[int, set[str]]:
