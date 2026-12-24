@@ -98,6 +98,14 @@ def test_a_set_that_is_silently_full_is_caught():
     _broken(S.behaves_like, set, S.a_set(wide, add=add, remove=set.discard, contains=set.__contains__, members=iter))
 
 
+def test_a_counter_that_stops_at_a_limit_is_caught():
+    def add(counted, key, amount):
+        if counted[key] <= 900:
+            counted[key] += amount
+    _broken(S.behaves_like, Counter, S.a_counter(
+        wide, add=add, get=Counter.__getitem__, amounts=lambda rng: rng.randint(1, 1000)))
+
+
 def test_an_item_kept_twice_is_caught():
     def drop(kept, x):
         kept[:] = [y for y in kept if y != x]

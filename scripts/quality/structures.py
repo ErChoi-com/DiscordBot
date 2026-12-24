@@ -65,7 +65,7 @@ def _reusing(keys: Gen) -> Callable[[float], Gen]:
     return with_chance
 
 
-_WRITE, _REMOVE, _READ = 0.1, 0.3, 0.7  # chance of a key drawn before
+_WRITE, _ADD_UP, _REMOVE, _READ = 0.1, 0.5, 0.3, 0.7  # chance of a key drawn before
 
 
 class _Box:
@@ -238,7 +238,7 @@ def a_counter(keys: Gen, *, add: Callable[[Any, Any, int], Any],
     every add is counted, and a reset key reads 0 again."""
     draw = _reusing(keys)
     steps = [
-        P.Step("add", lambda rng: (draw(_WRITE)(rng), amounts(rng)), add,
+        P.Step("add", lambda rng: (draw(_ADD_UP)(rng), amounts(rng)), add,
                lambda c, k, n: c.update({k: n}), compare=False),
         P.Step("get", lambda rng: (draw(_READ)(rng),), get, lambda c, k: c[k]),
     ]
