@@ -8,7 +8,7 @@ import time
 
 from services import browser_service, reddit_service
 
-_EMPTY_LISTING = '<div id="siteTable" class="sitetable linklisting"></div>'
+_EMPTY_LISTING = '<shreddit-app routename="community-more-posts"><faceplate-batch></faceplate-batch></shreddit-app>'
 
 
 def _call_scrape(sub: str = "testsub"):

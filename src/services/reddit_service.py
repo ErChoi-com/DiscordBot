@@ -736,7 +736,7 @@ def _scrape_via_playwright(
     seen_url_set: set[str] | None = None,
 ) -> list[dict[str, Any]] | None:
     """
-    Read the subreddit's old.reddit listing page in the bot's logged-in Chrome
+    Read the subreddit's listing HTML in the bot's logged-in Chrome
     (the reddit_session cookie rides on every request). Returns None if the
     browser isn't ready or the page isn't a listing, so the caller can fall
     through to the next layer.
@@ -758,8 +758,8 @@ def _scrape_via_playwright(
             print(f"[reddit][diag] r/{sub}: Playwright ensure_ready returned False")
             _record_playwright_result(False)
             return None
-        page = browser.fetch_html(reddit_html.old_listing_url(sub, listing, tf, max_items * 3))
-        rows = reddit_html.parse_old_listing(page) if page else None
+        page = browser.fetch_html(reddit_html.listing_url(sub, listing, tf))
+        rows = reddit_html.parse_listing(page) if page else None
         if rows is None:
             why = "fetch_html returned None" if not page else "page had no post listing"
             print(f"[reddit][diag] r/{sub}: Playwright {why}")
@@ -770,7 +770,7 @@ def _scrape_via_playwright(
         _playwright_call_gate.release()
 
     if page and not reddit_html.is_logged_in(page):
-        print(f"[reddit][diag] r/{sub}: old.reddit listing loaded without the reddit_session login")
+        print(f"[reddit][diag] r/{sub}: listing loaded without the reddit_session login")
 
     out: list[dict[str, Any]] = []
     for row in rows:
@@ -813,7 +813,7 @@ def _listing_row_passes(
         return False
     if cutoff_unix is not None and (row["created_utc"] is None or row["created_utc"] < cutoff_unix):
         return False
-    if row["stickied"] or row["promoted"]:
+    if row["stickied"]:
         return False
     if (row["nsfw"] and not include_nsfw) or (row["spoiler"] and not include_spoiler):
         return False

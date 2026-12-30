@@ -50,7 +50,7 @@ def test_breaker_closes_after_cooldown(monkeypatch):
     monkeypatch.setattr(browser_service, "ensure_ready", lambda: True)
     monkeypatch.setattr(
         browser_service, "fetch_html",
-        lambda url, timeout_ms=20_000: '<div id="siteTable" class="sitetable linklisting"></div>',
+        lambda url, timeout_ms=20_000: '<shreddit-app routename="community-more-posts"><faceplate-batch></faceplate-batch></shreddit-app>',
     )
     reddit_service._playwright_breaker_open_until = time.monotonic() - 1  # cooldown elapsed
     reddit_service._playwright_consecutive_failures = 0
